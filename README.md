@@ -2,7 +2,9 @@
 
 ## Sight Companion · الرفيق المبصر
 
-Choose **بدء الرفيق المبصر** on the home screen. A saved Gemini API key and internet connection are required.
+من شاشة VisionBridge الرئيسية اضغط **بدء الرفيق المبصر**. في أول استخدام، احفظ مفتاح Gemini في الإعدادات وامنح إذن الميكروفون. عندما يطلب Android مشاركة الشاشة، اختر نافذة مشاركة المشهد في تطبيق eSight. يمكنك بعدها التحدث ومقاطعة الرفيق وطلب إعادة القراءة بصوتك. ينهي زر الإيقاف في الإشعار الجلسة ويمسح ذاكرتها.
+
+Choose **Start Sight Companion** on the home screen. A saved Gemini API key and internet connection are required.
 Grant microphone access and Android's screen-sharing consent, then share the eSight **Share Your View** window.
 If VisionBridge already owns a projection, this action reuses it. Stop from the app or the ongoing notification.
 Other modes keep their own settings. The microphone is opened only for Sight Companion.
@@ -42,7 +44,7 @@ the reading while the page is still in view. A confirmed target change retires o
 
 ## الإصدار
 
-الإصدار الحالي: `3.1.1`، برقم بناء داخلي `29`.
+إصدار الرفيق المبصر على هذا الفرع هو `3.17.0`، برقم بناء `70`.
 
 ### الجديد في 3.1.1
 

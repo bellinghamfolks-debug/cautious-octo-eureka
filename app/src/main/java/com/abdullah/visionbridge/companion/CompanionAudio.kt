@@ -60,7 +60,7 @@ internal class CompanionAudio(
             }
         } else {
             val available = manager.isBluetoothScoAvailableOffCall &&
-                manager.getDevices(AudioManager.GET_DEVICES_ALL).any {
+                manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
                     it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
                 }
             if (available && !scoStarted && !manager.isBluetoothScoOn) {

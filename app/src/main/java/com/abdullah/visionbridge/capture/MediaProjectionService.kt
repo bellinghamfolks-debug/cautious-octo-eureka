@@ -391,7 +391,8 @@ class MediaProjectionService : Service() {
     private fun startCompanionSession() {
         container.runtime.started(true)
         var lastAudibleNotice = -30_000L
-        val session = SightCompanion(this, container.apiKeyStore, status = { message ->
+        lateinit var session: SightCompanion
+        session = SightCompanion(this, container.apiKeyStore, status = { message ->
             container.runtime.notice(message)
             val missing = message.startsWith("الرفيق ينتظر") || message.startsWith("انقطع")
             val now = SystemClock.elapsedRealtime()
@@ -401,7 +402,7 @@ class MediaProjectionService : Service() {
             }
         }, terminal = { reason ->
             Handler(mainLooper).post {
-                if (companionSession != null) {
+                if (companionSession === session) {
                     releaseProjection(true, "companion_unavailable")
                     container.runtime.stopped(reason)
                     container.tts.speakUrgentNotice(reason)
