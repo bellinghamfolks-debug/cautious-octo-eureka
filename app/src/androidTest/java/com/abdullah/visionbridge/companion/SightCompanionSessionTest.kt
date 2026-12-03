@@ -86,6 +86,8 @@ class SightCompanionSessionTest {
             first.message("""{"serverContent":{"interrupted":true}}""")
             assertTrue(mic.interruptions > before)
             first.message("""{"toolCall":{"functionCalls":[{"id":"n1","name":"note_observation","args":{"observation":"remote by sofa"}}]}}""")
+            first.message("""{"toolCall":{"functionCalls":[{"id":"r1","name":"recall_observations","args":{}}]}}""")
+            assertTrue(first.sent.last().getJSONObject("toolResponse").toString().contains("remote by sofa"))
             first.message("""{"sessionResumptionUpdate":{"resumable":true,"newHandle":"test-handle"}}""")
             first.message("""{"goAway":{"timeLeft":"2s"}}""")
             val resumed = wire().also { it.start() }

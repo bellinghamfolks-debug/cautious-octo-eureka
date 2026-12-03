@@ -201,6 +201,18 @@ class VisualTargetTracker(
         val identity = Registration(Warp.identity(),
             StructuralResidual.measure(from.plane,to.plane,Warp.identity()),"identity_structural",null)
         if (!isDifferentSubject(identity)) return identity
+        // SSIM has no voting windows on a plain painted wall or an unprinted package. Two
+        // uniformly coloured views can still corroborate one another across samples.
+        if (!identity.residual.usable && identity.residual.coverage > .90 &&
+            isFlat(from.plane.luma) && isFlat(to.plane.luma)) {
+            val a = from.plane
+            val b = to.plane
+            val brightness = kotlin.math.abs(a.luma.average() - b.luma.average()) / 255
+            val chroma = (kotlin.math.abs(a.chromaBlue.average() - b.chromaBlue.average()) +
+                kotlin.math.abs(a.chromaRed.average() - b.chromaRed.average())) / 2
+            return Registration(Warp.identity(), identity.residual.copy(
+                dissimilarity = brightness, chromaDifference = chroma), "flat_appearance", null)
+        }
         if(!withinBudget()) return Registration(Warp.identity(),identity.residual,"budget_structural",null)
         val level = from.analysisLevel
         val direct = LucasKanade.align(from.pyramid, to.pyramid, motionPrior, finestLevel = level, continueWork = ::withinBudget)
@@ -240,11 +252,16 @@ class VisualTargetTracker(
         }
     }
 
+    private fun isFlat(samples: FloatArray): Boolean {
+        val mean = samples.average()
+        return samples.sumOf { (it - mean) * (it - mean) } / samples.size < 36
+    }
+
     private fun isDifferentSubject(registration: Registration): Boolean {
         val residual = registration.residual
         // Too little overlap left to judge: the subject moved further than any transform could
         // follow, which is itself evidence the user has swept away from it.
-        if (!residual.usable) return true
+        if (!residual.usable && registration.method != "flat_appearance") return true
         return residual.dissimilarity >= maximumDissimilarity ||
             residual.chromaDifference >= maximumChromaDifference
     }

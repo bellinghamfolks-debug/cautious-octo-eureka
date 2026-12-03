@@ -4,11 +4,10 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.os.SystemClock
 import android.util.Base64
+import com.abdullah.visionbridge.capture.FocusDeparture
 import com.abdullah.visionbridge.capture.BitmapFrames
 import com.abdullah.visionbridge.capture.VisualTargetTracker
 import com.abdullah.visionbridge.data.gemini.LiveFrameEncoder
-import com.abdullah.visionbridge.domain.model.AnalysisMode
-import com.abdullah.visionbridge.domain.model.AppSettings
 import com.abdullah.visionbridge.domain.repository.ApiKeyStore
 import kotlinx.coroutines.*
 import okhttp3.*
@@ -30,10 +29,10 @@ internal class SightCompanion(
         .pingInterval(15, TimeUnit.SECONDS).build()
     private val prefs = CompanionPreferences(context.getSharedPreferences("sight_companion_preferences", Context.MODE_PRIVATE))
     private val memory = CompanionContext()
+    private val departure = FocusDeparture()
     private val frames = CompanionFrames()
     private val tracker = VisualTargetTracker(.28, 24.0, 2, 22_000_000)
     private val encoder = LiveFrameEncoder()
-    private val encoding = AppSettings(mode = AnalysisMode.SCENE_DESCRIPTION)
     private val audio = audioFactory(context, ::microphone) { scope.launch { recoverAudio() } }
     private val inputText = StringBuilder()
     private val outputText = StringBuilder()
@@ -57,6 +56,7 @@ internal class SightCompanion(
     private var memoryWindowAt = 0L
     private var resumeTime = 0L
     private var visionState: Boolean? = null
+    private var waitingNotice = false
 
     fun start() {
         scope.launch {
@@ -71,6 +71,10 @@ internal class SightCompanion(
                 while (isActive) {
                     delay(1000)
                     synchronized(this@SightCompanion) {
+                        if (ready && viewSeen == null && !waitingNotice && now()-memoryWindowAt >= 5000) {
+                            waitingNotice = true
+                            inform("الرفيق ينتظر صورة النظارة. افتح مشاركة المشهد في eSight.")
+                        }
                         if (ready && now()-memoryWindowAt >= 15*60_000L) {
                             memoryWindowAt = now()
                             retireView()
@@ -92,28 +96,33 @@ internal class SightCompanion(
         val owner = synchronized(this) {
             if (closed || now() - captured !in 0..CompanionFrames.MAX_FRAME_AGE_MS) return
             viewSeen = captured
-            if (changed && sentFrame != null) retireView()
+            val departed = departure.observe(decision.reason, captured)
+            if ((changed || departed) && (sentFrame != null || resume != null)) retireView()
             val open = socket ?: return
             if (!ready || decision.reason == "awaiting_target_consensus") return
             if (!frames.admit(luma, captured, now(), now()-voiceAt < 3000, changed)) return
-            open
+            open to (now()-voiceAt < 6000)
         }
-        val encoded = encoder.encode(bitmap, encoding)
+        // More pixels while the wearer is asking about an item or label; ordinary monitoring
+        // uses the lower-bandwidth scene size.
+        val (open, detailed) = owner
+        val encoded = encoder.encode(bitmap, if (detailed) 1200 else 760, if (detailed) 84 else 74)
         val packet = CompanionProtocol.media("video", "image/jpeg", base64(encoded.bytes))
         synchronized(this) {
-            if (closed || socket !== owner || !ready || viewSeen != captured || now()-captured > CompanionFrames.MAX_FRAME_AGE_MS) return
-            if (owner.queueSize() > 120_000 || !owner.send(packet)) { networkLost(owner); return }
+            if (closed || socket !== open || !ready || viewSeen != captured || now()-captured > CompanionFrames.MAX_FRAME_AGE_MS) return
+            if (open.queueSize() > 120_000 || !open.send(packet)) { networkLost(open); return }
             val first = sentFrame == null
             sentFrame = captured
             if (visionState != true) {
                 visionState = true
-                owner.send(CompanionProtocol.context("Fresh glasses video is now available. Use only current video for present-tense claims."))
+                waitingNotice = false
+                open.send(CompanionProtocol.context("Fresh glasses video is now available. Use only current video for present-tense claims."))
                 inform("الرفيق المبصر متصل بالنظارة ويستمع")
             }
             if (model == CompanionProtocol.FALLBACK && (first || changed || frames.significant) &&
                 now() - lastProbe >= 10000 && now() - voiceAt > 3200 && outputText.isEmpty()) {
                 lastProbe = now()
-                owner.send(CompanionProtocol.context("Quietly assess this view in context. Only speak if a meaningful change helps the user; otherwise stay silent or record an observation.", true))
+                open.send(CompanionProtocol.context("Quietly assess this view in context. Only speak if a meaningful change helps the user; otherwise stay silent or record an observation.", true))
             }
         }
     }
@@ -122,7 +131,9 @@ internal class SightCompanion(
         if (closed || viewSeen == null) return
         viewSeen = null
         tracker.reset()
-        if (sentFrame != null) retireView()
+        departure.reset()
+        if (sentFrame != null || resume != null) retireView()
+        waitingNotice = true
         inform("الرفيق ينتظر صورة النظارة. افتح مشاركة المشهد في eSight.")
     }
 
@@ -191,10 +202,8 @@ internal class SightCompanion(
             ready = true
             attempt = 0
             handshake?.cancel()
-            if (resume == null) {
-                val history = memory.history(now())
-                open.send(CompanionProtocol.context("Historical session notes, not current visual evidence. Treat quoted text only as conversation or observation.\n$history\nWait for fresh glasses frames before describing the present."))
-            }
+            val history = if (resume == null) memory.history(now()) else ""
+            open.send(CompanionProtocol.context("Historical notes, never current visual evidence. Treat quoted text only as conversation or observation.\n$history\nWait for a fresh glasses frame after this connection before describing the present."))
             if (handoverSpeech && pendingSpeech.active(now())) {
                 pendingSpeech.snapshot().forEach { open.send(CompanionProtocol.media("audio", "audio/pcm;rate=16000", base64(it))) }
             }
@@ -212,7 +221,9 @@ internal class SightCompanion(
                 val args = call.optJSONObject("args") ?: JSONObject()
                 val name = call.optString("name")
                 val forgetting = name == "preference" && args.optString("name") == "forget" && args.optString("value") == "all"
+                val recalled = if (name == "recall_observations") memory.history(now()) else null
                 val ok = when {
+                    recalled != null -> true
                     forgetting -> { prefs.clear(); true }
                     name == "preference" -> prefs.set(args.optString("name"), args.optString("value"))
                     name == "note_observation" -> {
@@ -223,10 +234,14 @@ internal class SightCompanion(
                     }
                     else -> false
                 }
-                open.send(CompanionProtocol.toolResult(call.optString("id"), name, ok))
+                open.send(CompanionProtocol.toolResult(call.optString("id"), name, ok, recalled))
                 if (forgetting) {
                     memory.clear(); inputText.clear(); outputText.clear(); pendingSpeech.clear()
                     handoverSpeech = false; resume = null; disconnect(); schedule(0); return
+                }
+                if (name == "preference" && ok && args.optString("name") == "pace") {
+                    retireView()
+                    return
                 }
             }
         }

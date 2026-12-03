@@ -33,7 +33,6 @@ class LiveFrameEncoder {
     )
 
     fun encode(source: Bitmap, settings: AppSettings): EncodedFrame {
-        val encodeStarted = SystemClock.elapsedRealtimeNanos()
         val targetEdge = when (settings.mode) {
             AnalysisMode.TEXT_READING -> if (settings.captureProfile == CaptureProfile.STABLE) {
                 TEXT_STABLE_EDGE
@@ -57,6 +56,11 @@ class LiveFrameEncoder {
             AnalysisMode.SCENE_DESCRIPTION -> SCENE_QUALITY
         }
 
+        return encode(source, targetEdge, quality)
+    }
+
+    fun encode(source: Bitmap, targetEdge: Int, quality: Int): EncodedFrame {
+        val encodeStarted = SystemClock.elapsedRealtimeNanos()
         val scaleStarted = SystemClock.elapsedRealtimeNanos()
         val scaled = scaleToLongEdge(source, targetEdge)
         val scaleMs = elapsedMs(scaleStarted)

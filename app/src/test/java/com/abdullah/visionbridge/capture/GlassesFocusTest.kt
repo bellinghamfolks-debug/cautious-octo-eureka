@@ -8,6 +8,18 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class GlassesFocusTest {
+    @Test fun aGlintCanPassButAnUnsettledPanRetiresSpeechOnlyOnce() {
+        val focus = FocusDeparture()
+        assertFalse(focus.observe("awaiting_target_consensus", 1000))
+        assertFalse(focus.observe("tracked_through_motion", 1220))
+        assertFalse(focus.searching)
+        assertFalse(focus.observe("awaiting_target_consensus", 1500))
+        assertTrue(focus.observe("awaiting_target_consensus", 2200))
+        assertFalse(focus.observe("awaiting_target_consensus", 2600))
+        assertFalse(focus.observe("new_target_confirmed", 2900))
+        assertFalse(focus.searching)
+    }
+
     @Test fun ambientColourAndDarknessDoNotMoveTheCameraBoundary() {
         for (subject in listOf(0xff000000.toInt(), 0xffefefff.toInt())) {
             val w=678; val h=305
@@ -43,9 +55,11 @@ class GlassesFocusTest {
         }
         val a = tracker.evaluate(frame(70f)).trackId
         for (i in 1..21) tracker.evaluate(frame(70f + i*3))
+        repeat(6) { tracker.evaluate(frame(133f)) }
         val b = tracker.currentTrackId()
         assertTrue("a slow sweep must eventually leave A", b > a)
         for (i in 20 downTo 0) tracker.evaluate(frame(70f + i*3))
+        repeat(6) { tracker.evaluate(frame(70f)) }
         assertTrue("returning to A must rearm its reading",tracker.currentTrackId() > b)
         val returned = tracker.currentTrackId()
         repeat(12) { tracker.evaluate(frame(70f)) }

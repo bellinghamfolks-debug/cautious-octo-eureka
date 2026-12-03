@@ -12,7 +12,7 @@ internal object CompanionProtocol {
 Speak warmly and briefly in everyday Saudi Arabic by default. Match English or formal Arabic naturally when requested.
 Listen for the user's goal, follow pointing and incomplete references across frames and turns. Give a useful landmark
 and a relative position. Read exact labels, numbers and prices only when legible. Distinguish visible now, last seen,
-what the user told you, and inference. If you missed it, say so. Ask one short clarification only when useful.
+what the user told you, and inference. For a last-seen question call recall_observations. If you missed it, say so. Ask one short clarification only when useful.
 Let a stutter, repeated syllable or unfinished thought continue. Never finish their sentence. Yield when interrupted.
 Silently watch ordinary activity. Speak unprompted only for a useful meaningful change, without narrating routine motion.
 Notice a counter, a free seat, a product change or a relevant appliance control in the context of the user's activity.
@@ -55,15 +55,19 @@ including forgetting; otherwise adapt within this conversation. Never announce a
             val properties = JSONObject()
             fields.forEach { properties.put(it, JSONObject().put("type", "STRING")) }
             return JSONObject().put("name", name).put("description", description)
-                .put("behavior", "NON_BLOCKING").put("parameters", JSONObject().put("type", "OBJECT")
-                    .put("properties", properties).put("required", JSONArray(fields.toList())))
+                .put("behavior", "NON_BLOCKING").apply {
+                    if (fields.isNotEmpty()) put("parameters", JSONObject().put("type", "OBJECT")
+                        .put("properties", properties).put("required", JSONArray(fields.toList())))
+                }
         }
-        return JSONArray().put(tool("note_observation", "Quietly save a directly observed event, object and landmark in the current view.", "observation"))
+        return JSONArray().put(tool("recall_observations", "Retrieve bounded recent session notes. Use timestamps as historical evidence; an empty history means unknown."))
+            .put(tool("note_observation", "Quietly save a directly observed event, object and landmark in the current view.", "observation"))
             .put(tool("preference", "Only when explicitly asked to remember: language=auto/saudi_arabic/standard_arabic/english, detail=brief/balanced/detailed, pace=patient/extra_patient, directions=left_right/clock_face. Use name=forget,value=all to erase memory and preferences.", "name", "value"))
     }
 
-    fun toolResult(id: String, name: String, ok: Boolean): String = JSONObject().put("toolResponse",
+    fun toolResult(id: String, name: String, ok: Boolean, history: String? = null): String = JSONObject().put("toolResponse",
         JSONObject().put("functionResponses", JSONArray().put(JSONObject().put("id", id).put("name", name)
-            .put("scheduling", "SILENT").put("response", JSONObject().put("accepted", ok))))).toString()
+            .put("scheduling", if (history == null) "SILENT" else "WHEN_IDLE")
+            .put("response", JSONObject().put("accepted", ok).apply { if (history != null) put("history", history) })))).toString()
 }
 

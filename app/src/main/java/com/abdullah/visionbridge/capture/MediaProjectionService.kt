@@ -99,6 +99,8 @@ class MediaProjectionService : Service() {
         computationBudgetNanos = 50_000_000,
     )
     private var lastSmartTargetTrackAtElapsedMs = 0L
+    private val cloudDeparture = FocusDeparture()
+    private val localDeparture = FocusDeparture()
     private val frameQueueLock = Any()
 
     private val container by lazy { (application as VisionBridgeApp).container }
@@ -148,8 +150,9 @@ class MediaProjectionService : Service() {
             // silence: the message went to a screen, and the person holding the glasses had no way
             // to learn that the app had stopped working. It is spoken on the engine's own scope,
             // which outlives this service.
-            container.tts.speakUrgentNotice(PROJECTION_STOPPED_MESSAGE)
-            container.runtime.stopped(PROJECTION_STOPPED_MESSAGE)
+            val message = if (companionCapture) "أوقف Android مشاركة الشاشة. لعودة الرفيق المبصر افتح التطبيق وابدأ من جديد." else PROJECTION_STOPPED_MESSAGE
+            container.tts.speakUrgentNotice(message)
+            container.runtime.stopped(message)
             stopSelf()
         }
 
@@ -387,7 +390,16 @@ class MediaProjectionService : Service() {
 
     private fun startCompanionSession() {
         container.runtime.started(true)
-        val session = SightCompanion(this, container.apiKeyStore, container.runtime::notice, terminal = { reason ->
+        var lastAudibleNotice = -30_000L
+        val session = SightCompanion(this, container.apiKeyStore, status = { message ->
+            container.runtime.notice(message)
+            val missing = message.startsWith("الرفيق ينتظر") || message.startsWith("انقطع")
+            val now = SystemClock.elapsedRealtime()
+            if (missing && now - lastAudibleNotice >= 30_000) {
+                lastAudibleNotice = now
+                container.tts.speakUrgentNotice(message)
+            }
+        }, terminal = { reason ->
             Handler(mainLooper).post {
                 if (companionSession != null) {
                     releaseProjection(true, "companion_unavailable")
@@ -428,6 +440,11 @@ class MediaProjectionService : Service() {
             image.use {
                 val session = companionSession ?: return
                 val elapsed = SystemClock.elapsedRealtime()
+                // BufferQueue presentation times use CLOCK_MONOTONIC. Drop frames left in a
+                // stalled producer queue; acquisition time alone would make them look fresh.
+                val ageNanos = System.nanoTime() - it.timestamp
+                if (it.timestamp > 0 && ageNanos > 2_000_000_000L) { session.noImage(); return }
+                val captured = elapsed - ageNanos.coerceAtLeast(0L) / 1_000_000L
                 if (elapsed - companionSampleAt < 210L) return
                 companionSampleAt = elapsed
                 val source = runCatching { ImageFrameConverter.toBitmap(it) }.getOrNull()
@@ -437,7 +454,7 @@ class MediaProjectionService : Service() {
                     if (layout == null) session.noImage()
                     else {
                         val view = GlassesFrame.crop(source, layout)
-                        try { session.frame(view, elapsed) } finally { view.recycle() }
+                        try { session.frame(view, captured) } finally { view.recycle() }
                     }
                 } finally { source.recycle() }
             }
@@ -583,6 +600,7 @@ class MediaProjectionService : Service() {
         }
         unavailableFeedSince = 0L
         glassesViewRetired = false
+        container.coordinator.imageAvailable()
         lastFrameAt = now
 
         val scene = settings.mode == AnalysisMode.SCENE_DESCRIPTION
@@ -607,6 +625,10 @@ class MediaProjectionService : Service() {
                 val smartTrackingMs =
                     (SystemClock.elapsedRealtimeNanos() - smartStarted) / 1_000_000.0
                 FrameStages.record(trace,"tracking",smartStarted)
+                if (cloudDeparture.observe(decision.reason, smartNow)) {
+                    container.coordinator.onVisualTargetChanged(settings.interruptSpeechOnVisualChange)
+                    container.liveTransport.onVisualTargetChanged(settings.interruptSpeechOnVisualChange)
+                }
                 val policy = SmartTargetInterruptionPolicy.evaluate(decision, settings.mode)
                 DiagnosticHub.record(
                     "SMART_TARGET_POLICY_DECISION",
@@ -662,6 +684,11 @@ class MediaProjectionService : Service() {
                 decision
             } else {
                 null
+            }
+
+            if (cloudDeparture.searching) {
+                view.recycle()
+                return
             }
 
             DiagnosticHub.record(
@@ -769,6 +796,10 @@ class MediaProjectionService : Service() {
         val targetDecision = tracker.evaluate(BitmapFrames.trackedFrame(view))
         val trackingMs = (SystemClock.elapsedRealtimeNanos() - trackingStarted) / 1_000_000.0
         FrameStages.record(trace,"tracking",trackingStarted)
+        if (localDeparture.observe(targetDecision.reason, SystemClock.elapsedRealtime())) {
+            container.coordinator.onVisualTargetChanged(settings.interruptSpeechOnVisualChange)
+        }
+        if (localDeparture.searching) { view.recycle(); return }
         val visualTargetChanged = targetDecision.targetChanged
         DiagnosticHub.record(
             "VISUAL_TARGET_DECISION",
@@ -1156,6 +1187,8 @@ class MediaProjectionService : Service() {
         lastPreviewAt = 0L
         unavailableFeedSince = 0L
         lastUnavailableFeedNoticeAt = 0L
+        cloudDeparture.reset()
+        localDeparture.reset()
         frameChangeDetector.reset()
         textTargetTracker.reset()
         sceneTargetTracker.reset()
@@ -1223,7 +1256,7 @@ class MediaProjectionService : Service() {
             return null
         }
         val resolution = viewportResolver.resolve(
-            plane, source.width, source.height,
+            BitmapFrames.aspectPlane(source), source.width, source.height,
             activeSettings.viewportMode, activeSettings.mode,
         )
         val applied = resolution.rect

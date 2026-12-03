@@ -32,6 +32,8 @@ internal class CompanionAudio(
     private var queued = 0
     private var generation = 0L
     @Volatile private var running = false
+    @Volatile private var sessionId = 0L
+    private var failedSessionId = -1L
     private var recorder: AudioRecord? = null
     private var player: AudioTrack? = null
     private var echo: AcousticEchoCanceler? = null
@@ -76,6 +78,7 @@ internal class CompanionAudio(
         if (Build.VERSION.SDK_INT >= 31) previousRoute = manager.communicationDevice
         manager.mode = AudioManager.MODE_IN_COMMUNICATION
         ownsMode = true
+        val id = ++sessionId
         running = true
         route()
         manager.registerAudioDeviceCallback(devices, Handler(Looper.getMainLooper()))
@@ -101,37 +104,44 @@ internal class CompanionAudio(
         thread(name = "sight-companion-mic", isDaemon = true) {
             val buffer = ByteArray(1280) // 40 ms at 16 kHz. Never replay microphone history after a network outage.
             try {
-                while (running) {
+                while (running && sessionId == id) {
                     val count = record.read(buffer, 0, buffer.size, AudioRecord.READ_BLOCKING)
-                    if (count < 0) { if (running) failed(); break }
-                    if (count > 0 && running) input(buffer.copyOf(count))
+                    if (count < 0) { reportFailure(id); break }
+                    if (count > 0 && running && sessionId == id) input(buffer.copyOf(count))
                 }
-            } catch (_: RuntimeException) { if (running) failed() }
+            } catch (_: RuntimeException) { reportFailure(id) }
         }
         thread(name = "sight-companion-voice", isDaemon = true) {
-            try { play(track) } catch (_: RuntimeException) { if (running) failed() }
+            try { play(track, id) } catch (_: RuntimeException) { reportFailure(id) }
         }
     }
 
     private fun format(rate: Int, channel: Int) = AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
         .setSampleRate(rate).setChannelMask(channel).build()
 
-    private fun play(track: AudioTrack) {
-        while (running) {
+    @Synchronized private fun reportFailure(id: Long) {
+        if (running && sessionId == id && failedSessionId != id) {
+            failedSessionId = id
+            failed()
+        }
+    }
+
+    private fun play(track: AudioTrack, id: Long) {
+        while (running && sessionId == id) {
             val (epoch, bytes) = synchronized(lock) {
-                while (running && queue.isEmpty()) lock.wait()
-                if (!running) return
+                while (running && sessionId == id && queue.isEmpty()) lock.wait()
+                if (!running || sessionId != id) return
                 val bytes = queue.removeFirst()
                 queued -= bytes.size
                 generation to bytes
             }
             var offset = 0
-            while (offset < bytes.size && running) {
+            while (offset < bytes.size && running && sessionId == id) {
                 val n = synchronized(lock) {
-                    if (!running || epoch != generation) return@synchronized null
+                    if (!running || sessionId != id || epoch != generation) return@synchronized null
                     track.write(bytes, offset, bytes.size - offset, AudioTrack.WRITE_NON_BLOCKING)
                 } ?: break
-                if (n < 0) { if (running) failed(); return }
+                if (n < 0) { reportFailure(id); return }
                 if (n == 0) Thread.sleep(8) else offset += n
             }
         }
@@ -156,6 +166,7 @@ internal class CompanionAudio(
     }
 
     @Synchronized override fun close() {
+        sessionId++
         running = false
         synchronized(lock) { interrupt(); lock.notifyAll(); player?.release(); player = null }
         runCatching { recorder?.stop() }

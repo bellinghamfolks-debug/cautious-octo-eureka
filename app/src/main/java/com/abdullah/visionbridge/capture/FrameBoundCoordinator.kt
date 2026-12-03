@@ -313,6 +313,7 @@ class FrameBoundCoordinator(private val transport: FrameTurnTransport, private v
         DiagnosticHub.record("VISUAL_GENERATION_CHANGED",mapOf("visualGeneration" to gate.generation(),"interruptPreference" to interruptSpeech))
     }
     suspend fun speakNotice(message:String)=tts.speakFeedback(message)
+    fun imageAvailable() = availability.available()
     fun imageUnavailable(message:String="الصورة غير متاحة") {
         if(!availability.missing())return
         onVisualTargetChanged(true)
