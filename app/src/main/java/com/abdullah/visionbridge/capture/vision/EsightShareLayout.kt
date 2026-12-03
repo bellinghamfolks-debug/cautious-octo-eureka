@@ -49,4 +49,3 @@ class EsightShareLayout private constructor(
         }
     }
 }
-

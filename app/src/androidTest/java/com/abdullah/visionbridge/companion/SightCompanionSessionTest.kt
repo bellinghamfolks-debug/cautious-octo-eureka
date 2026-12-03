@@ -110,6 +110,53 @@ class SightCompanionSessionTest {
         } finally { session.close(); frame.recycle() }
     }
 
+    @Test fun aConfirmedNewViewMutesOldAnswersWithoutDisconnectingTheMicrophone() {
+        val wires = LinkedBlockingQueue<Wire>()
+        val mic = Mic()
+        lateinit var input: (ByteArray) -> Unit
+        val session = SightCompanion(context, keys, {}, { error(it) },
+            socketFactory = WebSocket.Factory { r, l -> Wire(r, l).also(wires::add) },
+            audioFactory = { _, send, _ -> input = send; mic })
+        val first = Bitmap.createBitmap(220, 120, Bitmap.Config.ARGB_8888).apply { eraseColor(android.graphics.Color.RED) }
+        val second = Bitmap.createBitmap(220, 120, Bitmap.Config.ARGB_8888).apply { eraseColor(android.graphics.Color.BLUE) }
+        val audio = """{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAAAAA=="}}]}}}"""
+        fun acknowledge(wire: Wire, token: String) {
+            wire.message("""{"toolCall":{"functionCalls":[{"id":"focus","name":"acknowledge_view","args":{"token":"$token"}}]}}""")
+        }
+        try {
+            session.start()
+            val wire = requireNotNull(wires.poll(5, TimeUnit.SECONDS)).also { it.start() }
+            session.frame(first, SystemClock.elapsedRealtime())
+            wire.message(audio)
+            assertEquals(1, mic.packets)
+            val initialInterruptions = mic.interruptions
+            SystemClock.sleep(1050) // The provider accepts at most one image per second.
+            session.frame(second, SystemClock.elapsedRealtime())
+            session.frame(second, SystemClock.elapsedRealtime())
+            val parts = wire.sent.mapNotNull {
+                it.optJSONObject("clientContent")?.optJSONArray("turns")?.optJSONObject(0)?.optJSONArray("parts")
+            }.single { it.length() == 2 }
+            assertEquals("image/jpeg", parts.getJSONObject(1).getJSONObject("inlineData").getString("mimeType"))
+            val token = requireNotNull(Regex("token ([0-9a-f-]{36})").find(parts.getJSONObject(0).getString("text"))).groupValues[1]
+            assertTrue(mic.interruptions > initialInterruptions)
+            input(ByteArray(1280))
+            assertTrue(wire.sent.last().getJSONObject("realtimeInput").has("audio"))
+            wire.message(audio)
+            acknowledge(wire, "obsolete")
+            wire.message(audio)
+            assertEquals(1, mic.packets)
+            acknowledge(wire, token)
+            wire.message(audio)
+            assertEquals(2, mic.packets)
+            assertFalse(wire.cancelled)
+            assertTrue(wires.isEmpty())
+        } finally {
+            session.close()
+            first.recycle()
+            second.recycle()
+        }
+    }
+
     @Test fun cameraOccupiesTheFullOutputWhileOverlappingControlsAreMasked() {
         val source = Bitmap.createBitmap(1356,610,Bitmap.Config.ARGB_8888)
         val canvas = android.graphics.Canvas(source)
@@ -137,4 +184,3 @@ class SightCompanionSessionTest {
         } finally { out.recycle(); source.recycle() }
     }
 }
-

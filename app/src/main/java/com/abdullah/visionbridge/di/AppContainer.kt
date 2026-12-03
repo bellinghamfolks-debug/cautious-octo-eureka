@@ -25,9 +25,9 @@ class AppContainer(context: Context) {
     val apiKeyStore: ApiKeyStore = AndroidKeystoreApiKeyStore(appContext)
     val localOcrEngine = PaddleOcrEngine(appContext)
     val tts = BilingualTtsEngine(appContext,runtime.turnGate)
-    val liveAudio = LivePcmAudioPlayer()
-    val liveReadingSpeaker = LiveReadingSpeaker(tts)
-    val liveTransport = GeminiLiveTransport(runtime, apiKeyStore, liveAudio, liveReadingSpeaker)
+    private val liveAudio by lazy { LivePcmAudioPlayer() }
+    private val liveReadingSpeaker by lazy { LiveReadingSpeaker(tts) }
+    val liveTransport by lazy { GeminiLiveTransport(runtime, apiKeyStore, liveAudio, liveReadingSpeaker) }
     val coordinator = FrameBoundCoordinator(FrameTurnTransport(CellularNetworkManager(appContext)),
         localOcrEngine,apiKeyStore,tts,runtime,PaddleOcrEngine(appContext,advisoryProfile=true))
 }

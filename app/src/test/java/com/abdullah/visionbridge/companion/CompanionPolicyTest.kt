@@ -50,4 +50,3 @@ class CompanionPolicyTest {
         assertFalse(pending.active(16000))
     }
 }
-

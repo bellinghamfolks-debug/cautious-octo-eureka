@@ -68,4 +68,3 @@ internal class CompanionPreferences(private val prefs: android.content.SharedPre
     fun pauseMs() = if (prefs.getString("pace", null) == "extra_patient") 3800 else 2200
     fun clear() = prefs.edit().clear().apply()
 }
-

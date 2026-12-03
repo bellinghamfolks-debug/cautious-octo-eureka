@@ -21,7 +21,8 @@ On a changed or missing view, abandon outdated guidance. Never claim a route, st
 For a repeat request read the relevant visible text again even if already read. Recall only what was actually observed.
 Silently call note_observation for useful object placements or activity milestones, including those never spoken;
 avoid faces, identity, private numbers and sensitive text. Use preference only for explicit standing user requests,
-including forgetting; otherwise adapt within this conversation. Never announce a tool call or a routine status."""
+including forgetting; otherwise adapt within this conversation. On a focus update, call acknowledge_view with the supplied token before speaking about that new view.
+Never read a focus token aloud. Never announce a tool call or a routine status."""
 
     fun setup(model: String, handle: String?, preferences: String, patienceMs: Int): String {
         val config = JSONObject().put("model", "models/$model")
@@ -38,6 +39,9 @@ including forgetting; otherwise adapt within this conversation. Never announce a
             .put("sessionResumption", JSONObject().apply { if (handle != null) put("handle", handle) })
             .put("tools", JSONArray().put(JSONObject().put("functionDeclarations", declarations())))
         if (model == MODEL) config.put("proactivity", JSONObject().put("proactiveVideo", true))
+        if (model == FALLBACK && handle == null) {
+            config.put("historyConfig", JSONObject().put("initialHistoryInClientContent", true))
+        }
         return JSONObject().put("setup", config).toString()
     }
 
@@ -46,6 +50,14 @@ including forgetting; otherwise adapt within this conversation. Never announce a
     fun context(text: String, requestTurn: Boolean = false): String = JSONObject().put("clientContent",
         JSONObject().put("turns", JSONArray().put(parts(text).put("role", "user")))
             .put("turnComplete", requestTurn)).toString()
+
+    /** The token and pixels describe one Content, so they cannot be reordered across input streams. */
+    fun focus(token: String, jpeg: String, userIsSpeaking: Boolean): String {
+        val turn = parts("Focus update. Acknowledge this new glasses image with token $token. Earlier views are historical. Continue the user's activity quietly.").put("role", "user")
+        turn.getJSONArray("parts").put(JSONObject().put("inlineData", JSONObject().put("mimeType", "image/jpeg").put("data", jpeg)))
+        return JSONObject().put("clientContent", JSONObject().put("turns", JSONArray().put(turn))
+            .put("turnComplete", !userIsSpeaking)).toString()
+    }
 
     fun media(type: String, mime: String, data: String): String = JSONObject().put("realtimeInput",
         JSONObject().put(type, JSONObject().put("mimeType", mime).put("data", data))).toString()
@@ -60,7 +72,8 @@ including forgetting; otherwise adapt within this conversation. Never announce a
                         .put("properties", properties).put("required", JSONArray(fields.toList())))
                 }
         }
-        return JSONArray().put(tool("recall_observations", "Retrieve bounded recent session notes. Use timestamps as historical evidence; an empty history means unknown."))
+        return JSONArray().put(tool("acknowledge_view", "Confirm receipt of the current focus-update image by echoing its token silently.", "token"))
+            .put(tool("recall_observations", "Retrieve bounded recent session notes. Use timestamps as historical evidence; an empty history means unknown."))
             .put(tool("note_observation", "Quietly save a directly observed event, object and landmark in the current view.", "observation"))
             .put(tool("preference", "Only when explicitly asked to remember: language=auto/saudi_arabic/standard_arabic/english, detail=brief/balanced/detailed, pace=patient/extra_patient, directions=left_right/clock_face. Use name=forget,value=all to erase memory and preferences.", "name", "value"))
     }
@@ -70,4 +83,3 @@ including forgetting; otherwise adapt within this conversation. Never announce a
             .put("scheduling", if (history == null) "SILENT" else "WHEN_IDLE")
             .put("response", JSONObject().put("accepted", ok).apply { if (history != null) put("history", history) })))).toString()
 }
-

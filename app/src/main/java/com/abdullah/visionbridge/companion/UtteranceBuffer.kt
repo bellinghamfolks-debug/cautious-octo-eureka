@@ -34,4 +34,3 @@ internal class UtteranceBuffer {
     fun snapshot(): List<ByteArray> = chunks.toList()
     fun clear() { chunks.clear(); lastVoice = -10000L; lastChunk = -10000L }
 }
-

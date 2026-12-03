@@ -16,4 +16,3 @@ internal class FocusDeparture {
 
     fun reset() { since = null; retired = false }
 }
-

@@ -66,4 +66,3 @@ class GlassesFocusTest {
         assertEquals(returned, tracker.currentTrackId())
     }
 }
-

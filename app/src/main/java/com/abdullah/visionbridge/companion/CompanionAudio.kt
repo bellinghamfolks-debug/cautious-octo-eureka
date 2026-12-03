@@ -59,7 +59,10 @@ internal class CompanionAudio(
                 if (manager.setCommunicationDevice(headset)) ownRoute = headset
             }
         } else {
-            val available = manager.getDevices(AudioManager.GET_DEVICES_INPUTS).any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+            val available = manager.isBluetoothScoAvailableOffCall &&
+                manager.getDevices(AudioManager.GET_DEVICES_ALL).any {
+                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+                }
             if (available && !scoStarted && !manager.isBluetoothScoOn) {
                 manager.startBluetoothSco()
                 manager.isBluetoothScoOn = true
@@ -188,4 +191,3 @@ internal class CompanionAudio(
         ownsMode = false
     }
 }
-

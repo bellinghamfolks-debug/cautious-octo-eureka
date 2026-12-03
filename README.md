@@ -11,6 +11,8 @@ Talk naturally in Saudi Arabic, Modern Standard Arabic, or English. The companio
 a cropped glasses view, and can notice changes while you are silent. It can recall a recently observed location,
 repeat a label, or change how it gives directions. Current and remembered observations are treated separately.
 The app samples up to one image per second while the scene is active and less frequently when still.
+On a confirmed focus change, playback stops. With Gemini 4 Live the microphone and session stay open while the
+new view is acknowledged. A missing or unacknowledged view drops the old session and restores recent notes.
 A missing or unrecognized glasses window suspends visual input. Android requires fresh consent after it revokes
 a projection. A video connection cannot establish safe footing, traffic clearance or appliance safety.
 

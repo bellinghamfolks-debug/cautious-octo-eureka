@@ -443,8 +443,8 @@ class MediaProjectionService : Service() {
                 // BufferQueue presentation times use CLOCK_MONOTONIC. Drop frames left in a
                 // stalled producer queue; acquisition time alone would make them look fresh.
                 val ageNanos = System.nanoTime() - it.timestamp
-                if (it.timestamp > 0 && ageNanos > 2_000_000_000L) { session.noImage(); return }
-                val captured = elapsed - ageNanos.coerceAtLeast(0L) / 1_000_000L
+                if (it.timestamp <= 0 || ageNanos !in 0..2_000_000_000L) { session.noImage(); return }
+                val captured = elapsed - ageNanos / 1_000_000L
                 if (elapsed - companionSampleAt < 210L) return
                 companionSampleAt = elapsed
                 val source = runCatching { ImageFrameConverter.toBitmap(it) }.getOrNull()
@@ -1170,8 +1170,10 @@ class MediaProjectionService : Service() {
         // foreground notification, so nothing may rebuild it after this point.
         foregroundStarted = false
         resetFrameState()
-        container.liveTransport.stop(reason)
-        container.coordinator.stopSpeech()
+        if (!companionCapture) {
+            container.liveTransport.stop(reason)
+            container.coordinator.stopSpeech()
+        } else container.tts.stop()
 
         if (hadProjection) DiagnosticHub.record("PROJECTION_RELEASED", mapOf("reason" to reason))
         if (diagnosticSessionOpen) {
