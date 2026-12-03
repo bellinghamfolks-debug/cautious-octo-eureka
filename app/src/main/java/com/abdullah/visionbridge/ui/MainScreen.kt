@@ -134,15 +134,17 @@ fun MainScreen(
                             Text("إعادة قراءة النص الحالي")
                         }
                     }
+                    val stopLabel = if (state.capture.companionActive) androidx.compose.ui.res.stringResource(
+                        com.abdullah.visionbridge.R.string.companion_stop) else "إيقاف مشاركة الشاشة والتحليل"
                     Button(
                         onClick = onStopCapture,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(72.dp)
-                            .semantics { contentDescription = "إيقاف مشاركة الشاشة والتحليل" },
+                            .semantics { contentDescription = stopLabel },
                     ) {
                         Icon(Icons.Default.Stop, contentDescription = null)
-                        Text(" إيقاف")
+                        Text(if (state.capture.companionActive) stopLabel else " إيقاف")
                     }
                 } else {
                     // Deliberately enabled without a key: the on-device reader works offline, so a

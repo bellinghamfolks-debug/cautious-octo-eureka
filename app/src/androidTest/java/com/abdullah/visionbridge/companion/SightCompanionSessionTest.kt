@@ -94,6 +94,8 @@ class SightCompanionSessionTest {
             assertEquals("test-handle", resumed.sent.first().getJSONObject("setup").getJSONObject("sessionResumption").getString("handle"))
             first.message(audio)
             assertEquals("late audio from retired socket", 1, mic.packets)
+            resumed.message(audio)
+            assertEquals("a resumed reply must wait for the refreshed glasses frame", 1, mic.packets)
             session.frame(frame, SystemClock.elapsedRealtime())
             session.noImage()
             val fresh = wire().also { it.start() }
@@ -155,6 +157,18 @@ class SightCompanionSessionTest {
             first.recycle()
             second.recycle()
         }
+    }
+
+    @Test fun visualPreferencesRememberHowToDescribeThingsAndCanBeErased() {
+        val store = context.getSharedPreferences("synthetic_companion_preferences", Context.MODE_PRIVATE)
+        val prefs = CompanionPreferences(store)
+        try {
+            assertTrue(prefs.set("visual_cues", "high_contrast"))
+            assertFalse(prefs.set("visual_cues", "unstructured personal information"))
+            assertTrue(CompanionPreferences(store).summary().contains("visual_cues=high_contrast"))
+            prefs.clear()
+            assertTrue(CompanionPreferences(store).summary().isEmpty())
+        } finally { prefs.clear() }
     }
 
     @Test fun cameraOccupiesTheFullOutputWhileOverlappingControlsAreMasked() {

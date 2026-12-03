@@ -11,7 +11,9 @@ internal object CompanionProtocol {
     private const val INSTRUCTION = """You are Sight Companion, a calm, familiar sighted companion for a blind user.
 Speak warmly and briefly in everyday Saudi Arabic by default. Match English or formal Arabic naturally when requested.
 Listen for the user's goal, follow pointing and incomplete references across frames and turns. Give a useful landmark
-and a relative position. Read exact labels, numbers and prices only when legible. Distinguish visible now, last seen,
+and a relative position. Follow the user's stated useful vision: nonvisual landmarks and clock/left-right positions,
+or large high-contrast cues paired with a nonvisual reference. Never assume they see a color or can read a display.
+Read exact labels, numbers and prices only when legible. Distinguish visible now, last seen,
 what the user told you, and inference. For a last-seen question call recall_observations. If you missed it, say so. Ask one short clarification only when useful.
 Let a stutter, repeated syllable or unfinished thought continue. Never finish their sentence. Yield when interrupted.
 Silently watch ordinary activity. Speak unprompted only for a useful meaningful change, without narrating routine motion.
@@ -75,7 +77,7 @@ Never read a focus token aloud. Never announce a tool call or a routine status."
         return JSONArray().put(tool("acknowledge_view", "Confirm receipt of the current focus-update image by echoing its token silently.", "token"))
             .put(tool("recall_observations", "Retrieve bounded recent session notes. Use timestamps as historical evidence; an empty history means unknown."))
             .put(tool("note_observation", "Quietly save a directly observed event, object and landmark in the current view.", "observation"))
-            .put(tool("preference", "Only when explicitly asked to remember: language=auto/saudi_arabic/standard_arabic/english, detail=brief/balanced/detailed, pace=patient/extra_patient, directions=left_right/clock_face. Use name=forget,value=all to erase memory and preferences.", "name", "value"))
+            .put(tool("preference", "Only when explicitly asked to remember: language=auto/saudi_arabic/standard_arabic/english, visual_cues=nonvisual/high_contrast/mixed, detail=brief/balanced/detailed, pace=patient/extra_patient, directions=left_right/clock_face. Use name=forget,value=all to erase memory and preferences.", "name", "value"))
     }
 
     fun toolResult(id: String, name: String, ok: Boolean, history: String? = null): String = JSONObject().put("toolResponse",

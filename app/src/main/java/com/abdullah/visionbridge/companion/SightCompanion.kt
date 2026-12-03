@@ -57,6 +57,7 @@ internal class SightCompanion(
     private var discardAudio = false
     private var focusToken: String? = null
     private var focusSentAt: Long? = null
+    private var focusRequestedAt = 0L
     private var inlineFocusSupported = true
     private var lastStatus = ""
     private var audioFailures = 0
@@ -78,7 +79,11 @@ internal class SightCompanion(
                 while (isActive) {
                     delay(1000)
                     synchronized(this@SightCompanion) {
-                        if (focusSentAt?.let { now()-it > 5000 } == true && now()-voiceAt > prefs.pauseMs()) {
+                        if (focusToken != null && focusSentAt == null && now() - focusRequestedAt > 3000) {
+                            // An extended pan has no settled image to acknowledge. Remain available
+                            // for a spoken question in an audio-only session with historical notes.
+                            retireView()
+                        } else if (focusSentAt?.let { now()-it > 5000 } == true && now()-voiceAt > prefs.pauseMs()) {
                             // An unacknowledged focus is never allowed to leak old audio.
                             inlineFocusSupported = false
                             retireView()
@@ -112,10 +117,7 @@ internal class SightCompanion(
             val departed = departure.observe(decision.reason, captured)
             if ((changed || departed) && (sentFrame != null || resume != null)) {
                 if (ready && inlineFocusSupported && model == CompanionProtocol.MODEL) {
-                    audio.interrupt()
-                    outputText.clear()
-                    focusToken = UUID.randomUUID().toString()
-                    focusSentAt = null
+                    requireFreshView()
                 } else retireView()
             }
             val open = socket ?: return
@@ -160,6 +162,14 @@ internal class SightCompanion(
         if (sentFrame != null || resume != null) retireView()
         waitingNotice = true
         inform("الرفيق ينتظر صورة النظارة. افتح مشاركة المشهد في eSight.")
+    }
+
+    private fun requireFreshView() {
+        audio.interrupt()
+        outputText.clear()
+        focusToken = UUID.randomUUID().toString()
+        focusRequestedAt = now()
+        focusSentAt = null
     }
 
     private fun retireView() {
@@ -246,6 +256,11 @@ internal class SightCompanion(
         root.optJSONObject("error")?.let { lost(open, it.optInt("code"), it.optString("message")); return }
         if (root.has("setupComplete")) {
             ready = true
+            if (resume != null && viewSeen != null && inlineFocusSupported && model == CompanionProtocol.MODEL) {
+                // The provider may resume an interrupted reply. The current glasses view must
+                // cross the same acknowledgement boundary before that socket can play audio.
+                requireFreshView()
+            }
             attempt = 0
             handshake?.cancel()
             val history = if (resume == null) memory.history(now()) else ""
@@ -353,7 +368,7 @@ internal class SightCompanion(
     private fun networkLost(open: WebSocket, wait: Long = (650L shl attempt.coerceAtMost(5))) {
         if (socket !== open || closed) return
         rememberTurn()
-        if (focusToken != null) resume = null
+        if (focusToken != null || !inlineFocusSupported || model != CompanionProtocol.MODEL) resume = null
         handoverSpeech = false
         pendingSpeech.clear()
         disconnect()

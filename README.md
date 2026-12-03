@@ -20,7 +20,7 @@ a projection. A video connection cannot establish safe footing, traffic clearanc
 
 Gemini receives microphone audio and cropped video. Companion mode writes no recordings, frames or transcripts
 to the app's diagnostic archive. Up to 24 short session notes expire after 15 minutes and are cleared on stop.
-Only explicitly requested language, level of detail, pause length and direction preferences persist on the device.
+Only explicitly requested language, useful visual cues, level of detail, pause length and direction preferences persist on the device.
 Ask the companion to forget your preferences to clear them. Cloud processing is subject to the Gemini account's data terms.
 
 Reading mode now treats a return to a confirmed subject as a new visit. **إعادة قراءة النص الحالي** also reopens

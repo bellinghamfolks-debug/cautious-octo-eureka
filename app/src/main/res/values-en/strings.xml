@@ -13,6 +13,7 @@
     <string name="evidence_shortcut_summary">Switch between description, reading, and pause from any app</string>
     <string name="evidence_shortcut_description">Press the accessibility shortcut to cycle between describing, reading, and pausing. The shortcut service receives button presses only.</string>
     <string name="companion_start">Start Sight Companion</string>
+    <string name="companion_stop">Stop Sight Companion</string>
     <string name="companion_privacy">While active, the companion sends your microphone audio and glasses view to Gemini. You can stop it from the notification.</string>
     <string name="companion_notification">Sight Companion is using your microphone and glasses view</string>
     <string name="repeat_reading">Read the current text again</string>

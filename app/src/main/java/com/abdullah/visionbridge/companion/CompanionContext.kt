@@ -52,6 +52,7 @@ internal class CompanionFrames {
 
 internal class CompanionPreferences(private val prefs: android.content.SharedPreferences) {
     private val allowed = mapOf(
+        "visual_cues" to setOf("nonvisual", "high_contrast", "mixed"),
         "language" to setOf("auto", "saudi_arabic", "standard_arabic", "english"),
         "detail" to setOf("brief", "balanced", "detailed"),
         "pace" to setOf("patient", "extra_patient"),
