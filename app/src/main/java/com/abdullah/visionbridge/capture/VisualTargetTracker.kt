@@ -71,6 +71,9 @@ class VisualTargetTracker(
     private var deadline = Long.MAX_VALUE
     private fun withinBudget() = clockNanos() < deadline
     private var reference: TrackedFrame? = null
+    private var visitAnchor: TrackedFrame? = null
+    private var anchorCheck = 0
+    private var anchorMisses = 0
     private var candidate: TrackedFrame? = null
     private var candidateStreak = 0
     private var trackId = 0L
@@ -111,6 +114,23 @@ class VisualTargetTracker(
             // The same subject, wherever it has drifted, turned or zoomed to. The reference moves
             // with it, and the estimated warp seeds the next search, so continuous motion is
             // followed rather than accumulated into a false replacement.
+            // Consecutive frames can match perfectly during a slow pan from shelf A to shelf B.
+            // Occasionally register against the original subject as well. Three settled misses
+            // are needed, so a single bad alignment or a passing hand cannot retire a reading.
+            anchorCheck++
+            val anchor = visitAnchor
+            if (anchor != null && (anchorCheck >= 4 || anchorMisses > 0)) {
+                anchorCheck = 0
+                val match = register(anchor, frame)
+                if (match != null && !isDifferentSubject(match)) anchorMisses = 0
+                else if (++anchorMisses >= 3) {
+                    val residual = StructuralResidual.measure(anchor.plane, frame.plane, Warp.identity())
+                    val evidence = match ?: Registration(Warp.identity(), residual, "anchor_unaligned", null)
+                    motionPrior = Warp.identity()
+                    adopt(frame, advance = true)
+                    return decide(true, "new_target_after_gradual_pan", evidence, residual)
+                }
+            }
             motionPrior = registration.warp
             adopt(frame, advance = false)
             return decide(false, trackedReason(registration), registration, unaligned)
@@ -142,6 +162,9 @@ class VisualTargetTracker(
     @Synchronized
     fun reset() {
         reference = null
+        visitAnchor = null
+        anchorCheck = 0
+        anchorMisses = 0
         candidate = null
         candidateStreak = 0
         motionPrior = Warp.identity()
@@ -151,7 +174,12 @@ class VisualTargetTracker(
     fun currentTrackId(): Long = trackId
 
     private fun adopt(frame: TrackedFrame, advance: Boolean) {
-        if (advance) trackId++
+        if (advance) {
+            trackId++
+            visitAnchor = frame
+            anchorMisses = 0
+            anchorCheck = 0
+        }
         reference = frame
         candidate = null
         candidateStreak = 0

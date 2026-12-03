@@ -68,6 +68,7 @@ class GeminiLiveTransport(
     private val encoder = LiveFrameEncoder()
     private val submitMutex = Mutex()
     private val socketLock = Any()
+    private val messageLock = Any()
     private val stateLock = Any()
 
     private val client = OkHttpClient.Builder()
@@ -185,8 +186,6 @@ class GeminiLiveTransport(
 
     fun supports(settings: AppSettings): Boolean = LiveTransportRouting.carriedByLive(settings)
 
-    /** Whether this capture session has put a frame on the socket yet; see [onVisualTargetChanged]. */
-    fun hasSentFrameThisSession(): Boolean = firstFrameSentThisSession
 
     /**
      * Opens the socket before the first frame needs it.
@@ -517,32 +516,33 @@ class GeminiLiveTransport(
         }
     }
 
-    /**
-     * A target change, acted on only once the session has a view to change from.
-     *
-     * Before the first frame the tracker has no settled reference, and in the 16:33 session it
-     * declared three strong changes in the first half second — before any socket existed —
-     * interrupting nothing but the start-up announcement.
-     */
-    fun onVisualTargetChanged(interruptSpeech: Boolean) {
-        if (!LiveTurnPolicy.honoursTargetChange(firstFrameSentThisSession)) {
-            DiagnosticHub.record(
-                "LIVE_VISUAL_TARGET_CHANGE_IGNORED_WARMUP",
-                mapOf("visualGeneration" to gate.generation(), "interruptSpeech" to interruptSpeech),
-            )
-            return
-        }
-        synchronized(stateLock) {
-            if (interruptSpeech) audioPlayer.interrupt("visual_target_changed")
+    /** A confirmed replacement starts a new reading visit, including when the user returns to A. */
+    fun onVisualTargetChanged(interruptSpeech: Boolean) = synchronized(messageLock) {
+        latestTicket.incrementAndGet()
+        readingSpeaker.reset()
+        if (!LiveTurnPolicy.honoursTargetChange(firstFrameSentThisSession)) return@synchronized
+        val unfinished = synchronized(stateLock) {
+            val previous = responseInFlight
+            activeTurn = null
+            responseInFlight = false
             interruptRequested = interruptSpeech
+            lastAnswerHadText = false
+            lastReservedAtElapsedMs = 0L
+            resetTurnOutputLocked()
+            previous
         }
-        DiagnosticHub.record(
-            "LIVE_VISUAL_TARGET_CHANGED",
-            mapOf("visualGeneration" to gate.generation(), "interruptSpeech" to interruptSpeech),
-        )
+        if (interruptSpeech) audioPlayer.interrupt("visual_target_changed")
+        // The server does not echo a frame ID on its answer. Do not relabel a delayed answer
+        // from the old request as output for the next page.
+        if (unfinished) {
+            resumptionHandle = null
+            resumptionOwner = null
+            invalidateSocket("superseded_unfinished_turn")
+        }
     }
 
-    fun stop(reason: String = "capture_stopped") {
+    fun stop(reason: String = "capture_stopped") = synchronized(messageLock) {
+        latestTicket.incrementAndGet()
         watchdogJob?.cancel()
         watchdogJob = null
         synchronized(stateLock) {
@@ -706,7 +706,7 @@ class GeminiLiveTransport(
             )
         }
 
-        override fun onMessage(webSocket: WebSocket, text: String) {
+        override fun onMessage(webSocket: WebSocket, text: String) = synchronized(messageLock) {
             if (isCurrent(webSocket, expectedFingerprint)) handleServerMessage(text, ready, attempt)
         }
 
@@ -714,7 +714,7 @@ class GeminiLiveTransport(
          * Gemini Live answers in binary frames. Without this override OkHttp hands every server
          * message to the no-op default and the session is deaf while looking healthy.
          */
-        override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+        override fun onMessage(webSocket: WebSocket, bytes: ByteString) = synchronized(messageLock) {
             if (isCurrent(webSocket, expectedFingerprint)) {
                 handleServerMessage(bytes.string(Charsets.UTF_8), ready, attempt)
             }
@@ -1025,7 +1025,7 @@ class GeminiLiveTransport(
     private fun publishReportedText(turn: AnalysisTurn, text: String, scene: String) {
         val first: Boolean
         synchronized(stateLock) {
-            if (activeTurn !== turn) return
+            if (activeTurn !== turn || !stillAnswerable(turn)) return
             transcript = StringBuilder(text)
             toolTextForTurn = true
             first = !firstTextSeen
@@ -1043,7 +1043,7 @@ class GeminiLiveTransport(
                 turn = turn,
             )
         )
-        if (speechEnabled) {
+        if (speechEnabled && stillAnswerable(turn)) {
             readingSpeaker.speak(
                 text = text,
                 rate = speechRate,
@@ -1137,12 +1137,9 @@ class GeminiLiveTransport(
         )
     }
 
-    /**
-     * Whether output for [turn] may still be used. A description expires the moment the view moves;
-     * a reading does not — see [LiveTurnPolicy.keepsAnswerAfterViewMoved].
-     */
+    /** New speech must still belong to the frame accepted by the live turn gate. */
     private fun stillAnswerable(turn: AnalysisTurn): Boolean =
-        LiveTurnPolicy.keepsAnswerAfterViewMoved(turn.mode) || gate.rejection(turn) == null
+        gate.rejection(turn) == null
 
     private fun recordFirstText(turn: AnalysisTurn, channel: String) {
         val now = SystemClock.elapsedRealtimeNanos()

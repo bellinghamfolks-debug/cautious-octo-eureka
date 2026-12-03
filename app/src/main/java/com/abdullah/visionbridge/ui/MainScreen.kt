@@ -54,6 +54,8 @@ fun MainScreen(
     onStartCapture: () -> Unit,
     onStopCapture: () -> Unit,
     onMessageConsumed: () -> Unit,
+    onStartCompanion: () -> Unit,
+    onRepeatReading: () -> Unit,
 ) {
     val snackbarHost = remember { SnackbarHostState() }
 
@@ -89,34 +91,49 @@ fun MainScreen(
                     modifier = Modifier.semantics { heading() },
                 )
 
-                StatusCard(state)
+                if (state.capture.companionActive) {
+                    Text(state.capture.status, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                } else StatusCard(state)
 
-                SectionTitle("وضع التشغيل")
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    FilterChip(
-                        selected = state.settings.mode == AnalysisMode.TEXT_READING,
-                        onClick = { onModeChange(AnalysisMode.TEXT_READING) },
-                        label = { Text("قراءة النص") },
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(56.dp)
-                            .semantics { contentDescription = "اختيار قراءة النص العربي والإنجليزي" },
-                    )
-                    FilterChip(
-                        selected = state.settings.mode == AnalysisMode.SCENE_DESCRIPTION,
-                        onClick = { onModeChange(AnalysisMode.SCENE_DESCRIPTION) },
-                        label = { Text("وصف المشهد") },
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(56.dp)
-                            .semantics { contentDescription = "اختيار وصف المشهد والعوائق الظاهرة" },
-                    )
+                if (!state.capture.companionActive) {
+                    Button(onClick = onStartCompanion, modifier = Modifier.fillMaxWidth().height(64.dp)) {
+                        Text(androidx.compose.ui.res.stringResource(com.abdullah.visionbridge.R.string.companion_start))
+                    }
+                    Text(androidx.compose.ui.res.stringResource(com.abdullah.visionbridge.R.string.companion_privacy))
                 }
+                if (!state.capture.companionActive) {
+                    SectionTitle("وضع التشغيل")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        FilterChip(
+                            selected = state.settings.mode == AnalysisMode.TEXT_READING,
+                            onClick = { onModeChange(AnalysisMode.TEXT_READING) },
+                            label = { Text("قراءة النص") },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(56.dp)
+                                .semantics { contentDescription = "اختيار قراءة النص العربي والإنجليزي" },
+                        )
+                        FilterChip(
+                            selected = state.settings.mode == AnalysisMode.SCENE_DESCRIPTION,
+                            onClick = { onModeChange(AnalysisMode.SCENE_DESCRIPTION) },
+                            label = { Text("وصف المشهد") },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(56.dp)
+                                .semantics { contentDescription = "اختيار وصف المشهد والعوائق الظاهرة" },
+                        )
+                    }
 
+                }
                 if (state.capture.isRunning) {
+                    if (!state.capture.companionActive && state.settings.mode == AnalysisMode.TEXT_READING) {
+                        OutlinedButton(onClick = onRepeatReading, modifier = Modifier.fillMaxWidth().height(56.dp)) {
+                            Text("إعادة قراءة النص الحالي")
+                        }
+                    }
                     Button(
                         onClick = onStopCapture,
                         modifier = Modifier

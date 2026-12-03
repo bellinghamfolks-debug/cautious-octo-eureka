@@ -1,5 +1,28 @@
 # VisionBridge
 
+## Sight Companion · الرفيق المبصر
+
+Choose **بدء الرفيق المبصر** on the home screen. A saved Gemini API key and internet connection are required.
+Grant microphone access and Android's screen-sharing consent, then share the eSight **Share Your View** window.
+If VisionBridge already owns a projection, this action reuses it. Stop from the app or the ongoing notification.
+Other modes keep their own settings. The microphone is opened only for Sight Companion.
+
+Talk naturally in Saudi Arabic, Modern Standard Arabic, or English. The companion receives full-duplex audio and
+a cropped glasses view, and can notice changes while you are silent. It can recall a recently observed location,
+repeat a label, or change how it gives directions. Current and remembered observations are treated separately.
+The app samples up to one image per second while the scene is active and less frequently when still.
+A missing or unrecognized glasses window suspends visual input. Android requires fresh consent after it revokes
+a projection. A video connection cannot establish safe footing, traffic clearance or appliance safety.
+
+Gemini receives microphone audio and cropped video. Companion mode writes no recordings, frames or transcripts
+to the app's diagnostic archive. Up to 24 short session notes expire after 15 minutes and are cleared on stop.
+Only explicitly requested language, level of detail, pause length and direction preferences persist on the device.
+Ask the companion to forget your preferences to clear them. Cloud processing is subject to the Gemini account's data terms.
+
+Reading mode now treats a return to a confirmed subject as a new visit. **إعادة قراءة النص الحالي** also reopens
+the reading while the page is still in view. A confirmed target change retires outstanding responses.
+
+
 تطبيق أندرويد أصلي بلغة Kotlin مخصص للمكفوفين وضعاف البصر. يلتقط، بعد موافقة المستخدم، ما يظهر في نافذة تطبيق النظارة أو على شاشة الهاتف باستخدام `MediaProjection`، ثم يقدّم:
 
 - قراءة نص عربية وإنجليزية تحافظ على ترتيب المقاطع كما تظهر بصرياً.

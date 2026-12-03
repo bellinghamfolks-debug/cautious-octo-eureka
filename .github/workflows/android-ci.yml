@@ -67,7 +67,7 @@ jobs:
   candidate:
     name: Package isolated device-test candidate
     needs: [build, device]
-    if: github.ref == 'refs/heads/codex/visionbridge-frame-integrity' && contains(github.event.head_commit.message, '[device-candidate]')
+    if: (github.ref == 'refs/heads/codex/visionbridge-frame-integrity' || github.ref == 'refs/heads/codex/visionbridge-sight-companion') && contains(github.event.head_commit.message, '[device-candidate]')
     runs-on: ubuntu-latest
     timeout-minutes: 25
     # Needed only by the release step below; every other step reads.
@@ -198,6 +198,7 @@ jobs:
       # release stays a prerelease and is never marked latest, so a test candidate signed
       # with the debug key cannot be mistaken for an approved release.
       - name: Publish the candidate to a fixed download address
+        if: github.ref == 'refs/heads/codex/visionbridge-frame-integrity'
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash

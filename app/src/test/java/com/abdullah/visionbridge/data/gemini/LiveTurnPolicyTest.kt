@@ -129,25 +129,6 @@ class LiveTurnPolicyTest {
 
     // region 17:28 session: answers thrown away because the camera moved
 
-    @Test
-    fun `a reading that arrives after the view moved is still read`() {
-        // 72.28 a small head movement; 73.21 the answer to the frame before it, marked stale.
-        assertTrue(LiveTurnPolicy.keepsAnswerAfterViewMoved(AnalysisMode.TEXT_READING))
-    }
-
-    @Test
-    fun `a description that arrives after the view moved is not`() {
-        assertFalse(LiveTurnPolicy.keepsAnswerAfterViewMoved(AnalysisMode.SCENE_DESCRIPTION))
-    }
-
-    @Test
-    fun `moving the camera does not cut a reading, only a different page does`() {
-        // 66.04, 71.15, 103.40: the chemistry summary cut and restarted from its first line.
-        assertFalse(LiveTurnPolicy.cutsSpeechOnTargetChange(AnalysisMode.TEXT_READING, true))
-        assertTrue(LiveTurnPolicy.cutsSpeechOnTargetChange(AnalysisMode.SCENE_DESCRIPTION, true))
-        assertFalse(LiveTurnPolicy.cutsSpeechOnTargetChange(AnalysisMode.SCENE_DESCRIPTION, false))
-    }
-
     // endregion
 
     // region 5.63 / 5.91 / 6.18 s: three frames in half a second

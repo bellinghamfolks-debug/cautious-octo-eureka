@@ -1,0 +1,180 @@
+package com.abdullah.visionbridge.companion
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.media.*
+import android.media.audiofx.AcousticEchoCanceler
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import androidx.core.content.ContextCompat
+import java.util.ArrayDeque
+import kotlin.concurrent.thread
+
+internal interface DuplexAudio {
+    fun start()
+    fun interrupt()
+    fun offer(bytes: ByteArray): Boolean
+    fun close()
+}
+
+/** A session owns the communication route, recorder, playback queue and echo canceller together. */
+@Suppress("DEPRECATION")
+internal class CompanionAudio(
+    private val context: Context,
+    private val input: (ByteArray) -> Unit,
+    private val failed: () -> Unit,
+) : DuplexAudio {
+    private val manager = context.getSystemService(AudioManager::class.java)
+    private val queue = ArrayDeque<ByteArray>()
+    private val lock = Object()
+    private var queued = 0
+    private var generation = 0L
+    @Volatile private var running = false
+    private var recorder: AudioRecord? = null
+    private var player: AudioTrack? = null
+    private var echo: AcousticEchoCanceler? = null
+    private var previousMode = AudioManager.MODE_NORMAL
+    private var previousRoute: AudioDeviceInfo? = null
+    private var ownRoute: AudioDeviceInfo? = null
+    private var scoStarted = false
+    private var registered = false
+    private var ownsMode = false
+    private val devices = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<AudioDeviceInfo>) = route()
+        override fun onAudioDevicesRemoved(removedDevices: Array<AudioDeviceInfo>) = route()
+    }
+
+    @Synchronized private fun route() {
+        if (!running) return
+        if (Build.VERSION.SDK_INT >= 31) {
+            val headset = manager.availableCommunicationDevices.firstOrNull {
+                it.type == AudioDeviceInfo.TYPE_BLE_HEADSET || it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET || it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+            }
+            if (headset != null && headset.id != manager.communicationDevice?.id) {
+                if (manager.setCommunicationDevice(headset)) ownRoute = headset
+            }
+        } else {
+            val available = manager.getDevices(AudioManager.GET_DEVICES_INPUTS).any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+            if (available && !scoStarted && !manager.isBluetoothScoOn) {
+                manager.startBluetoothSco()
+                manager.isBluetoothScoOn = true
+                scoStarted = true
+            } else if (!available && scoStarted) {
+                manager.stopBluetoothSco()
+                manager.isBluetoothScoOn = false
+                scoStarted = false
+            }
+        }
+    }
+
+    @Synchronized override fun start() {
+        check(ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
+        previousMode = manager.mode
+        if (Build.VERSION.SDK_INT >= 31) previousRoute = manager.communicationDevice
+        manager.mode = AudioManager.MODE_IN_COMMUNICATION
+        ownsMode = true
+        running = true
+        route()
+        manager.registerAudioDeviceCallback(devices, Handler(Looper.getMainLooper()))
+        registered = true
+        val minIn = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        val record = AudioRecord.Builder().setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+            .setAudioFormat(format(16000, AudioFormat.CHANNEL_IN_MONO)).setBufferSizeInBytes(maxOf(6400, minIn * 2)).build()
+        recorder = record
+        check(record.state == AudioRecord.STATE_INITIALIZED)
+        if (AcousticEchoCanceler.isAvailable()) {
+            echo = runCatching { AcousticEchoCanceler.create(record.audioSessionId)?.apply { enabled = true } }.getOrNull()
+        }
+        val minOut = AudioTrack.getMinBufferSize(24000, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        val track = AudioTrack.Builder().setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+            .setAudioFormat(format(24000, AudioFormat.CHANNEL_OUT_MONO)).setBufferSizeInBytes(maxOf(4800,minOut * 2))
+            .setTransferMode(AudioTrack.MODE_STREAM).build()
+        player = track
+        check(track.state == AudioTrack.STATE_INITIALIZED)
+        track.play()
+        record.startRecording()
+        check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING)
+        thread(name = "sight-companion-mic", isDaemon = true) {
+            val buffer = ByteArray(1280) // 40 ms at 16 kHz. Never replay microphone history after a network outage.
+            try {
+                while (running) {
+                    val count = record.read(buffer, 0, buffer.size, AudioRecord.READ_BLOCKING)
+                    if (count < 0) { if (running) failed(); break }
+                    if (count > 0 && running) input(buffer.copyOf(count))
+                }
+            } catch (_: RuntimeException) { if (running) failed() }
+        }
+        thread(name = "sight-companion-voice", isDaemon = true) {
+            try { play(track) } catch (_: RuntimeException) { if (running) failed() }
+        }
+    }
+
+    private fun format(rate: Int, channel: Int) = AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+        .setSampleRate(rate).setChannelMask(channel).build()
+
+    private fun play(track: AudioTrack) {
+        while (running) {
+            val (epoch, bytes) = synchronized(lock) {
+                while (running && queue.isEmpty()) lock.wait()
+                if (!running) return
+                val bytes = queue.removeFirst()
+                queued -= bytes.size
+                generation to bytes
+            }
+            var offset = 0
+            while (offset < bytes.size && running) {
+                val n = synchronized(lock) {
+                    if (!running || epoch != generation) return@synchronized null
+                    track.write(bytes, offset, bytes.size - offset, AudioTrack.WRITE_NON_BLOCKING)
+                } ?: break
+                if (n < 0) { if (running) failed(); return }
+                if (n == 0) Thread.sleep(8) else offset += n
+            }
+        }
+    }
+
+    override fun offer(bytes: ByteArray): Boolean = synchronized(lock) {
+        if (!running || bytes.size + queued > 48000 * 10) return false
+        queue.addLast(bytes)
+        queued += bytes.size
+        lock.notifyAll()
+        true
+    }
+
+    override fun interrupt() = synchronized(lock) {
+        generation++
+        queue.clear()
+        queued = 0
+        player?.let { track ->
+            runCatching { track.pause(); track.flush(); if (running) track.play() }
+        }
+        Unit
+    }
+
+    @Synchronized override fun close() {
+        running = false
+        synchronized(lock) { interrupt(); lock.notifyAll(); player?.release(); player = null }
+        runCatching { recorder?.stop() }
+        recorder?.release()
+        recorder = null
+        echo?.release()
+        echo = null
+        if (registered) manager.unregisterAudioDeviceCallback(devices)
+        registered = false
+        if (Build.VERSION.SDK_INT >= 31) {
+            if (ownRoute != null && manager.communicationDevice?.id == ownRoute?.id) {
+                manager.clearCommunicationDevice()
+                previousRoute?.let { old -> manager.availableCommunicationDevices.firstOrNull { it.id == old.id }?.let(manager::setCommunicationDevice) }
+            }
+        } else if (scoStarted) { manager.stopBluetoothSco(); manager.isBluetoothScoOn = false }
+        ownRoute = null
+        scoStarted = false
+        if (ownsMode && manager.mode == AudioManager.MODE_IN_COMMUNICATION) manager.mode = previousMode
+        ownsMode = false
+    }
+}
+

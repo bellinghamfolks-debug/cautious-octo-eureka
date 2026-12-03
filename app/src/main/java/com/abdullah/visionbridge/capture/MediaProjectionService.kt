@@ -28,12 +28,13 @@ import com.abdullah.visionbridge.R
 import com.abdullah.visionbridge.VisionBridgeApp
 import com.abdullah.visionbridge.accessibility.EvidenceShortcut
 import com.abdullah.visionbridge.capture.vision.EsightViewportCalibration
+import com.abdullah.visionbridge.capture.vision.EsightShareLayout
+import com.abdullah.visionbridge.companion.SightCompanion
 import com.abdullah.visionbridge.capture.vision.Viewport
 import com.abdullah.visionbridge.data.diagnostics.DiagnosticHub
 import com.abdullah.visionbridge.data.diagnostics.FrameStages
 import com.abdullah.visionbridge.data.diagnostics.DiagnosticTrace
 import com.abdullah.visionbridge.data.gemini.LiveTransportRouting
-import com.abdullah.visionbridge.data.gemini.LiveTurnPolicy
 import com.abdullah.visionbridge.domain.model.AnalysisMode
 import com.abdullah.visionbridge.domain.model.AppSettings
 import com.abdullah.visionbridge.domain.model.CaptureProfile
@@ -117,6 +118,12 @@ class MediaProjectionService : Service() {
     private var pendingFrame: PendingFrame? = null
     private var lastFrameAt = 0L
     private var lastPreviewAt = 0L
+    @Volatile private var companionCapture = false
+    @Volatile private var companionSession: SightCompanion? = null
+    private var companionSampleAt = -1000L
+    private var glassesLayoutSeen = false
+    private var glassesMissingSince: Long? = null
+    private var glassesViewRetired = false
     private var diagnosticSessionOpen = false
     private var unavailableFeedSince = 0L
     private var lastUnavailableFeedNoticeAt = 0L
@@ -194,7 +201,7 @@ class MediaProjectionService : Service() {
                 // The notification action carries the state in its label, and that label is the
                 // only readout a user gets who reaches the switch through the shade rather than
                 // through the accessibility button.
-                if (evidenceChanged && foregroundStarted) startAsForeground()
+                if ((evidenceChanged || viewportPolicyChanged) && foregroundStarted) startAsForeground()
             }
         }
         DiagnosticHub.record("CAPTURE_SERVICE_CREATED")
@@ -207,7 +214,13 @@ class MediaProjectionService : Service() {
         )
         when (intent?.action) {
             ACTION_START -> {
-                startAsForeground()
+                if (mediaProjection != null) return START_NOT_STICKY
+                companionCapture = intent.getBooleanExtra(EXTRA_COMPANION, false)
+                try { startAsForeground() } catch (_: SecurityException) {
+                    container.runtime.stopped("تعذر بدء المشاركة. تحقق من أذونات الشاشة والميكروفون.")
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
                 val resultData = intent.parcelableIntentExtra(EXTRA_RESULT_DATA)
                 if (resultCode == Activity.RESULT_OK && resultData != null) {
@@ -218,12 +231,49 @@ class MediaProjectionService : Service() {
                     stopSelf()
                 }
             }
+            ACTION_START_COMPANION -> {
+                if (mediaProjection != null && !companionCapture) {
+                    companionCapture = true
+                    try {
+                        startAsForeground()
+                        captureHandler?.post {
+                            if (mediaProjection != null && companionSession == null) {
+                                frameJob?.cancel()
+                                synchronized(frameQueueLock) {
+                                    pendingFrame?.bitmap?.recycle()
+                                    pendingFrame = null
+                                }
+                                container.coordinator.stopSpeech()
+                                container.liveTransport.stop("companion_handover")
+                                if (diagnosticSessionOpen) {
+                                    diagnosticSessionOpen = false
+                                    runBlocking(Dispatchers.IO) { DiagnosticHub.endSession("companion_handover") }
+                                }
+                                startCompanionSession()
+                            }
+                        }
+                    } catch (_: SecurityException) {
+                        companionCapture = false
+                        container.runtime.notice("تعذر فتح الميكروفون. افتح الرفيق من شاشة التطبيق.")
+                    }
+                } else if (mediaProjection == null) {
+                    stopSelf()
+                }
+            }
             ACTION_MARK_PROBLEM -> {
                 DiagnosticHub.markProblemAsync("تم تحديد لحظة المشكلة من إشعار VisionBridge")
                 DiagnosticHub.record("PROBLEM_MARKED_FROM_NOTIFICATION")
                 container.runtime.notice("تم تسجيل لحظة المشكلة في ملف التشخيص")
             }
-            ACTION_TOGGLE_EVIDENCE -> toggleEvidenceCapture()
+            ACTION_TOGGLE_EVIDENCE -> if (!companionCapture) toggleEvidenceCapture()
+            ACTION_REPEAT -> if (!companionCapture && mediaProjection != null) captureHandler?.post {
+                if (activeSettings.mode == AnalysisMode.TEXT_READING) {
+                    container.coordinator.onVisualTargetChanged(true)
+                    container.liveTransport.onVisualTargetChanged(true)
+                    lastFrameAt = 0
+                    container.runtime.notice("ستُعاد قراءة النص من الصورة التالية")
+                }
+            }
             ACTION_STOP -> {
                 releaseProjection(stopProjection = true, reason = "user_stopped_capture")
                 container.runtime.stopped()
@@ -281,10 +331,14 @@ class MediaProjectionService : Service() {
             return
         }
         runCatching {
-            runBlocking(Dispatchers.IO) {
-                DiagnosticHub.startSession(settingsMap(activeSettings))
+            glassesLayoutSeen = false
+            glassesMissingSince = null
+            glassesViewRetired = false
+            viewportResolver.reset()
+            if (!companionCapture) {
+                runBlocking(Dispatchers.IO) { DiagnosticHub.startSession(settingsMap(activeSettings)) }
+                diagnosticSessionOpen = true
             }
-            diagnosticSessionOpen = true
 
             val projection = projectionManager.getMediaProjection(resultCode, resultData)
                 ?: error("تعذر إنشاء جلسة MediaProjection")
@@ -309,9 +363,10 @@ class MediaProjectionService : Service() {
             appliedCaptureHeight = height
             resetFrameState()
             container.coordinator.reset()
-            container.runtime.started()
-            serviceScope.launch {
-                container.liveTransport.preconnect(activeSettings)
+            if (companionCapture) startCompanionSession()
+            else {
+                container.runtime.started()
+                serviceScope.launch { container.liveTransport.preconnect(activeSettings) }
             }
             DiagnosticHub.record(
                 "PROJECTION_STARTED",
@@ -330,6 +385,22 @@ class MediaProjectionService : Service() {
         }
     }
 
+    private fun startCompanionSession() {
+        container.runtime.started(true)
+        val session = SightCompanion(this, container.apiKeyStore, container.runtime::notice, terminal = { reason ->
+            Handler(mainLooper).post {
+                if (companionSession != null) {
+                    releaseProjection(true, "companion_unavailable")
+                    container.runtime.stopped(reason)
+                    container.tts.speakUrgentNotice(reason)
+                    stopSelf()
+                }
+            }
+        })
+        companionSession = session
+        session.start()
+    }
+
     private fun createImageReader(width: Int, height: Int): ImageReader =
         ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3).apply {
             setOnImageAvailableListener({ reader -> consumeLatestFrame(reader) }, captureHandler)
@@ -345,13 +416,33 @@ class MediaProjectionService : Service() {
             capturedAtEpochMs = acquiredAtEpochMs,
             capturedAtElapsedNanos = acquiredAtElapsedNanos,
         )
-        DiagnosticHub.observeTrace(trace)
+        if (!companionCapture) DiagnosticHub.observeTrace(trace)
 
         val image = runCatching { reader.acquireLatestImage() }.getOrElse { error ->
             DiagnosticHub.failure("ACQUIRE_LATEST_IMAGE", error, trace.fields())
             return
         } ?: return
 
+        if (reader !== imageReader) { image.close(); return }
+        if (companionCapture) {
+            image.use {
+                val session = companionSession ?: return
+                val elapsed = SystemClock.elapsedRealtime()
+                if (elapsed - companionSampleAt < 210L) return
+                companionSampleAt = elapsed
+                val source = runCatching { ImageFrameConverter.toBitmap(it) }.getOrNull()
+                if (source == null) { session.noImage(); return }
+                try {
+                    val layout = EsightShareLayout.detect(BitmapFrames.aspectPlane(source, 320), source.width, source.height)
+                    if (layout == null) session.noImage()
+                    else {
+                        val view = GlassesFrame.crop(source, layout)
+                        try { session.frame(view, elapsed) } finally { view.recycle() }
+                    }
+                } finally { source.recycle() }
+            }
+            return
+        }
         val imageTimestampNanos=image.timestamp
         val conversionStarted = SystemClock.elapsedRealtimeNanos()
         val bitmap = try {
@@ -436,10 +527,12 @@ class MediaProjectionService : Service() {
             return
         }
 
+        // Measure quality and focus on the same pixels that will reach either reader.
+        val view = cropToViewport(bitmap, trace) ?: return
         val detectorStarted = SystemClock.elapsedRealtimeNanos()
         // Usability is cheap. QualityRetryPolicy handles stability/retries for both cloud and local
         // text, so an early detector acceptance cannot latch an unreadable stable target.
-        val changeDecision=frameChangeDetector.evaluateFast(bitmap,0.0,0.0)
+        val changeDecision=frameChangeDetector.evaluateFast(view,0.0,0.0)
         val detectorMs=(SystemClock.elapsedRealtimeNanos()-detectorStarted)/1_000_000.0
         FrameStages.record(trace,"changeDetection",detectorStarted)
         val changeThresholds=Pair(0.0,0.0)
@@ -469,7 +562,7 @@ class MediaProjectionService : Service() {
             // repairs, and only the picture separates them.
             if (changeDecision.reason.startsWith("quality_")) {
                 DiagnosticHub.evidence(
-                    bitmap = bitmap,
+                    bitmap = view,
                     frameId = trace.frameId,
                     reason = changeDecision.reason,
                     fields = mapOf(
@@ -484,18 +577,13 @@ class MediaProjectionService : Service() {
                     ),
                 )
             }
-            recordDroppedFrame(bitmap, trace, "change_detector_rejected", changeFields)
-            bitmap.recycle()
+            recordDroppedFrame(view, trace, "change_detector_rejected", changeFields)
+            view.recycle()
             return
         }
         unavailableFeedSince = 0L
+        glassesViewRetired = false
         lastFrameAt = now
-
-        // Everything below this line works on the live camera image rather than on the mirrored
-        // screen that carries it. Done here, before the tracker, so the subject's motion, its
-        // measured text height, its fingerprint and the frame the model is shown are all about the
-        // same thing — the view — and none of them are about eSight's own controls.
-        val view = cropToViewport(bitmap, trace)
 
         val scene = settings.mode == AnalysisMode.SCENE_DESCRIPTION
 
@@ -547,25 +635,14 @@ class MediaProjectionService : Service() {
                         ),
                     ),
                 )
-                if (
-                    policy.action != SmartTargetInterruptionPolicy.Action.NONE &&
-                    !container.liveTransport.hasSentFrameThisSession()
-                ) {
-                    // Nothing has been sent yet, so there is no answer to invalidate and no reading
-                    // to cut. In the 2026-09-26 16:33 session the tracker declared three strong
-                    // changes in the first half second, before any socket existed.
-                    DiagnosticHub.record(
-                        "SMART_TARGET_TRANSITION_IGNORED_WARMUP",
-                        trace.fields(mapOf("action" to policy.action.name)),
-                    )
-                } else if (policy.action != SmartTargetInterruptionPolicy.Action.NONE) {
+                if (policy.action != SmartTargetInterruptionPolicy.Action.NONE) {
                     val interruptNow = settings.interruptSpeechOnVisualChange &&
                         policy.action == SmartTargetInterruptionPolicy.Action.IMMEDIATE
                     // The transport still hears the full decision, so a strong change sends the
                     // new view at once. Whether the voice stops is the policy's call: a reading is
                     // cut by a different page arriving, not by the camera moving.
                     container.coordinator.onVisualTargetChanged(
-                        LiveTurnPolicy.cutsSpeechOnTargetChange(settings.mode, interruptNow),
+                        interruptNow,
                     )
                     container.liveTransport.onVisualTargetChanged(interruptNow)
                     DiagnosticHub.record(
@@ -575,7 +652,7 @@ class MediaProjectionService : Service() {
                                 "lane" to "GEMINI_LIVE",
                                 "action" to policy.action.name,
                                 "interruptSettingEnabled" to settings.interruptSpeechOnVisualChange,
-                                "speechInterruptedNow" to LiveTurnPolicy.cutsSpeechOnTargetChange(settings.mode, interruptNow),
+                                "speechInterruptedNow" to interruptNow,
                                 "liveGenerationInvalidated" to true,
                                 "latestFrameWillWin" to true,
                             ),
@@ -660,6 +737,7 @@ class MediaProjectionService : Service() {
                     ),
                 ),
             )
+            val submittedGeneration = container.runtime.turnGate.generation()
             serviceScope.launch {
                 val handledByLive = try {
                     container.liveTransport.submitFrame(view, trace, settings, ticket)
@@ -670,7 +748,8 @@ class MediaProjectionService : Service() {
                     DiagnosticHub.failure("LIVE_SUBMISSION", error, trace.fields())
                     false
                 }
-                if (handledByLive) {
+                if (handledByLive || submittedGeneration != container.runtime.turnGate.generation() ||
+                    mediaProjection == null || companionCapture) {
                     view.recycle()
                 } else {
                     DiagnosticHub.record(
@@ -789,10 +868,13 @@ class MediaProjectionService : Service() {
             return
         }
 
-        container.coordinator.imageUnavailable()
-        container.liveTransport.onVisualTargetChanged(true)
         if (unavailableFeedSince == 0L) unavailableFeedSince = now
         val unavailableForMs = now - unavailableFeedSince
+        if (unavailableForMs >= 450 && !glassesViewRetired) {
+            glassesViewRetired = true
+            container.coordinator.imageUnavailable()
+            container.liveTransport.onVisualTargetChanged(true)
+        }
         if (
             unavailableForMs < UNAVAILABLE_FEED_NOTICE_AFTER_MS ||
             now - lastUnavailableFeedNoticeAt < UNAVAILABLE_FEED_NOTICE_REPEAT_MS
@@ -1027,6 +1109,8 @@ class MediaProjectionService : Service() {
     }
 
     private fun releaseProjection(stopProjection: Boolean, reason: String) {
+        companionSession?.close()
+        companionSession = null
         val hadProjection = mediaProjection != null || virtualDisplay != null || imageReader != null
         frameJob?.cancel()
         frameJob = null
@@ -1114,10 +1198,32 @@ class MediaProjectionService : Service() {
      * text. The real Share Your View geometry is stable even when the camera points at a dark room,
      * a white page or a dense energy label, so content must never be allowed to move the crop.
      */
-    private fun cropToViewport(source: Bitmap, trace: DiagnosticTrace): Bitmap {
+    private fun cropToViewport(source: Bitmap, trace: DiagnosticTrace): Bitmap? {
         val started = SystemClock.elapsedRealtimeNanos()
+        val plane = BitmapFrames.aspectPlane(source, 320)
+        val glasses = EsightShareLayout.detect(plane, source.width, source.height)
+        if (glasses != null) {
+            glassesLayoutSeen = true
+            glassesMissingSince = null
+            activeViewport = glasses.camera
+            DiagnosticHub.record("VIEWPORT_RESOLVED", trace.fields(glasses.camera.fields() +
+                mapOf("strategy" to "ESIGHT_CONTROL_LANDMARKS", "unresolved" to false)))
+            return try { GlassesFrame.crop(source, glasses) } finally { source.recycle() }
+        }
+        if (glassesLayoutSeen) {
+            val now = SystemClock.elapsedRealtime()
+            val missing = glassesMissingSince ?: now.also { glassesMissingSince = it }
+            if (!glassesViewRetired && now - missing >= 450L) {
+                glassesViewRetired = true
+                container.coordinator.onVisualTargetChanged(true)
+                container.liveTransport.onVisualTargetChanged(true)
+                container.runtime.notice("بانتظار عودة صورة النظارة")
+            }
+            source.recycle()
+            return null
+        }
         val resolution = viewportResolver.resolve(
-            BitmapFrames.aspectPlane(source), source.width, source.height,
+            plane, source.width, source.height,
             activeSettings.viewportMode, activeSettings.mode,
         )
         val applied = resolution.rect
@@ -1225,21 +1331,32 @@ class MediaProjectionService : Service() {
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(getString(R.string.notification_title))
-            .setContentText(getString(R.string.notification_text))
+            .setContentText(getString(if (companionCapture) R.string.companion_notification else R.string.notification_text))
             .setContentIntent(openIntent)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
-            .addAction(0, getString(evidenceLabel), evidenceIntent)
-            .addAction(0, getString(R.string.notification_mark_problem), problemIntent)
             .addAction(0, getString(R.string.notification_stop), stopIntent)
+            .apply {
+                if (!companionCapture) {
+                    addAction(0, getString(evidenceLabel), evidenceIntent)
+                    if (activeSettings.mode == AnalysisMode.TEXT_READING) {
+                        addAction(0, getString(R.string.repeat_reading), PendingIntent.getService(
+                            this@MediaProjectionService, 5, repeatIntent(this@MediaProjectionService),
+                            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE))
+                    }
+                    addAction(0, getString(R.string.notification_mark_problem), problemIntent)
+                }
+            }
             .build()
 
         ServiceCompat.startForeground(
             this,
             NOTIFICATION_ID,
             notification,
-            if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION else 0,
+            if (Build.VERSION.SDK_INT >= 30 && companionCapture)
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            else if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION else 0,
         )
         foregroundStarted = true
     }
@@ -1395,9 +1512,18 @@ class MediaProjectionService : Service() {
         private const val SCREEN_OFF_MESSAGE =
             "شاشة الهاتف مطفأة، لذلك توقف وصول الصورة. شغّل الشاشة، ويفضل زيادة مهلة القفل التلقائي من إعدادات الهاتف."
 
-        fun startIntent(context: Context, resultCode: Int, resultData: Intent) =
+        private const val EXTRA_COMPANION = "sight_companion"
+        private const val ACTION_START_COMPANION = "com.abdullah.visionbridge.START_SIGHT_COMPANION"
+        fun companionIntent(context: Context) = Intent(context, MediaProjectionService::class.java).setAction(ACTION_START_COMPANION)
+
+        private const val ACTION_REPEAT = "com.abdullah.visionbridge.REPEAT_READING"
+
+        fun repeatIntent(context: Context) = Intent(context, MediaProjectionService::class.java).setAction(ACTION_REPEAT)
+
+        fun startIntent(context: Context, resultCode: Int, resultData: Intent, companion: Boolean = false) =
             Intent(context, MediaProjectionService::class.java).apply {
                 action = ACTION_START
+                putExtra(EXTRA_COMPANION, companion)
                 putExtra(EXTRA_RESULT_CODE, resultCode)
                 putExtra(EXTRA_RESULT_DATA, resultData)
             }

@@ -37,8 +37,9 @@ class LiveReadingSpeaker(private val tts: BilingualTtsEngine) {
 
     /** The page currently being spoken, until the engine reports its last block. */
     private var inFlight: InFlight? = null
+    @Volatile private var visit = 0L
 
-    private class InFlight(val document: String, val alreadyHeard: String) {
+    private class InFlight(val document: String, val alreadyHeard: String, val visit: Long) {
         @Volatile var readingId: Long = UNASSIGNED
         val acceptedAtMs: Long = System.currentTimeMillis()
     }
@@ -54,7 +55,7 @@ class LiveReadingSpeaker(private val tts: BilingualTtsEngine) {
 
     init {
         tts.onBlockDelivered { readingId, blockIndex, outcome ->
-            commit(readingId, tracker.record(readingId, blockIndex, outcome))
+            synchronized(lock) { commit(readingId, tracker.record(readingId, blockIndex, outcome)) }
         }
     }
 
@@ -79,7 +80,7 @@ class LiveReadingSpeaker(private val tts: BilingualTtsEngine) {
             samePageAsInFlight = continued != null
             val verdict = continued ?: ledger.evaluate(text)
             val entry = (verdict as? ReadingLedger.Decision.Speak)
-                ?.let { InFlight(it.document, it.alreadyHeard) }
+                ?.let { InFlight(it.document, it.alreadyHeard, visit) }
             if (entry != null) inFlight = entry
             verdict to entry
         }
@@ -118,15 +119,26 @@ class LiveReadingSpeaker(private val tts: BilingualTtsEngine) {
         )
         scope.launch {
             order.withLock {
+                if (visit != pending.visit) return@withLock
                 val readingId = tts.beginReading(interruptPrevious = interrupting)
-                pending.readingId = readingId
-                tracker.open(readingId, decision.alreadyHeard, blocks)
+                synchronized(lock) {
+                    if (visit != pending.visit) {
+                        tts.finishReading(readingId)
+                        return@withLock
+                    }
+                    pending.readingId = readingId
+                    tracker.open(readingId, decision.alreadyHeard, blocks)
+                }
                 blocks.forEachIndexed { index, block ->
+                    if (visit != pending.visit) {
+                        tts.finishReading(readingId)
+                        return@withLock
+                    }
                     tts.speakReadingBlock(readingId, index, block, rate)
                 }
                 // Outside the tracker's blocks, so the description can neither hold up the page's
                 // accounting nor be mistaken for a line of it.
-                if (description.isNotBlank()) {
+                if (description.isNotBlank() && visit == pending.visit) {
                     tts.speakReadingBlock(readingId, SCENE_BLOCK, description, rate)
                 }
                 tts.finishReading(readingId)
@@ -138,6 +150,7 @@ class LiveReadingSpeaker(private val tts: BilingualTtsEngine) {
     /** Forgets every page, for a new session. */
     fun reset() {
         synchronized(lock) {
+            visit++
             inFlight = null
             ledger.reset()
             tracker.reset()

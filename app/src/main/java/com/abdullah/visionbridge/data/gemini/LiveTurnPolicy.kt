@@ -158,31 +158,6 @@ object LiveTurnPolicy {
         transcriptNonBlank: Boolean,
     ): Boolean = mode == AnalysisMode.TEXT_READING && !toolTextArrived && transcriptNonBlank
 
-    /**
-     * Whether an answer still counts after the view moved on while it was being generated.
-     *
-     * In a reading, yes. A page says what it said when the frame was taken, and in the 17:28
-     * session a small head movement arrived during nearly every long answer: the answer was
-     * thrown away as stale, the next frame was deferred waiting for it, and the user waited two
-     * to six seconds for a page that had already arrived. Whether the view really changed is
-     * decided by the next answer — a different page replaces this one, the same page is skipped.
-     *
-     * In a description, no: a room is only true about the moment it was seen.
-     */
-    fun keepsAnswerAfterViewMoved(mode: AnalysisMode): Boolean = mode == AnalysisMode.TEXT_READING
-
-    /**
-     * Whether a target change should cut the speech that is playing.
-     *
-     * Not in a reading. The tracker sees the camera, not the page: in the 17:28 session it
-     * declared an immediate change every few seconds while the user held one chemistry summary,
-     * and the page was cut and restarted from its first line four times without a line of it
-     * finishing. What replaces a reading is a different page, and that is known only when the next
-     * answer arrives — [com.abdullah.visionbridge.data.speech.LiveReadingSpeaker] cuts it then.
-     */
-    fun cutsSpeechOnTargetChange(mode: AnalysisMode, immediateAndAllowed: Boolean): Boolean =
-        immediateAndAllowed && mode != AnalysisMode.TEXT_READING
-
     // endregion
 
     // region frames

@@ -115,6 +115,7 @@ class EvidenceCaptureShortcutService : AccessibilityService() {
                 container.runtime.notice(ShortcutCycle.NO_CAPTURE_ANNOUNCEMENT)
                 return@launch
             }
+            if (container.runtime.state.value.companionActive) return@launch
             val settings = container.settingsRepository.settings.first()
             val current = ShortcutCycle.stateOf(settings.mode, container.runtime.analysing.value)
             val step = ShortcutCycle.next(current)
