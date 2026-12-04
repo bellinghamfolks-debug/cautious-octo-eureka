@@ -123,6 +123,8 @@ class MediaProjectionService : Service() {
     @Volatile private var companionCapture = false
     @Volatile private var companionSession: SightCompanion? = null
     private var companionSampleAt = -1000L
+    private val frameClock = ProjectionFrameClock()
+    @Volatile private var sharedContentVisible = true
     private var glassesLayoutSeen = false
     private var glassesMissingSince: Long? = null
     private var glassesViewRetired = false
@@ -154,6 +156,19 @@ class MediaProjectionService : Service() {
             container.tts.speakUrgentNotice(message)
             container.runtime.stopped(message)
             stopSelf()
+        }
+
+        override fun onCapturedContentVisibilityChanged(isVisible: Boolean) {
+            sharedContentVisible = isVisible
+            if (!isVisible) captureHandler?.post {
+                if (!sharedContentVisible) {
+                    companionSession?.noImage()
+                    if (!companionCapture && mediaProjection != null) {
+                        container.coordinator.onVisualTargetChanged(true)
+                        container.liveTransport.onVisualTargetChanged(true)
+                    }
+                }
+            }
         }
 
         override fun onCapturedContentResize(width: Int, height: Int) {
@@ -334,6 +349,8 @@ class MediaProjectionService : Service() {
             return
         }
         runCatching {
+            sharedContentVisible = true
+            frameClock.reset()
             glassesLayoutSeen = false
             glassesMissingSince = null
             glassesViewRetired = false
@@ -437,27 +454,19 @@ class MediaProjectionService : Service() {
         } ?: return
 
         if (reader !== imageReader) { image.close(); return }
+        if (!sharedContentVisible) { image.close(); return }
         if (companionCapture) {
             image.use {
                 val session = companionSession ?: return
                 val elapsed = SystemClock.elapsedRealtime()
-                // BufferQueue presentation times use CLOCK_MONOTONIC. Drop frames left in a
-                // stalled producer queue; acquisition time alone would make them look fresh.
-                val ageNanos = System.nanoTime() - it.timestamp
-                if (it.timestamp <= 0 || ageNanos !in 0..2_000_000_000L) { session.noImage(); return }
-                val captured = elapsed - ageNanos / 1_000_000L
                 if (elapsed - companionSampleAt < 210L) return
                 companionSampleAt = elapsed
-                val source = runCatching { ImageFrameConverter.toBitmap(it) }.getOrNull()
-                if (source == null) { session.noImage(); return }
-                try {
-                    val layout = EsightShareLayout.detect(BitmapFrames.aspectPlane(source, 320), source.width, source.height)
-                    if (layout == null) session.noImage()
-                    else {
-                        val view = GlassesFrame.crop(source, layout)
-                        try { session.frame(view, captured) } finally { view.recycle() }
-                    }
-                } finally { source.recycle() }
+                val captured = frameClock.capturedAt(it.timestamp, System.nanoTime(),
+                    SystemClock.elapsedRealtimeNanos()) ?: return
+                val source = runCatching { ImageFrameConverter.toBitmap(it) }.getOrNull() ?: return
+                val view = cropToViewport(source, trace, privateSession = true)
+                if (view == null) session.noImage()
+                else try { session.frame(view, captured) } finally { view.recycle() }
             }
             return
         }
@@ -1072,6 +1081,7 @@ class MediaProjectionService : Service() {
             )
             return
         }
+        frameClock.reset()
         val newReader = createImageReader(width, height)
         // Attach before publishing, so a failure here leaves the working reader in place.
         display.resize(width, height, resources.displayMetrics.densityDpi)
@@ -1234,7 +1244,7 @@ class MediaProjectionService : Service() {
      * text. The real Share Your View geometry is stable even when the camera points at a dark room,
      * a white page or a dense energy label, so content must never be allowed to move the crop.
      */
-    private fun cropToViewport(source: Bitmap, trace: DiagnosticTrace): Bitmap? {
+    private fun cropToViewport(source: Bitmap, trace: DiagnosticTrace, privateSession: Boolean = false): Bitmap? {
         val started = SystemClock.elapsedRealtimeNanos()
         val plane = BitmapFrames.aspectPlane(source, 320)
         val glasses = EsightShareLayout.detect(plane, source.width, source.height)
@@ -1242,14 +1252,14 @@ class MediaProjectionService : Service() {
             glassesLayoutSeen = true
             glassesMissingSince = null
             activeViewport = glasses.camera
-            DiagnosticHub.record("VIEWPORT_RESOLVED", trace.fields(glasses.camera.fields() +
+            if (!privateSession) DiagnosticHub.record("VIEWPORT_RESOLVED", trace.fields(glasses.camera.fields() +
                 mapOf("strategy" to "ESIGHT_CONTROL_LANDMARKS", "unresolved" to false)))
             return try { GlassesFrame.crop(source, glasses) } finally { source.recycle() }
         }
         if (glassesLayoutSeen) {
             val now = SystemClock.elapsedRealtime()
             val missing = glassesMissingSince ?: now.also { glassesMissingSince = it }
-            if (!glassesViewRetired && now - missing >= 450L) {
+            if (!privateSession && !glassesViewRetired && now - missing >= 450L) {
                 glassesViewRetired = true
                 container.coordinator.onVisualTargetChanged(true)
                 container.liveTransport.onVisualTargetChanged(true)
@@ -1259,7 +1269,7 @@ class MediaProjectionService : Service() {
             return null
         }
         val resolution = viewportResolver.resolve(
-            BitmapFrames.aspectPlane(source), source.width, source.height,
+            plane, source.width, source.height,
             activeSettings.viewportMode, activeSettings.mode,
         )
         val applied = resolution.rect
@@ -1267,7 +1277,7 @@ class MediaProjectionService : Service() {
         val calibration = EsightViewportCalibration.decide(
             activeSettings.viewportMode, activeSettings.mode, source.width, source.height,
         )
-        DiagnosticHub.record("VIEWPORT_RESOLVED", trace.fields(applied.fields() + calibration.fields + mapOf(
+        if (!privateSession) DiagnosticHub.record("VIEWPORT_RESOLVED", trace.fields(applied.fields() + calibration.fields + mapOf(
             "strategy" to resolution.strategy,
             "viewportMode" to activeSettings.viewportMode.name,
             "sourceWidth" to source.width,
@@ -1283,7 +1293,7 @@ class MediaProjectionService : Service() {
         val width = rightExclusive - left
         val height = bottomExclusive - top
         if (left == 0 && top == 0 && width == source.width && height == source.height) {
-            FrameStages.record(trace,"preprocessing",started)
+            if (!privateSession) FrameStages.record(trace,"preprocessing",started)
             return source
         }
 
@@ -1292,7 +1302,7 @@ class MediaProjectionService : Service() {
                 if (cropped !== source) source.recycle()
             }
         }.getOrElse {
-            DiagnosticHub.failure(
+            if (!privateSession) DiagnosticHub.failure(
                 "VIEWPORT_CROP",
                 it,
                 trace.fields(
@@ -1306,8 +1316,9 @@ class MediaProjectionService : Service() {
                     ),
                 ),
             )
-            source
-        }.also { FrameStages.record(trace,"preprocessing",started) }
+            source.recycle()
+            null
+        }.also { if (!privateSession) FrameStages.record(trace,"preprocessing",started) }
     }
 
     private fun settingsMap(settings: AppSettings): Map<String, Any?> = mapOf(

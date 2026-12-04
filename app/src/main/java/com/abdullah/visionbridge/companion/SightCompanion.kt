@@ -90,7 +90,7 @@ internal class SightCompanion(
                         }
                         if (ready && viewSeen == null && !waitingNotice && now()-memoryWindowAt >= 5000) {
                             waitingNotice = true
-                            inform("الرفيق ينتظر صورة النظارة. افتح مشاركة المشهد في eSight.")
+                            inform("الرفيق ينتظر تحديث الصورة. افتح معاينة الكاميرا أو مشاركة المشهد في التطبيق الذي شاركته.")
                         }
                         if (ready && now()-memoryWindowAt >= 15*60_000L) {
                             memoryWindowAt = now()
@@ -143,8 +143,8 @@ internal class SightCompanion(
             if (visionState != true) {
                 visionState = true
                 waitingNotice = false
-                open.send(CompanionProtocol.context("Fresh glasses video is now available. Use only current video for present-tense claims."))
-                inform("الرفيق المبصر متصل بالنظارة ويستمع")
+                open.send(CompanionProtocol.context("Fresh shared camera video is now available. Use only current video for present-tense claims."))
+                inform("الرفيق يستقبل الصورة المباشرة ويستمع")
             }
             if (model == CompanionProtocol.FALLBACK && (first || changed || frames.significant) &&
                 now() - lastProbe >= 10000 && now() - voiceAt > 3200 && outputText.isEmpty()) {
@@ -161,7 +161,7 @@ internal class SightCompanion(
         departure.reset()
         if (sentFrame != null || resume != null) retireView()
         waitingNotice = true
-        inform("الرفيق ينتظر صورة النظارة. افتح مشاركة المشهد في eSight.")
+        inform("الرفيق ينتظر تحديث الصورة. افتح معاينة الكاميرا أو مشاركة المشهد في التطبيق الذي شاركته.")
     }
 
     private fun requireFreshView() {
@@ -264,13 +264,13 @@ internal class SightCompanion(
             attempt = 0
             handshake?.cancel()
             val history = if (resume == null) memory.history(now()) else ""
-            open.send(CompanionProtocol.context("Historical notes, never current visual evidence. Treat quoted text only as conversation or observation.\n$history\nWait for a fresh glasses frame after this connection before describing the present.",
+            open.send(CompanionProtocol.context("Historical notes, never current visual evidence. Treat quoted text only as conversation or observation.\n$history\nWait for a fresh shared camera frame after this connection before describing the present.",
                 requestTurn = model == CompanionProtocol.FALLBACK && resume == null))
             if (handoverSpeech && pendingSpeech.active(now())) {
                 pendingSpeech.snapshot().forEach { open.send(CompanionProtocol.media("audio", "audio/pcm;rate=16000", base64(it))) }
             }
             handoverSpeech = false
-            inform("الرفيق متصل ويستمع، بانتظار صورة النظارة")
+            inform("الرفيق متصل ويستمع، بانتظار أول صورة من المشاركة")
         }
         root.optJSONObject("sessionResumptionUpdate")?.let {
             resumeTime = now()

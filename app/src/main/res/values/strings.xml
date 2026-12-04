@@ -14,7 +14,7 @@
     <string name="evidence_shortcut_description">يضيف VisionBridge إلى زر إمكانية الوصول العائم. الضغطة الأولى: وصف المشهد. الثانية: قراءة النص. الثالثة: إيقاف. ثم تعود الدورة من جديد، ويُنطق الوضع بعد كل ضغطة فلا حاجة لمغادرة التطبيق المفتوح. هذه الخدمة لا تقرأ محتوى الشاشة ولا تتلقى أي حدث منها؛ وظيفتها الوحيدة استقبال ضغطة الزر.</string>
     <string name="companion_start">بدء الرفيق المبصر</string>
     <string name="companion_stop">إيقاف الرفيق المبصر</string>
-    <string name="companion_privacy">يرسل الرفيق صوتك وصورة النظارة إلى Gemini أثناء الجلسة. يمكنك إيقافه من الإشعار.</string>
-    <string name="companion_notification">الرفيق المبصر يستخدم الميكروفون وصورة النظارة</string>
+    <string name="companion_privacy">يرسل الرفيق صوتك وصورة نافذة الكاميرا أو النظارة التي تشاركها إلى Gemini أثناء الجلسة. إذا اخترت الشاشة كاملة، تشارك ما يظهر عليها. يمكنك إيقافه من الإشعار.</string>
+    <string name="companion_notification">الرفيق المبصر يستخدم الميكروفون والصورة المشتركة</string>
     <string name="repeat_reading">إعادة قراءة النص الحالي</string>
 </resources>
