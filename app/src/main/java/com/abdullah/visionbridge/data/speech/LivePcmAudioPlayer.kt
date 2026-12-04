@@ -9,13 +9,21 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 
-/** Low-latency PCM player for Gemini Live speech. */
-class LivePcmAudioPlayer {
+interface LiveAudioOutput {
+    fun currentEpoch(): Long
+    fun enqueue(packetEpoch: Long, bytes: ByteArray, sampleRateHz: Int)
+    fun interrupt(reason: String)
+    fun pendingMs(): Long
+}
+
+/** Native Gemini speech follows the Android media volume and selected media output. */
+class LivePcmAudioPlayer : LiveAudioOutput {
     private data class Packet(val epoch: Long, val bytes: ByteArray, val sampleRateHz: Int)
 
     private val epoch = AtomicLong(0L)
@@ -32,65 +40,69 @@ class LivePcmAudioPlayer {
     private var configuredSampleRateHz = DEFAULT_SAMPLE_RATE_HZ
     private var audioTrack = createTrack(configuredSampleRateHz)
 
+    private val level = SpeechLevel()
+    private var queuedMs = 0L
+    private var writtenFrames = 0L
+
     init {
         synchronized(trackLock) { audioTrack.play() }
         scope.launch {
             for (packet in packets) {
-                if (!isActive || packet.epoch != epoch.get()) continue
+                if (packet.epoch != epoch.get()) continue
                 synchronized(trackLock) {
-                    if (packet.epoch != epoch.get()) continue
-                    ensureSampleRateLocked(packet.sampleRateHz)
-                    if (audioTrack.state == AudioTrack.STATE_INITIALIZED) {
-                        val written = audioTrack.write(
-                            packet.bytes,
-                            0,
-                            packet.bytes.size,
-                            AudioTrack.WRITE_BLOCKING,
-                        )
-                        if (written < 0) {
-                            DiagnosticHub.record(
-                                "LIVE_AUDIO_WRITE_FAILED",
-                                mapOf("code" to written, "bytes" to packet.bytes.size),
-                            )
-                        } else if (
-                            written > 0 &&
-                            firstPlayedEpoch.getAndSet(packet.epoch) != packet.epoch
-                        ) {
-                            DiagnosticHub.record(
-                                "LIVE_AUDIO_PLAYBACK_STARTED",
-                                mapOf(
-                                    "epoch" to packet.epoch,
-                                    "bytesWritten" to written,
-                                    "sampleRateHz" to packet.sampleRateHz,
-                                ),
-                            )
+                    if (packet.epoch == epoch.get()) {
+                        ensureSampleRateLocked(packet.sampleRateHz)
+                        level.adjust(packet.bytes, packet.sampleRateHz)
+                    }
+                }
+                var offset = 0
+                while (isActive && packet.epoch == epoch.get() && offset < packet.bytes.size) {
+                    val count = synchronized(trackLock) {
+                        if (packet.epoch != epoch.get()) return@synchronized -1
+                        audioTrack.write(packet.bytes, offset, minOf(4096, packet.bytes.size - offset),
+                            AudioTrack.WRITE_NON_BLOCKING).also { if (it > 0) writtenFrames += it / 2 }
+                    }
+                    if (count < 0) {
+                        if (packet.epoch == epoch.get()) DiagnosticHub.record("LIVE_AUDIO_WRITE_FAILED", mapOf("code" to count))
+                        break
+                    }
+                    if (count == 0) delay(6) else {
+                        offset += count
+                        if (firstPlayedEpoch.getAndSet(packet.epoch) != packet.epoch) {
+                            DiagnosticHub.record("LIVE_AUDIO_PLAYBACK_STARTED", mapOf("epoch" to packet.epoch,
+                                "sampleRateHz" to packet.sampleRateHz, "usage" to "MEDIA"))
                         }
                     }
+                }
+                synchronized(trackLock) {
+                    if (packet.epoch == epoch.get()) queuedMs -= durationMs(packet.bytes, packet.sampleRateHz)
                 }
             }
         }
     }
 
-    fun beginTurn(reason: String = "new_live_turn"): Long {
-        val next = epoch.incrementAndGet()
-        firstPlayedEpoch.set(Long.MIN_VALUE)
-        flush(reason)
-        return next
+    private fun durationMs(bytes: ByteArray, rate: Int) = bytes.size * 500L / rate
+
+    override fun pendingMs(): Long = synchronized(trackLock) {
+        val played = audioTrack.playbackHeadPosition.toLong() and 0xffffffffL
+        queuedMs + (writtenFrames - played).coerceAtLeast(0) * 1000 / configuredSampleRateHz
     }
 
-    fun enqueue(packetEpoch: Long, bytes: ByteArray, sampleRateHz: Int = DEFAULT_SAMPLE_RATE_HZ) {
-        if (bytes.isEmpty() || packetEpoch != epoch.get()) return
-        val normalizedRate = sampleRateHz.takeIf { it in 8_000..96_000 } ?: DEFAULT_SAMPLE_RATE_HZ
-        packets.trySend(Packet(packetEpoch, bytes, normalizedRate))
+    override fun enqueue(packetEpoch: Long, bytes: ByteArray, sampleRateHz: Int) = synchronized(trackLock) {
+        if (bytes.size < 2 || packetEpoch != epoch.get()) return@synchronized
+        val rate = sampleRateHz.takeIf { it in 8_000..96_000 } ?: DEFAULT_SAMPLE_RATE_HZ
+        if (packets.trySend(Packet(packetEpoch, bytes, rate)).isSuccess) queuedMs += durationMs(bytes, rate)
     }
 
-    fun interrupt(reason: String) {
+    override fun interrupt(reason: String) = synchronized(trackLock) {
         epoch.incrementAndGet()
         firstPlayedEpoch.set(Long.MIN_VALUE)
+        queuedMs = 0
+        level.reset()
         flush(reason)
     }
 
-    fun currentEpoch(): Long = epoch.get()
+    override fun currentEpoch(): Long = epoch.get()
 
     fun close() {
         epoch.incrementAndGet()
@@ -108,6 +120,7 @@ class LivePcmAudioPlayer {
         runCatching { audioTrack.pause() }
         runCatching { audioTrack.flush() }
         runCatching { audioTrack.release() }
+        writtenFrames = 0
         configuredSampleRateHz = sampleRateHz
         audioTrack = createTrack(sampleRateHz)
         audioTrack.play()
@@ -122,6 +135,7 @@ class LivePcmAudioPlayer {
             if (audioTrack.state != AudioTrack.STATE_INITIALIZED) return
             runCatching { audioTrack.pause() }
             runCatching { audioTrack.flush() }
+            writtenFrames = 0
             runCatching { audioTrack.play() }
         }
         DiagnosticHub.record("LIVE_AUDIO_FLUSHED", mapOf("reason" to reason))
@@ -136,7 +150,7 @@ class LivePcmAudioPlayer {
         return AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build()
             )

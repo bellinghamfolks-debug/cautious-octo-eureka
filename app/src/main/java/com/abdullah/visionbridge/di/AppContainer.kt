@@ -13,7 +13,7 @@ import com.abdullah.visionbridge.data.security.AndroidKeystoreApiKeyStore
 import com.abdullah.visionbridge.data.settings.SettingsRepositoryImpl
 import com.abdullah.visionbridge.data.speech.BilingualTtsEngine
 import com.abdullah.visionbridge.data.speech.LivePcmAudioPlayer
-import com.abdullah.visionbridge.data.speech.LiveReadingSpeaker
+import com.abdullah.visionbridge.data.vision.TextGroundingGate
 import com.abdullah.visionbridge.domain.repository.ApiKeyStore
 import com.abdullah.visionbridge.domain.repository.SettingsRepository
 
@@ -26,8 +26,13 @@ class AppContainer(context: Context) {
     val localOcrEngine = PaddleOcrEngine(appContext)
     val tts = BilingualTtsEngine(appContext,runtime.turnGate)
     private val liveAudio by lazy { LivePcmAudioPlayer() }
-    private val liveReadingSpeaker by lazy { LiveReadingSpeaker(tts) }
-    val liveTransport by lazy { GeminiLiveTransport(runtime, apiKeyStore, liveAudio, liveReadingSpeaker) }
+    val liveTransport by lazy {
+        GeminiLiveTransport(runtime, apiKeyStore, liveAudio, opticalEvidence = { image ->
+            localOcrEngine.ensureLoaded().getOrThrow()
+            val observed = localOcrEngine.read(image)
+            TextGroundingGate.Evidence(observed.text, observed.confidence, observed.detectedBoxCount)
+        })
+    }
     val coordinator = FrameBoundCoordinator(FrameTurnTransport(CellularNetworkManager(appContext)),
         localOcrEngine,apiKeyStore,tts,runtime,PaddleOcrEngine(appContext,advisoryProfile=true))
 }

@@ -128,35 +128,12 @@ object LiveTurnPolicy {
 
     // region who speaks
 
-    /**
-     * Whether the model's own voice reaches the user in [mode].
-     *
-     * Describing: yes — native speech is what makes a description live, and its sentence is the
-     * model's own, so nothing is lost by hearing it.
-     *
-     * Reading: never. At 79.59 s the model's voice read a 23-character summary; at 79.64 s the
-     * function call delivered the page itself, 747 characters over 35 lines; and because the voice
-     * had started first, the page was published but never spoken. The rule that let the first voice
-     * win contradicted the instruction that asked the model to speak a short line first. In reading
-     * the exact text is the product, so the app speaks it and the model's audio is not played.
-     */
-    fun playsModelAudio(mode: AnalysisMode): Boolean = mode == AnalysisMode.SCENE_DESCRIPTION
+    /** Both cloud modes play provider PCM. Reading releases verified phrases only. */
+    fun playsModelAudio(mode: AnalysisMode): Boolean =
+        mode == AnalysisMode.SCENE_DESCRIPTION || mode == AnalysisMode.TEXT_READING
 
     /** Whether the session is set up with the reading tool. */
     fun declaresReadingTool(mode: AnalysisMode): Boolean = mode == AnalysisMode.TEXT_READING
-
-    /**
-     * Whether the transcript of the model's speech should be read out when the turn ends.
-     *
-     * Only in reading, only when the function never delivered text, and only when there is a
-     * transcript to read. It is the one fallback that stops a reading turn from ending in silence,
-     * and it is spoken by the app for the same reason the tool's text is.
-     */
-    fun speaksTranscriptAtTurnEnd(
-        mode: AnalysisMode,
-        toolTextArrived: Boolean,
-        transcriptNonBlank: Boolean,
-    ): Boolean = mode == AnalysisMode.TEXT_READING && !toolTextArrived && transcriptNonBlank
 
     // endregion
 

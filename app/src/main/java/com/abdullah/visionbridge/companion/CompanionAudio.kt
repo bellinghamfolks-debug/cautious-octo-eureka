@@ -1,5 +1,6 @@
 package com.abdullah.visionbridge.companion
 
+import com.abdullah.visionbridge.data.speech.SpeechLevel
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
@@ -29,6 +30,9 @@ internal class CompanionAudio(
     private val manager = context.getSystemService(AudioManager::class.java)
     private val queue = ArrayDeque<ByteArray>()
     private val lock = Object()
+    private val level = SpeechLevel()
+    private var originalSpeaker = false
+    private var changedSpeaker = false
     private var queued = 0
     private var generation = 0L
     @Volatile private var running = false
@@ -51,12 +55,14 @@ internal class CompanionAudio(
     @Synchronized private fun route() {
         if (!running) return
         if (Build.VERSION.SDK_INT >= 31) {
-            val headset = manager.availableCommunicationDevices.firstOrNull {
+            val available = manager.availableCommunicationDevices
+            val headset = available.firstOrNull {
                 it.type == AudioDeviceInfo.TYPE_BLE_HEADSET || it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET || it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET || it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES || it.type == AudioDeviceInfo.TYPE_USB_HEADSET || it.type == AudioDeviceInfo.TYPE_HEARING_AID
             }
-            if (headset != null && headset.id != manager.communicationDevice?.id) {
-                if (manager.setCommunicationDevice(headset)) ownRoute = headset
+            val output = headset ?: available.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+            if (output != null && output.id != manager.communicationDevice?.id) {
+                if (manager.setCommunicationDevice(output)) ownRoute = output
             }
         } else {
             val available = manager.isBluetoothScoAvailableOffCall &&
@@ -72,12 +78,21 @@ internal class CompanionAudio(
                 manager.isBluetoothScoOn = false
                 scoStarted = false
             }
+            val wired = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
+                it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET || it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                    it.type == AudioDeviceInfo.TYPE_USB_HEADSET }
+            val speaker = !wired && !available
+            if (manager.isSpeakerphoneOn != speaker) {
+                manager.isSpeakerphoneOn = speaker
+                changedSpeaker = true
+            }
         }
     }
 
     @Synchronized override fun start() {
         check(ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
         previousMode = manager.mode
+        if (Build.VERSION.SDK_INT < 31) originalSpeaker = manager.isSpeakerphoneOn
         if (Build.VERSION.SDK_INT >= 31) previousRoute = manager.communicationDevice
         manager.mode = AudioManager.MODE_IN_COMMUNICATION
         ownsMode = true
@@ -152,6 +167,7 @@ internal class CompanionAudio(
 
     override fun offer(bytes: ByteArray): Boolean = synchronized(lock) {
         if (!running || bytes.size + queued > 48000 * 10) return false
+        level.adjust(bytes, 24000)
         queue.addLast(bytes)
         queued += bytes.size
         lock.notifyAll()
@@ -159,6 +175,7 @@ internal class CompanionAudio(
     }
 
     override fun interrupt() = synchronized(lock) {
+        level.reset()
         generation++
         queue.clear()
         queued = 0
@@ -185,6 +202,8 @@ internal class CompanionAudio(
                 previousRoute?.let { old -> manager.availableCommunicationDevices.firstOrNull { it.id == old.id }?.let(manager::setCommunicationDevice) }
             }
         } else if (scoStarted) { manager.stopBluetoothSco(); manager.isBluetoothScoOn = false }
+        if (Build.VERSION.SDK_INT < 31 && changedSpeaker) manager.isSpeakerphoneOn = originalSpeaker
+        changedSpeaker = false
         ownRoute = null
         scoStarted = false
         if (ownsMode && manager.mode == AudioManager.MODE_IN_COMMUNICATION) manager.mode = previousMode

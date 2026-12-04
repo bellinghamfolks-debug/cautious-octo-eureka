@@ -85,6 +85,15 @@ class MainActivity : ComponentActivity() {
         )
         setContent {
             val state = viewModel.uiState.collectAsStateWithLifecycle().value
+            androidx.compose.runtime.LaunchedEffect(state.capture.companionActive, state.capture.isRunning) {
+                volumeControlStream = when {
+                    state.capture.companionActive -> android.media.AudioManager.STREAM_VOICE_CALL
+                    state.capture.isRunning -> android.media.AudioManager.STREAM_MUSIC
+                    else -> android.media.AudioManager.USE_DEFAULT_STREAM_TYPE
+                }
+                if (state.capture.isRunning) window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+                else window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+            }
             var showSettings by rememberSaveable { mutableStateOf(false) }
             VisionBridgeTheme {
                 if (showSettings) {

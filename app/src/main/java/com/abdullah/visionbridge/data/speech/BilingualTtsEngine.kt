@@ -497,7 +497,7 @@ class BilingualTtsEngine(context: Context, private val turnGate: com.abdullah.vi
     private fun configureEngine(engine: TextToSpeech) {
         engine.setAudioAttributes(
             AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
+                .setUsage(AudioAttributes.USAGE_MEDIA)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                 .build(),
         )

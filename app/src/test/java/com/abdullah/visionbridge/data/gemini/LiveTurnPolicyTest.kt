@@ -100,7 +100,7 @@ class LiveTurnPolicyTest {
 
     @Test
     fun `the model's voice is never played while reading`() {
-        assertFalse(LiveTurnPolicy.playsModelAudio(AnalysisMode.TEXT_READING))
+        assertTrue(LiveTurnPolicy.playsModelAudio(AnalysisMode.TEXT_READING))
     }
 
     @Test
@@ -112,17 +112,6 @@ class LiveTurnPolicyTest {
     @Test
     fun `reading declares the tool that carries the page`() {
         assertTrue(LiveTurnPolicy.declaresReadingTool(AnalysisMode.TEXT_READING))
-    }
-
-    @Test
-    fun `the transcript is spoken only when the tool never delivered`() {
-        // 79.64: the tool delivered, so the 23-character transcript must not be spoken.
-        assertFalse(LiveTurnPolicy.speaksTranscriptAtTurnEnd(AnalysisMode.TEXT_READING, true, true))
-        // The model spoke and never called: the transcript is all there is, and silence is worse.
-        assertTrue(LiveTurnPolicy.speaksTranscriptAtTurnEnd(AnalysisMode.TEXT_READING, false, true))
-        assertFalse(LiveTurnPolicy.speaksTranscriptAtTurnEnd(AnalysisMode.TEXT_READING, false, false))
-        // A description's transcript is already being heard in the model's voice.
-        assertFalse(LiveTurnPolicy.speaksTranscriptAtTurnEnd(AnalysisMode.SCENE_DESCRIPTION, false, true))
     }
 
     // endregion

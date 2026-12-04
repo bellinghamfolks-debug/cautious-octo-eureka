@@ -735,19 +735,6 @@ class MediaProjectionService : Service() {
                 ),
             )
 
-            if (!container.liveTransport.supports(settings)) {
-                DiagnosticHub.record(
-                    "LIVE_FALLBACK_TO_FRAME_SSE",
-                    trace.fields(mapOf("reason" to "configuration_requires_sse")),
-                )
-                // The screen says which lane answered, so a slower reading is explained rather
-                // than merely felt.
-                container.runtime.liveStatus(streaming = false, exactText = false)
-                val candidate = container.coordinator.candidate(view, trace, settings, smartDecision)
-                submitLatestFrame(PendingFrame(view, candidate.trace, candidate))
-                return
-            }
-
             val ticket = container.liveTransport.reserveFrame(settings)
             if (ticket == null) {
                 DiagnosticHub.record(
@@ -776,27 +763,18 @@ class MediaProjectionService : Service() {
             )
             val submittedGeneration = container.runtime.turnGate.generation()
             serviceScope.launch {
-                val handledByLive = try {
-                    container.liveTransport.submitFrame(view, trace, settings, ticket)
+                try {
+                    val sent = container.liveTransport.submitFrame(view, trace, settings, ticket, submittedGeneration)
+                    if (!sent && !companionCapture && mediaProjection != null &&
+                        submittedGeneration == container.runtime.turnGate.generation()) {
+                        container.runtime.liveStatus(streaming = false, exactText = false)
+                        DiagnosticHub.record("LIVE_AWAITING_RECONNECT", trace.fields())
+                    }
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                    view.recycle()
                     throw cancelled
-                } catch (error: Throwable) {
+                } catch (error: Exception) {
                     DiagnosticHub.failure("LIVE_SUBMISSION", error, trace.fields())
-                    false
-                }
-                if (handledByLive || submittedGeneration != container.runtime.turnGate.generation() ||
-                    mediaProjection == null || companionCapture) {
-                    view.recycle()
-                } else {
-                    DiagnosticHub.record(
-                        "LIVE_FALLBACK_TO_FRAME_SSE",
-                        trace.fields(mapOf("reason" to "live_transport_unavailable")),
-                    )
-                    container.runtime.liveStatus(streaming = false, exactText = false)
-                    val candidate = container.coordinator.candidate(view, trace, settings, smartDecision)
-                    submitLatestFrame(PendingFrame(view, candidate.trace, candidate))
-                }
+                } finally { view.recycle() }
             }
             return
         }
@@ -1336,7 +1314,7 @@ class MediaProjectionService : Service() {
         "sceneDescriptionStyle" to settings.sceneDescriptionStyle.name,
         "viewportMode" to settings.viewportMode.name,
         "liveAccuracyGuard" to true,
-        "localGroundingPolicy" to if(GroundingPolicy.required(settings)) "REQUIRED" else if(GroundingPolicy.advisory(settings)) "ADVISORY_NONBLOCKING" else "NONE",
+        "localGroundingPolicy" to if(settings.mode == AnalysisMode.TEXT_READING && LiveTransportRouting.carriedByLive(settings)) "LIVE_SAME_IMAGE_REQUIRED" else if(GroundingPolicy.required(settings)) "REQUIRED" else if(GroundingPolicy.advisory(settings)) "ADVISORY_NONBLOCKING" else "NONE",
         "legacyCloudFallbackAllowed" to false,
         "captureFailureEvidence" to settings.captureFailureEvidence,
         "speechRate" to settings.speechRate,

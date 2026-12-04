@@ -254,5 +254,5 @@ private fun engineSummary(state: MainUiState): String =
     if (state.settings.useLocalOcr) {
         "قراءة النص: PP-OCRv5 على الجهاز. وصف المشهد: Gemini عبر الإنترنت"
     } else {
-        "قراءة النص ووصف المشهد: Gemini عبر الإنترنت"
+        "القراءة والوصف بصوت Gemini المباشر"
     }
