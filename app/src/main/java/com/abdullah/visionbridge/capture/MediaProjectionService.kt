@@ -27,8 +27,6 @@ import androidx.core.app.ServiceCompat
 import com.abdullah.visionbridge.R
 import com.abdullah.visionbridge.VisionBridgeApp
 import com.abdullah.visionbridge.accessibility.EvidenceShortcut
-import com.abdullah.visionbridge.capture.vision.EsightViewportCalibration
-import com.abdullah.visionbridge.capture.vision.EsightShareLayout
 import com.abdullah.visionbridge.companion.SightCompanion
 import com.abdullah.visionbridge.capture.vision.Viewport
 import com.abdullah.visionbridge.data.diagnostics.DiagnosticHub
@@ -38,7 +36,6 @@ import com.abdullah.visionbridge.data.gemini.LiveTransportRouting
 import com.abdullah.visionbridge.domain.model.AnalysisMode
 import com.abdullah.visionbridge.domain.model.AppSettings
 import com.abdullah.visionbridge.domain.model.CaptureProfile
-import com.abdullah.visionbridge.domain.model.ViewportMode
 import com.abdullah.visionbridge.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -67,7 +64,7 @@ class MediaProjectionService : Service() {
     private val processing = AtomicBoolean(false)
     private val frameSequence = AtomicLong(0L)
     private val frameChangeDetector = FrameChangeDetector()
-    private val viewportResolver=com.abdullah.visionbridge.capture.vision.ViewportSessionResolver()
+    private val cameraViewport = SharedCameraViewport()
 
     /**
      * One tracker per mode, because a scene and a page tolerate very different amounts of residual
@@ -125,7 +122,6 @@ class MediaProjectionService : Service() {
     private var companionSampleAt = -1000L
     private val frameClock = ProjectionFrameClock()
     @Volatile private var sharedContentVisible = true
-    private var glassesLayoutSeen = false
     private var glassesMissingSince: Long? = null
     private var glassesViewRetired = false
     private var diagnosticSessionOpen = false
@@ -351,10 +347,9 @@ class MediaProjectionService : Service() {
         runCatching {
             sharedContentVisible = true
             frameClock.reset()
-            glassesLayoutSeen = false
             glassesMissingSince = null
             glassesViewRetired = false
-            viewportResolver.reset()
+            cameraViewport.reset()
             if (!companionCapture) {
                 runBlocking(Dispatchers.IO) { DiagnosticHub.startSession(settingsMap(activeSettings)) }
                 diagnosticSessionOpen = true
@@ -713,7 +708,7 @@ class MediaProjectionService : Service() {
                         "cloudLiveDirect" to true,
                         "liveTransport" to "GEMINI_3_8_WEBSOCKET",
                         "smartTargetObserver" to true,
-                        "backpressure" to "LIVE_1FPS_WITH_SSE_FALLBACK",
+                        "backpressure" to "LIVE_LATEST_FRAME_ONLY",
                     ),
                 ),
             )
@@ -1203,100 +1198,41 @@ class MediaProjectionService : Service() {
         }
     }
 
-    /**
-     * Narrows a mirrored screen down to the live camera image inside it.
-     *
-     * Returns the source unchanged when there is nothing inert to trim, which is the normal answer
-     * for an ordinary phone screen. When a crop is applied the source is recycled here, because
-     * from this point on nothing may refer to the screen again — the whole point is that the rest
-     * of the pipeline never sees the surrounding app.
-     *
-     * The measurement is throttled rather than repeated per frame: the letterbox does not move
-     * while the user stays inside one app, and re-deciding it on every frame would let a moment of
-     * darkness in the view change the geometry underneath the tracker.
-     */
-    /**
-     * Crops the mirrored screen using the policy the user actually selected.
-     *
-     * ESIGHT_TEXT_SAFE deliberately does not inspect the photographed content at all while reading
-     * text. The real Share Your View geometry is stable even when the camera points at a dark room,
-     * a white page or a dense energy label, so content must never be allowed to move the crop.
-     */
+    /** Owns source; on success the caller owns the returned bitmap. */
     private fun cropToViewport(source: Bitmap, trace: DiagnosticTrace, privateSession: Boolean = false): Bitmap? {
         val started = SystemClock.elapsedRealtimeNanos()
-        val plane = BitmapFrames.aspectPlane(source, 320)
-        val glasses = EsightShareLayout.detect(plane, source.width, source.height)
-        if (glasses != null) {
-            glassesLayoutSeen = true
+        var selected: Bitmap? = null
+        try {
+            val region = cameraViewport.select(source, activeSettings)
+            if (region == null) {
+                val now = SystemClock.elapsedRealtime()
+                val missing = glassesMissingSince ?: now.also { glassesMissingSince = it }
+                if (!privateSession && !glassesViewRetired && now - missing >= 450L) {
+                    glassesViewRetired = true
+                    container.coordinator.onVisualTargetChanged(true)
+                    container.liveTransport.onVisualTargetChanged(true)
+                    container.runtime.notice("بانتظار عودة صورة النظارة")
+                }
+                return null
+            }
             glassesMissingSince = null
-            activeViewport = glasses.camera
-            if (!privateSession) DiagnosticHub.record("VIEWPORT_RESOLVED", trace.fields(glasses.camera.fields() +
-                mapOf("strategy" to "ESIGHT_CONTROL_LANDMARKS", "unresolved" to false)))
-            return try { GlassesFrame.crop(source, glasses) } finally { source.recycle() }
-        }
-        if (glassesLayoutSeen) {
-            val now = SystemClock.elapsedRealtime()
-            val missing = glassesMissingSince ?: now.also { glassesMissingSince = it }
-            if (!privateSession && !glassesViewRetired && now - missing >= 450L) {
-                glassesViewRetired = true
-                container.coordinator.onVisualTargetChanged(true)
-                container.liveTransport.onVisualTargetChanged(true)
-                container.runtime.notice("بانتظار عودة صورة النظارة")
+            activeViewport = region.bounds
+            selected = region.crop(source)
+            if (!privateSession) {
+                DiagnosticHub.record("VIEWPORT_RESOLVED", trace.fields(region.bounds.fields() + mapOf(
+                    "strategy" to region.strategy, "mode" to activeSettings.mode.name,
+                    "sourceWidth" to source.width, "sourceHeight" to source.height,
+                    "viewportMode" to activeSettings.viewportMode.name,
+                    "unresolved" to region.strategy.contains("UNRESOLVED"))))
+                FrameStages.record(trace, "preprocessing", started)
             }
-            source.recycle()
+            return selected
+        } catch (error: RuntimeException) {
+            if (!privateSession) DiagnosticHub.failure("VIEWPORT_CROP", error, trace.fields())
             return null
+        } finally {
+            if (selected !== source) source.recycle()
         }
-        val resolution = viewportResolver.resolve(
-            plane, source.width, source.height,
-            activeSettings.viewportMode, activeSettings.mode,
-        )
-        val applied = resolution.rect
-        activeViewport = applied
-        val calibration = EsightViewportCalibration.decide(
-            activeSettings.viewportMode, activeSettings.mode, source.width, source.height,
-        )
-        if (!privateSession) DiagnosticHub.record("VIEWPORT_RESOLVED", trace.fields(applied.fields() + calibration.fields + mapOf(
-            "strategy" to resolution.strategy,
-            "viewportMode" to activeSettings.viewportMode.name,
-            "sourceWidth" to source.width,
-            "sourceHeight" to source.height,
-            "mode" to activeSettings.mode.name,
-            "viewportMs" to (SystemClock.elapsedRealtimeNanos() - started) / 1_000_000.0,
-            "unresolved" to resolution.strategy.contains("UNRESOLVED"),
-        )))
-        val left = (applied.left * source.width).toInt().coerceIn(0, source.width - 1)
-        val top = (applied.top * source.height).toInt().coerceIn(0, source.height - 1)
-        val rightExclusive = (applied.right * source.width).toInt().coerceIn(left + 1, source.width)
-        val bottomExclusive = (applied.bottom * source.height).toInt().coerceIn(top + 1, source.height)
-        val width = rightExclusive - left
-        val height = bottomExclusive - top
-        if (left == 0 && top == 0 && width == source.width && height == source.height) {
-            if (!privateSession) FrameStages.record(trace,"preprocessing",started)
-            return source
-        }
-
-        return runCatching {
-            Bitmap.createBitmap(source, left, top, width, height).also { cropped ->
-                if (cropped !== source) source.recycle()
-            }
-        }.getOrElse {
-            if (!privateSession) DiagnosticHub.failure(
-                "VIEWPORT_CROP",
-                it,
-                trace.fields(
-                    mapOf(
-                        "viewportMode" to activeSettings.viewportMode.name,
-                        "analysisMode" to activeSettings.mode.name,
-                        "leftPx" to left,
-                        "topPx" to top,
-                        "widthPx" to width,
-                        "heightPx" to height,
-                    ),
-                ),
-            )
-            source.recycle()
-            null
-        }.also { if (!privateSession) FrameStages.record(trace,"preprocessing",started) }
     }
 
     private fun settingsMap(settings: AppSettings): Map<String, Any?> = mapOf(
@@ -1510,7 +1446,7 @@ class MediaProjectionService : Service() {
         private const val UNAVAILABLE_FEED_NOTICE_AFTER_MS = 1_500L
         private const val UNAVAILABLE_FEED_NOTICE_REPEAT_MS = 30_000L
         private const val VISUAL_FEED_UNAVAILABLE_MESSAGE =
-            "لا تصل صورة قابلة للتحليل. تأكد من أن شاشة الهاتف مضاءة وأن بث eSight ظاهر عليها. " +
+            "لم تصل صورة واضحة من المشاركة. تأكد من أن الشاشة مضاءة ومعاينة الكاميرا أو بث النظارة ظاهر. " +
                 "داخل تطبيق eSight، فعّل Share Your View."
 
         /**

@@ -80,7 +80,7 @@ object LiveVerdict {
         }
         if (reported.isEmpty()) return null
         val handled = events
-            .filter { it.type == "LIVE_READING_ACCEPTED" || it.type == "LIVE_READING_SKIPPED" }
+            .filter { it.type in setOf("LIVE_READING_ACCEPTED", "LIVE_NATIVE_READING_AUDIO", "LIVE_READING_SKIPPED", "LIVE_READBACK_REJECTED", "LIVE_VISUAL_TURN_RETIRED") }
             .mapNotNull { it.text("turnId") }
             .toSet()
         val lost = reported.count { it.text("turnId") !in handled }
@@ -136,7 +136,8 @@ object LiveVerdict {
         var repeats = 0
         for (event in events) {
             if (event.type != "LIVE_READING_ACCEPTED" || event.flag("continuation") == true) continue
-            val hash = event.text("contentHash") ?: continue
+            val content = event.text("contentHash") ?: continue
+            val hash = "${event.text("visualGeneration").orEmpty()}:$content"
             val previous = lastFullReading[hash]
             if (previous != null && event.epochMs - previous < REPEAT_WINDOW_MS) repeats += 1
             lastFullReading[hash] = event.epochMs

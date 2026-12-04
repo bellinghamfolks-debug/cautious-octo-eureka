@@ -6,7 +6,8 @@ import android.os.SystemClock
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.abdullah.visionbridge.capture.BitmapFrames
-import com.abdullah.visionbridge.capture.GlassesFrame
+import com.abdullah.visionbridge.capture.SharedCameraViewport
+import com.abdullah.visionbridge.domain.model.AppSettings
 import com.abdullah.visionbridge.capture.vision.EsightShareLayout
 import com.abdullah.visionbridge.domain.repository.ApiKeyStore
 import okhttp3.*
@@ -187,7 +188,15 @@ class SightCompanionSessionTest {
         rect(107,40,171,99,0xffff2211.toInt())
         rect(137,24,281,31,0xff55aa22.toInt()); rect(137,95,281,103,0xff55aa22.toInt())
         val layout=requireNotNull(EsightShareLayout.detect(BitmapFrames.aspectPlane(source,320),1356,610))
-        val out=GlassesFrame.crop(source,layout)
+        val viewport = SharedCameraViewport()
+        val out = requireNotNull(viewport.select(source, AppSettings())).crop(source)
+        val camera = Bitmap.createBitmap(380, 240, Bitmap.Config.ARGB_8888).apply { eraseColor(scene) }
+        assertNull(viewport.select(camera, AppSettings()))
+        viewport.reset()
+        val selected = requireNotNull(viewport.select(camera, AppSettings())).crop(camera)
+        assertEquals(scene, selected.getPixel(selected.width / 2, selected.height / 2))
+        if (selected !== camera) selected.recycle()
+        camera.recycle()
         try {
             assertTrue(layout.closeVisible && layout.closeFocused)
             assertEquals(965,out.width); assertEquals(458,out.height)

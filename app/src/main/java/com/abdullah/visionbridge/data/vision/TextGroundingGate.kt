@@ -42,7 +42,7 @@ object TextGroundingGate {
         return reported.lineSequence().map(String::trim).filter { line ->
             val words = literalTokens(line)
             if (words.isEmpty() || words.none { word -> word.any(Char::isLetterOrDigit) } ||
-                words.first() in setOf("no_text", "no_change") || line.contains("[؟]")) return@filter false
+                line.uppercase(Locale.ROOT) in setOf("NO_TEXT", "NO_CHANGE") || line.contains("[؟]")) return@filter false
             val start = (cursor..evidence.size - words.size).firstOrNull { offset ->
                 words.indices.all { words[it] == evidence[offset + it] }
             } ?: return@filter false
@@ -51,11 +51,11 @@ object TextGroundingGate {
         }.joinToString("\n")
     }
 
-    private fun literalTokens(text: String): List<String> {
+    internal fun literalTokens(text: String): List<String> {
         val normalized = Normalizer.normalize(text, Normalizer.Form.NFKC).lowercase(Locale.ROOT)
             .replace(Regex("[\\p{M}ـ]"), "").replace('٫', '.').replace('٬', ',').replace('٪', '%')
             .map { if (it.isDigit()) ('0'.code + Character.digit(it, 10)).toChar() else it }.joinToString("")
-        return Regex("""[+-]?[0-9]+(?:[.,][0-9]+)*|[\p{L}]+|[%\p{Sc}]""")
+        return Regex("""[+-]?[0-9]+(?:[.,][0-9]+)*|[\p{L}]+|(?<=[0-9])[/:-](?=[0-9])|[%\p{Sc}]""")
             .findAll(normalized).map { it.value }.toList()
     }
 

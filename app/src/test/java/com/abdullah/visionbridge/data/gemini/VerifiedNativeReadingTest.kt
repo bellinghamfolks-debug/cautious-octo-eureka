@@ -1,0 +1,43 @@
+package com.abdullah.visionbridge.data.gemini
+
+import com.abdullah.visionbridge.data.vision.TextGroundingGate as Gate
+import org.junit.Assert.*
+import org.junit.Test
+
+class VerifiedNativeReadingTest {
+    @Test fun mixedPrintRequiresOrderNumbersAndIndependentOpticalEvidence() {
+        val optical = Gate.Evidence("مياه للشرب\nPrice ١٢٫٥٠ ريال\nNET 500 ml", .95f, 3)
+        val reported = "مِياه للشرب\nfree delivery\nPrice 1250 ريال\nPrice 12.50 ريال\nml 500 NET\nNET 500 ml\nNET 500 ml"
+        assertEquals("مِياه للشرب\nPrice 12.50 ريال\nNET 500 ml", Gate.confirmedLines(reported, optical))
+        assertEquals("", Gate.confirmedLines(reported, optical.copy(confidence = .41f)))
+        assertEquals("", Gate.confirmedLines(reported, optical.copy(detectedBoxes = 0)))
+    }
+
+    @Test fun speculativeAudioAndAnIncorrectPriceAreWithheld() {
+        val voice = LiveReadingVoice()
+        val pcm = byteArrayOf(23, 44)
+        voice.packet(pcm, 24000)
+        voice.prepare("الحليب 15 ريال\nWater", "")
+        assertEquals("الحليب 15 ريال", voice.next())
+        voice.packet(pcm, 24000)
+        assertTrue(voice.verified(String::equals).isEmpty())
+        voice.transcription("الحليب 50 ريال")
+        assertTrue(voice.verified(String::equals).isEmpty())
+        assertTrue(voice.retry())
+        assertFalse(voice.retry())
+        voice.packet(pcm, 24000)
+        voice.transcription("الحليب "); voice.transcription("15 ريال")
+        assertArrayEquals(pcm, voice.verified(String::equals).single().bytes)
+        assertEquals("Water", voice.next())
+        assertTrue(voice.verified(String::equals).isEmpty())
+        assertNull(voice.next())
+    }
+
+    @Test fun overflowCannotReleaseIncompleteSpeech() {
+        val voice = LiveReadingVoice()
+        voice.prepare("Test", ""); voice.next()
+        voice.packet(ByteArray(1_536_002), 24000)
+        voice.packet(byteArrayOf(1, 2), 24000); voice.transcription("Test")
+        assertTrue(voice.verified(String::equals).isEmpty())
+    }
+}

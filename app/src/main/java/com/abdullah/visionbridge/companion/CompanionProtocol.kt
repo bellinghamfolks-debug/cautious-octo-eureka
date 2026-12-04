@@ -61,6 +61,16 @@ Never read a focus token aloud. Never announce a tool call or a routine status."
             .put("turnComplete", !userIsSpeaking)).toString()
     }
 
+    fun observation(jpeg: String): String {
+        val message = parts("Use the attached current camera image. Speak only if a meaningful " +
+            "change helps the user, otherwise stay silent. Do not describe prior images as current.")
+            .put("role", "user")
+        message.getJSONArray("parts").put(JSONObject().put("inlineData",
+            JSONObject().put("mimeType", "image/jpeg").put("data", jpeg)))
+        return JSONObject().put("clientContent", JSONObject().put("turns", JSONArray().put(message))
+            .put("turnComplete", true)).toString()
+    }
+
     fun media(type: String, mime: String, data: String): String = JSONObject().put("realtimeInput",
         JSONObject().put(type, JSONObject().put("mimeType", mime).put("data", data))).toString()
 

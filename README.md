@@ -2,20 +2,22 @@
 
 ## Sight Companion · الرفيق المبصر
 
-من شاشة VisionBridge الرئيسية اضغط **بدء الرفيق المبصر**. في أول استخدام، احفظ مفتاح Gemini في الإعدادات وامنح إذن الميكروفون. عندما يطلب Android مشاركة الشاشة، اختر نافذة مشاركة المشهد في تطبيق eSight. يمكنك بعدها التحدث ومقاطعة الرفيق وطلب إعادة القراءة بصوتك. ينهي زر الإيقاف في الإشعار الجلسة ويمسح ذاكرتها.
+من شاشة VisionBridge الرئيسية اضغط **بدء الرفيق المبصر**. في أول استخدام، احفظ مفتاح Gemini في الإعدادات وامنح إذن الميكروفون. عندما يطلب Android مشاركة الشاشة، اختر نافذة معاينة الكاميرا أو مشاركة المشهد في تطبيق eSight. يمكنك بعدها التحدث ومقاطعة الرفيق وطلب إعادة القراءة بصوتك. ينهي زر الإيقاف في الإشعار الجلسة ويمسح ذاكرتها.
+
+القراءة والوصف يستخدمان صوت Gemini المباشر. في القراءة يراجع التطبيق السطور مقابل الصورة نفسها، ثم يشغّل الصوت بعد مطابقة نص العبارة المنطوقة. عند تعذّر الاتصال ينتظر البث عودته. القراءة المحلية متاحة باختيارها في الإعدادات. أزرار الوسائط تضبط صوت القراءة والوصف، وصوت المكالمات يضبط الرفيق أثناء المحادثة.
 
 Choose **Start Sight Companion** on the home screen. A saved Gemini API key and internet connection are required.
-Grant microphone access and Android's screen-sharing consent, then share the eSight **Share Your View** window.
+Grant microphone access and Android's screen-sharing consent, then share the camera preview or the eSight **Share Your View** window.
 If VisionBridge already owns a projection, this action reuses it. Stop from the app or the ongoing notification.
 Other modes keep their own settings. The microphone is opened only for Sight Companion.
 
 Talk naturally in Saudi Arabic, Modern Standard Arabic, or English. The companion receives full-duplex audio and
-a cropped glasses view, and can notice changes while you are silent. It can recall a recently observed location,
+the shared camera view, and can notice changes while you are silent. It can recall a recently observed location,
 repeat a label, or change how it gives directions. Current and remembered observations are treated separately.
 The app samples up to one image per second while the scene is active and less frequently when still.
 On a confirmed focus change, playback stops. With Gemini 4 Live the microphone and session stay open while the
 new view is acknowledged. A missing or unacknowledged view drops the old session and restores recent notes.
-A missing or unrecognized glasses window suspends visual input. Android requires fresh consent after it revokes
+Once eSight controls identify the source, loss of that window suspends visual input. Android requires fresh consent after it revokes
 a projection. A video connection cannot establish safe footing, traffic clearance or appliance safety.
 
 Gemini receives microphone audio and cropped video. Companion mode writes no recordings, frames or transcripts
@@ -44,7 +46,7 @@ the reading while the page is still in view. A confirmed target change retires o
 
 ## الإصدار
 
-إصدار الرفيق المبصر على هذا الفرع هو `3.17.0`، برقم بناء `70`.
+إصدار الرفيق المبصر على هذا الفرع هو `3.18.0`، برقم بناء `71`.
 
 ### الجديد في 3.1.1
 

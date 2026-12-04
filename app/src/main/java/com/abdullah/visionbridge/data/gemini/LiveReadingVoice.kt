@@ -10,7 +10,7 @@ internal class LiveReadingVoice {
     var reported = ""
     var scene = ""
     var scanComplete = false
-    var approved = ""
+    var released = false
     var cue: String? = null
         private set
     var retried = false
@@ -23,7 +23,6 @@ internal class LiveReadingVoice {
     private var overflow = false
 
     fun prepare(text: String, tail: String) {
-        approved = text
         for (line in listOf(text, tail).flatMap { it.lines() }) {
             val words = line.trim().split(Regex("""\s+""")).filter(String::isNotEmpty)
             var phrase = ""
@@ -70,5 +69,5 @@ internal class LiveReadingVoice {
         return if (!overflow && matches(expected, transcript.toString())) audio.toList() else emptyList()
     }
 
-    private fun clearPackets() { audio.clear(); transcript.clear(); buffered = 0; overflow = false }
+    private fun clearPackets() { released = false; audio.clear(); transcript.clear(); buffered = 0; overflow = false }
 }

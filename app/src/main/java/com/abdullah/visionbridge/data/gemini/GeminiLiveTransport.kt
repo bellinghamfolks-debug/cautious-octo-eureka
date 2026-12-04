@@ -143,8 +143,6 @@ class GeminiLiveTransport(
     @Volatile private var firstAudioSeen = false
     @Volatile private var firstTextSeen = false
     @Volatile private var toolCallSeen = false
-    @Volatile private var toolTextForTurn = false
-    @Volatile private var modelAudioSuppressed = false
     @Volatile private var speechEnabled = true
     @Volatile private var speechRate = 1f
     @Volatile private var interruptOnChange = true
@@ -152,7 +150,6 @@ class GeminiLiveTransport(
 
     /** Whether the last finished reading turn found any text, which decides when to look again. */
     @Volatile private var lastAnswerHadText = false
-    @Volatile private var consecutiveSilentTurns = 0
 
     private var transcript = StringBuilder()
     private var reading: LiveReadingVoice? = null
@@ -271,7 +268,7 @@ class GeminiLiveTransport(
 
     /**
      * true = handled by Live (sent, or dropped as superseded or obsolete).
-     * false = caller should use the frame-bound SSE fallback.
+     * false = the live session is unavailable. Wait for reconnection and a fresh frame.
      */
     suspend fun submitFrame(
         bitmap: Bitmap,
@@ -457,8 +454,6 @@ class GeminiLiveTransport(
         firstAudioSeen = false
         firstTextSeen = false
         toolCallSeen = false
-        toolTextForTurn = false
-        modelAudioSuppressed = false
         transcript = StringBuilder()
     }
 
@@ -493,7 +488,6 @@ class GeminiLiveTransport(
 
     /** Records that the turn in flight was answered, on whichever channel. */
     private fun markAnswered(channel: String) {
-        synchronized(stateLock) { consecutiveSilentTurns = 0 }
         val model = activeModel
         if (answeringModels.add(model)) {
             DiagnosticHub.record("LIVE_MODEL_ANSWERED", mapOf("model" to model, "channel" to channel))
@@ -507,6 +501,7 @@ class GeminiLiveTransport(
         opticalJob?.cancel()
         pacingJob?.cancel()
         if (!LiveTurnPolicy.honoursTargetChange(firstFrameSentThisSession)) return@synchronized
+        activeTurn?.let { DiagnosticHub.record("LIVE_VISUAL_TURN_RETIRED", it.fields()) }
         val oldSocket = socket?.takeIf { responseInFlight && wireWaiting }
         synchronized(stateLock) {
             activeTurn = null
@@ -543,7 +538,6 @@ class GeminiLiveTransport(
             responseInFlight = false
             interruptRequested = false
             lastAnswerHadText = false
-            consecutiveSilentTurns = 0
             resetTurnOutputLocked()
         }
         lastSentAtElapsedMs = 0L
@@ -759,7 +753,7 @@ class GeminiLiveTransport(
 
     /** Messages from a socket that has been replaced belong to a session nobody is listening to. */
     private fun isCurrent(webSocket: WebSocket, expectedFingerprint: String): Boolean =
-        socket === webSocket && keyFingerprint == expectedFingerprint
+        synchronized(socketLock) { socket === webSocket && keyFingerprint == expectedFingerprint }
 
     /**
      * Acts on what the server said when it closed a session this app did not close.
@@ -920,6 +914,11 @@ class GeminiLiveTransport(
             if (delta.isNotBlank()) publishTranscript(delta)
         }
 
+        if (server.optBoolean("generationComplete")) {
+            val voice = reading
+            val turn = activeTurn
+            if (voice?.cue != null && turn != null) releaseVerifiedVoice(turn, voice)
+        }
         if (server.optBoolean("turnComplete", false)) completeTurn()
     }
 
@@ -1037,7 +1036,11 @@ class GeminiLiveTransport(
         DiagnosticHub.record("LIVE_OPTICAL_VERIFICATION", turn.fields() + mapOf(
             "detectedBoxes" to optical.detectedBoxes, "reportedCharacters" to voice.reported.length,
             "verifiedCharacters" to text.length))
-        if (text.isBlank()) { finishReading(false); return }
+        if (text.isBlank()) {
+            DiagnosticHub.record("LIVE_READING_SKIPPED", turn.fields() + mapOf("reason" to "no_matching_print"))
+            finishReading(false)
+            return
+        }
         val scene = if (describeAlongside) voice.scene.trim() else ""
         if (!runtime.result(AnalysisResult(text = text, source = AnalysisSource.GEMINI,
                 language = languageOf(text), sceneTail = scene, turn = turn))) {
@@ -1045,7 +1048,11 @@ class GeminiLiveTransport(
             return
         }
         runtime.liveStatus(exactText = true)
-        if (!speechEnabled) { finishReading(true); return }
+        if (!speechEnabled) {
+            DiagnosticHub.record("LIVE_READING_SKIPPED", turn.fields() + mapOf("reason" to "speech_disabled"))
+            finishReading(true)
+            return
+        }
         voice.prepare(text, if (scene.isBlank()) "" else "وصف المشهد. $scene")
         voice.next()
         requestVoice(turn, voice)
@@ -1083,7 +1090,6 @@ class GeminiLiveTransport(
         synchronized(stateLock) {
             val current = activeTurn ?: return
             if (!stillAnswerable(current)) return
-            if (toolTextForTurn) return
             transcript.append(delta)
             fullText = transcript.toString().trim()
             turn = current
@@ -1121,17 +1127,10 @@ class GeminiLiveTransport(
             voice.scanComplete = true
             finishScan(turn, voice)
         } else {
-            val packets = voice.verified(SpokenPhrase::matches)
-            if (packets.isEmpty()) {
+            if (!releaseVerifiedVoice(turn, voice)) {
                 DiagnosticHub.record("LIVE_READBACK_REJECTED", turn.fields() + mapOf("retried" to voice.retried))
                 if (voice.retry()) requestVoice(turn, voice) else finishReading(false)
             } else {
-                gate.commit(turn) {
-                    packets.forEach { audioPlayer.enqueue(activeEpoch, it.bytes, it.rate) }
-                    recordFirstText(turn, "verified_native_audio")
-                    DiagnosticHub.record("LIVE_NATIVE_READING_AUDIO", turn.fields() + mapOf(
-                        "source" to "GEMINI_PCM", "packets" to packets.size))
-                }
                 voice.next()
                 if (voice.cue == null) finishReading(true) else {
                     pacingJob = watchdogScope.launch {
@@ -1144,6 +1143,21 @@ class GeminiLiveTransport(
             }
         }
         DiagnosticHub.record("LIVE_TURN_COMPLETE", turn.fields() + mapOf("mode" to activeMode.name))
+    }
+
+    /** All transcription and PCM precede generationComplete. Start playout at that boundary
+     * when available, while keeping turnComplete as the barrier for sending the next request. */
+    private fun releaseVerifiedVoice(turn: AnalysisTurn, voice: LiveReadingVoice): Boolean {
+        if (voice.released) return true
+        val packets = voice.verified(SpokenPhrase::matches)
+        if (packets.isEmpty()) return false
+        return gate.commit(turn) {
+            packets.forEach { audioPlayer.enqueue(activeEpoch, it.bytes, it.rate) }
+            voice.released = true
+            recordFirstText(turn, "verified_native_audio")
+            DiagnosticHub.record("LIVE_NATIVE_READING_AUDIO", turn.fields() + mapOf(
+                "source" to "GEMINI_PCM", "packets" to packets.size))
+        }
     }
 
     /** New speech must still belong to the frame accepted by the live turn gate. */
@@ -1252,7 +1266,7 @@ class GeminiLiveTransport(
             SceneDescriptionStyle.COMPREHENSIVE ->
                 "Describe the current visible scene in Arabic. Start immediately with the most " +
                     "important visible fact, then objects, relative positions, paths and obstacles. " +
-                    "Be concise and do not guess identity or exact distance."
+                    "Use up to three short sentences. If one detail is unclear, describe the visible details. Do not guess identity or exact distance."
         }
     }
 
@@ -1292,6 +1306,7 @@ class GeminiLiveTransport(
         synchronized(socketLock) {
             wasCurrent = socket === webSocket
             if (wasCurrent) {
+                if (responseInFlight || draining === webSocket) dropResumption()
                 socket = null
                 setupReady = null
                 setupSucceeded = false

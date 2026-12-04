@@ -51,14 +51,8 @@ assert on-device behaviour from unit tests alone.
   place that chooses a lane for each frame.
 - `capture/FrameBoundCoordinator.kt`: the single analysis lane. One turn is active at a time and a
   superseding turn cancels it.
-- `data/gemini/GeminiLiveTransport.kt`: the persistent Live WebSocket, to one pinned model. Scene
-  description is answered in the model's own voice; a reading is answered by a `report_visible_text`
-  function call whose arguments carry the page's exact characters, and the app speaks them — the
-  model's voice is never played while reading. Read `LiveTurnPolicy` and `LiveCloseVerdict` before
-  changing which model is used, what counts as an answer, who speaks, or how a refusal is judged —
-  each rule there encodes a failure measured on a real device, and `LiveTurnPolicyTest` replays it.
-- `data/speech/LiveReadingSpeaker.kt`: the one voice of a live reading. Every page goes through
-  `ReadingLedger` and the engine's reading queue, and a page still being spoken counts as heard.
+- `data/gemini/GeminiLiveTransport.kt` owns the persistent native-audio connection for reading and describing. A reading uses the reported lines, optical evidence from the same encoded image and the provider's voice. Keep image turns and readbacks ordered and reject retired generations.
+- `data/gemini/LiveReadingVoice.kt` holds one short phrase of PCM until its output transcription matches. The Android TTS engine handles local OCR and system feedback.
 - `data/network/CellularNetworkManager.kt`: per-request cellular acquisition.
 - `data/security/AndroidKeystoreApiKeyStore.kt`: AES-GCM key storage.
 - `data/speech/BilingualTtsEngine.kt`: Arabic/English speech segmentation and the ordered, lossless

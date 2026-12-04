@@ -141,7 +141,7 @@ fun VerifiedSettingsScreen(
                     if (state.settings.useLocalOcr && state.settings.mode == AnalysisMode.TEXT_READING) {
                         "قراءة النص الحالية: PP-OCRv5 على الجهاز."
                     } else {
-                        "${AppSettings.FRAME_MODEL_LABEL} لقراءة النص ووصف المشهد، مع مراجعة الكلمات على الجهاز."
+                        "Gemini Live يقرأ ويصف بصوته المباشر. تُراجع كلمات القراءة على الجهاز قبل تشغيلها."
                     },
                     modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                 )

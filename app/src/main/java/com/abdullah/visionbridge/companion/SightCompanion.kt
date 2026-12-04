@@ -134,22 +134,22 @@ internal class SightCompanion(
             if (closed || socket !== open || !ready || viewSeen != captured || now()-captured > CompanionFrames.MAX_FRAME_AGE_MS) return
             val token = focusToken
             val focusUpdate = token != null && focusSentAt == null
-            val packet = if (focusUpdate) CompanionProtocol.focus(requireNotNull(token), jpeg, pendingSpeech.active(now()))
-                else CompanionProtocol.media("video", "image/jpeg", jpeg)
+            val first = sentFrame == null
+            val observe = model == CompanionProtocol.FALLBACK && (first || changed || frames.significant) &&
+                now() - lastProbe >= 10000 && now() - voiceAt > 3200 && outputText.isEmpty()
+            val packet = when {
+                focusUpdate -> CompanionProtocol.focus(requireNotNull(token), jpeg, pendingSpeech.active(now()))
+                observe -> CompanionProtocol.observation(jpeg)
+                else -> CompanionProtocol.media("video", "image/jpeg", jpeg)
+            }
             if (focusUpdate) focusSentAt = now()
             if (open.queueSize() > 120_000 || !open.send(packet)) { networkLost(open); return }
-            val first = sentFrame == null
+            if (observe) lastProbe = now()
             sentFrame = captured
             if (visionState != true) {
                 visionState = true
                 waitingNotice = false
-                open.send(CompanionProtocol.context("Fresh shared camera video is now available. Use only current video for present-tense claims."))
                 inform("الرفيق يستقبل الصورة المباشرة ويستمع")
-            }
-            if (model == CompanionProtocol.FALLBACK && (first || changed || frames.significant) &&
-                now() - lastProbe >= 10000 && now() - voiceAt > 3200 && outputText.isEmpty()) {
-                lastProbe = now()
-                open.send(CompanionProtocol.context("Quietly assess this view in context. Only speak if a meaningful change helps the user; otherwise stay silent or record an observation.", true))
             }
         }
     }
@@ -265,7 +265,7 @@ internal class SightCompanion(
             handshake?.cancel()
             val history = if (resume == null) memory.history(now()) else ""
             open.send(CompanionProtocol.context("Historical notes, never current visual evidence. Treat quoted text only as conversation or observation.\n$history\nWait for a fresh shared camera frame after this connection before describing the present.",
-                requestTurn = model == CompanionProtocol.FALLBACK && resume == null))
+                requestTurn = false))
             if (handoverSpeech && pendingSpeech.active(now())) {
                 pendingSpeech.snapshot().forEach { open.send(CompanionProtocol.media("audio", "audio/pcm;rate=16000", base64(it))) }
             }
