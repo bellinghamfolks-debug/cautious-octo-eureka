@@ -53,21 +53,23 @@ internal class LiveReadingVoice(val priorSpoken: Set<List<String>> = emptySet())
             script = direction
             if (direction == 0) flush()
         }
-        for (line in text.lines()) {
-            val words = line.trim().split(Regex("""\s+""")).filter(String::isNotEmpty)
-            var phrase = ""
-            for (word in words) {
-                if (phrase.isNotEmpty() && phrase.length + word.length > 96) {
-                    add(phrase)
-                    phrase = ""
+        fun queue(block: String) {
+            for (line in block.lines()) {
+                val words = line.trim().split(Regex("""\s+""")).filter(String::isNotEmpty)
+                var phrase = ""
+                for (word in words) {
+                    if (phrase.isNotEmpty() && phrase.length + word.length + 1 > 96) {
+                        add(phrase)
+                        phrase = ""
+                    }
+                    phrase = if (phrase.isEmpty()) word else "$phrase $word"
                 }
-                phrase = if (phrase.isEmpty()) word else "$phrase $word"
+                if (phrase.isNotEmpty()) add(phrase)
             }
-            if (phrase.isNotEmpty()) add(phrase)
+            flush()
         }
-        flush()
-        for (line in tail.lines().map(String::trim).filter(String::isNotEmpty)) add(line)
-        flush()
+        queue(text)
+        queue(tail)
     }
 
     fun next(): String? {

@@ -65,6 +65,17 @@ class VerifiedNativeReadingTest {
         assertNull(voice.next())
     }
 
+    @Test fun aLongDescriptionTailKeepsBoundedVoiceRequests() {
+        val voice = LiveReadingVoice()
+        val tail = (1..40).joinToString(" ") { "word$it" }
+        voice.prepare("Label", tail)
+        assertEquals("Label", voice.next())
+        val cues = generateSequence { voice.next() }.toList()
+        assertTrue(cues.size > 1)
+        assertTrue(cues.all { it.length <= 96 })
+        assertEquals(tail, cues.joinToString(" "))
+    }
+
     @Test fun overflowCannotReleaseIncompleteSpeech() {
         val voice = LiveReadingVoice()
         voice.prepare("Test", ""); voice.next()
