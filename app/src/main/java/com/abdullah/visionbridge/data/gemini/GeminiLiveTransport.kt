@@ -309,6 +309,11 @@ class GeminiLiveTransport(
                 return@coroutineScope true
             }
 
+            if (SystemClock.elapsedRealtimeNanos() - trace.capturedAtElapsedNanos > 2_000_000_000L) {
+                DiagnosticHub.record("LIVE_FRAME_DROPPED", trace.fields(mapOf("reason" to "expired_before_send")))
+                return@coroutineScope true
+            }
+
             val model = activeModel
             val capture = AnalysisTurn(
                 turnId = "LIVE-" + trace.traceId,
@@ -539,7 +544,7 @@ class GeminiLiveTransport(
         lastSentAtElapsedMs = 0L
         sessionStartedAtElapsedMs = 0L
         firstFrameSentThisSession = false
-        audioPlayer.interrupt(reason)
+        audioPlayer.stopSession(reason)
         opticalJob?.cancel()
         pacingJob?.cancel()
         reading = null

@@ -438,32 +438,31 @@ class MediaProjectionService : Service() {
         }
 
     private fun consumeLatestFrame(reader: ImageReader) {
+        val image = runCatching { reader.acquireLatestImage() }.getOrElse { error ->
+            DiagnosticHub.failure("ACQUIRE_LATEST_IMAGE", error)
+            return
+        } ?: return
+        if (reader !== imageReader || !sharedContentVisible) { image.close(); return }
         val acquiredAtEpochMs = System.currentTimeMillis()
         val acquiredAtElapsedNanos = SystemClock.elapsedRealtimeNanos()
+        val captured = frameClock.capturedAt(image.timestamp, System.nanoTime(), acquiredAtElapsedNanos,
+            acquiredAtEpochMs * 1_000_000L)
+        if (captured == null) { image.close(); return }
+        val ageMs = acquiredAtElapsedNanos / 1_000_000L - captured
         val frameId = String.format(Locale.US, "F%09d", frameSequence.incrementAndGet())
         val trace = DiagnosticTrace(
             traceId = "T-$frameId-$acquiredAtElapsedNanos",
             frameId = frameId,
-            capturedAtEpochMs = acquiredAtEpochMs,
-            capturedAtElapsedNanos = acquiredAtElapsedNanos,
+            capturedAtEpochMs = acquiredAtEpochMs - ageMs,
+            capturedAtElapsedNanos = captured * 1_000_000L,
         )
         if (!companionCapture) DiagnosticHub.observeTrace(trace)
-
-        val image = runCatching { reader.acquireLatestImage() }.getOrElse { error ->
-            DiagnosticHub.failure("ACQUIRE_LATEST_IMAGE", error, trace.fields())
-            return
-        } ?: return
-
-        if (reader !== imageReader) { image.close(); return }
-        if (!sharedContentVisible) { image.close(); return }
         if (companionCapture) {
             image.use {
                 val session = companionSession ?: return
                 val elapsed = SystemClock.elapsedRealtime()
                 if (elapsed - companionSampleAt < 210L) return
                 companionSampleAt = elapsed
-                val captured = frameClock.capturedAt(it.timestamp, System.nanoTime(),
-                    SystemClock.elapsedRealtimeNanos()) ?: return
                 val source = runCatching { ImageFrameConverter.toBitmap(it) }.getOrNull() ?: return
                 val view = cropToViewport(source, trace, privateSession = true)
                 if (view == null) session.noImage()
@@ -484,11 +483,11 @@ class MediaProjectionService : Service() {
         image.close()
         val conversionMs = (SystemClock.elapsedRealtimeNanos() - conversionStarted) / 1_000_000.0
         FrameStages.record(trace,"capture",acquiredAtElapsedNanos,extra=mapOf(
-            "imageTimestampNanos" to imageTimestampNanos,"captureClockBasis" to "image_reader_acquisition"))
+            "imageTimestampNanos" to imageTimestampNanos,"captureClockBasis" to if (imageTimestampNanos == 0L) "image_reader_acquisition" else "producer"))
         val settings = activeSettings
         // Capture scheduling is independent of speech; every cloud request owns one image.
         // One rule decides the lane, shared with the transport that would otherwise refuse the
-        // frame after it arrived — see LiveTransportRouting for why reading is not on Live.
+        // frame after it arrived. Both cloud modes use the live transport.
         val cloudLive = LiveTransportRouting.carriedByLive(settings)
         val now = System.currentTimeMillis()
 
@@ -1120,6 +1119,7 @@ class MediaProjectionService : Service() {
 
         val oldReader = imageReader
         imageReader = replacement
+        frameClock.reset()
         runCatching { oldReader?.setOnImageAvailableListener(null, null) }
         runCatching { oldReader?.close() }
         resetFrameState()
