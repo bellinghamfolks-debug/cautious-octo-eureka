@@ -143,17 +143,20 @@ class LiveVoiceSessionTest {
         } finally { live.stop(); if (crop !== frame) crop.recycle(); frame.recycle() }
     }
 
-    @Test fun ordinaryReadingUsesNativeVoiceWithoutWaitingForAnImageReport() = runBlocking {
+    @Test fun ordinaryReadingSpeaksNewTextOnTheSameViewWithoutRestarting() = runBlocking {
         val wires = LinkedBlockingQueue<Wire>()
         val output = Output()
         val runtime = CaptureRuntime()
         val settings = AppSettings(describeAlongsideText = false)
+        var captures = 0
         val live = GeminiLiveTransport(runtime, keys, output, opticalEvidence = { _, _ ->
-            TextGroundingGate.Evidence("", 0f, 3, listOf(
+            val rows = mutableListOf(
                 TextGroundingGate.OpticalLine("ضمان أصلي", .74f),
                 TextGroundingGate.OpticalLine("Premium cream", .98f),
-                TextGroundingGate.OpticalLine("السعر 50", .94f),
-            ))
+                TextGroundingGate.OpticalLine("77", .98f),
+            )
+            if (++captures > 1) rows += TextGroundingGate.OpticalLine("For dry skin", .98f)
+            TextGroundingGate.Evidence("", 0f, rows.size, rows)
         }, socketFactory = WebSocket.Factory { r, l -> Wire(r, l).also(wires::add) })
         val frame = Bitmap.createBitmap(320, 260, Bitmap.Config.ARGB_8888)
         try {
@@ -170,6 +173,28 @@ class LiveVoiceSessionTest {
             assertEquals("Premium cream", runtime.state.value.lastResult?.text)
             wire.message(words("Premium cream")); wire.message(pcm); wire.message(done)
             assertEquals(1, output.packets.size)
+
+            // The pixels change slightly but the capture continues on the same visual generation.
+            frame.eraseColor(0xff121212.toInt())
+            val next = withTimeout(8500L) {
+                var found = live.reserveFrame(settings)
+                while (found == null) { delay(50); found = live.reserveFrame(settings) }
+                found
+            }
+            assertTrue(live.submitFrame(frame, DiagnosticTrace("next", "next", System.currentTimeMillis(),
+                SystemClock.elapsedRealtimeNanos()), settings, next))
+            withTimeout(4000) {
+                while (wire.sent.none { it.has("clientContent") && it.toString().contains("77") }) delay(10)
+            }
+            assertTrue(wire.sent.last().toString().contains("77"))
+            wire.message(words("77")); wire.message(pcm); wire.message(done)
+            withTimeout(4000) {
+                while (wire.sent.none { it.has("clientContent") && it.toString().contains("For dry skin") }) delay(10)
+            }
+            assertEquals(1, wire.sent.count { it.has("clientContent") && it.toString().contains("Premium cream") })
+            wire.message(words("For dry skin")); wire.message(pcm); wire.message(done)
+            assertEquals(3, output.packets.size)
+            assertTrue(wires.isEmpty())
         } finally { live.stop(); frame.recycle() }
     }
 

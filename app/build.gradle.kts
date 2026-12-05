@@ -40,8 +40,8 @@ android {
         applicationId = "com.abdullah.visionbridge"
         minSdk = 26
         targetSdk = 36
-        versionCode = 75
-        versionName = "3.18.4"
+        versionCode = 76
+        versionName = "3.18.5"
 
         ndk {
             abiFilters += "arm64-v8a"

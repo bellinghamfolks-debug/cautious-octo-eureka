@@ -30,14 +30,28 @@ class AppContainer(context: Context) {
     val liveTransport by lazy {
         GeminiLiveTransport(runtime, apiKeyStore, liveAudio, opticalEvidence = { image, onLine ->
             localOcrEngine.ensureLoaded().getOrThrow()
-            val lines = mutableListOf<TextGroundingGate.OpticalLine>()
-            val observed = localOcrEngine.read(image, quality = LocalReadingQuality.FAST) { line, confidence, boxes ->
-                if (confidence.isFinite() && confidence >= .78f && line.isNotBlank()) {
-                    lines += TextGroundingGate.OpticalLine(line, confidence)
-                    onLine(TextGroundingGate.Evidence("", 0f, boxes, lines.toList()))
+            suspend fun recognize(preview: Boolean): TextGroundingGate.Evidence {
+                val rows = mutableListOf<TextGroundingGate.OpticalLine>()
+                val result = localOcrEngine.read(image, quality = LocalReadingQuality.FAST, livePreview = preview) { row, confidence, boxes ->
+                    if (confidence.isFinite() && confidence >= .74f && row.isNotBlank()) {
+                        rows += TextGroundingGate.OpticalLine(row, confidence)
+                        // The first pass can speak progressively. A detailed pass replaces its
+                        // evidence only after it finishes so OCR order cannot change mid-phrase.
+                        if (preview) onLine(TextGroundingGate.Evidence("", 0f, boxes, rows.toList()))
+                    }
                 }
+                return TextGroundingGate.Evidence("", 0f, result.detectedBoxCount, rows.toList())
             }
-            TextGroundingGate.Evidence("", 0f, observed.detectedBoxCount, lines.toList())
+            val preview = recognize(true)
+            val previewText = TextGroundingGate.liveReading(preview, "")
+            if (TextGroundingGate.literalTokens(previewText).size >= 3) preview
+            else {
+                val detailed = recognize(false)
+                val rows = (preview.recognizedLines + detailed.recognizedLines)
+                    .groupBy { TextGroundingGate.literalTokens(it.text) }
+                    .values.map { matches -> matches.maxBy { it.confidence } }
+                TextGroundingGate.Evidence("", 0f, maxOf(preview.detectedBoxes, detailed.detectedBoxes), rows)
+            }
         })
     }
     val coordinator = FrameBoundCoordinator(FrameTurnTransport(CellularNetworkManager(appContext)),

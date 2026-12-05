@@ -242,6 +242,7 @@ class PaddleOcrEngine(
         bitmap: Bitmap,
         quality: LocalReadingQuality = LocalReadingQuality.AUTO,
         subjectScale: Double = 1.0,
+        livePreview: Boolean = false,
         onRecognizedLine: ((String, Float, Int) -> Unit)? = null,
     ): PaddleOcrResult = inferenceMutex.withLock {
         val active = sessions ?: throw NotPackagedException()
@@ -250,8 +251,11 @@ class PaddleOcrEngine(
             val started = SystemClock.elapsedRealtimeNanos()
             var page = bitmap
             try {
-            val scale = if(advisoryProfile) AdaptiveReadingScale.Decision(640,640,"advisory_bounded",null,null)
-                else resolutionFor(bitmap, quality, subjectScale)
+            val scale = when {
+                advisoryProfile -> AdaptiveReadingScale.Decision(640, 640, "advisory_bounded", null, null)
+                livePreview -> AdaptiveReadingScale.Decision(704, 960, "live_preview", null, null)
+                else -> resolutionFor(bitmap, quality, subjectScale)
+            }
             var detection = detect(active, page, scale.detectionLongEdge)
             currentCoroutineContext().ensureActive()
             var boxes = detection.boxes
@@ -261,8 +265,8 @@ class PaddleOcrEngine(
             // the tilt did: on a page tilted four degrees it produced no readable lines at all,
             // while deskewing the page and re-detecting read every line exactly.
             val skew = LineSkew.estimate(TextLineOrdering.groupIntoLines(boxes).map(::bounds))
-            val deskew = skew.degrees
-            if (deskew != 0f && !advisoryProfile) {
+            val deskew = if (livePreview) 0f else skew.degrees
+            if (deskew != 0f && !advisoryProfile && !livePreview) {
                 val straight = OcrImagePreprocessor.rotate(page, deskew)
                 if (straight !== page) {
                     page = straight
@@ -340,10 +344,12 @@ class PaddleOcrEngine(
                 val selected = if(advisoryProfile) line.take((2-cropsRead).coerceAtLeast(0)) else line
                 cropsRead += selected.size
                 val recognized = readLine(active, page, selected, scale.recognitionMaxWidth)
-                if (recognized != null && onRecognizedLine != null) {
+                if (recognized != null && onRecognizedLine != null && recognized.size == selected.size) {
                     currentCoroutineContext().ensureActive()
-                    // A low-quality crop must not inherit the mean confidence of clearer neighbors.
-                    recognized.forEach { part -> onRecognizedLine(part.text, part.confidence, boxes.size) }
+                    // Keep a visual row intact, in its own reading direction. A broken crop
+                    // elsewhere in that row must not be narrated as an isolated number or word.
+                    onRecognizedLine(recognized.joinToString(" ") { it.text.trim() },
+                        recognized.minOf { it.confidence }, boxes.size)
                 }
                 recognized
             }
@@ -467,7 +473,7 @@ class PaddleOcrEngine(
     }
 
     /** Reads one visual line: every box in it, in the direction the line turns out to run. */
-    private fun readLine(
+    private suspend fun readLine(
         active: Sessions,
         bitmap: Bitmap,
         line: List<TextBox>,
@@ -476,7 +482,10 @@ class PaddleOcrEngine(
         // Box and reading stay paired. Recognition drops boxes it cannot read, so ordering the boxes
         // separately and matching them back up by position would shift every word after the first
         // failure onto the wrong box.
-        val read = line.mapNotNull { box -> readBox(active, bitmap, box, maxCropWidth)?.let { box to it } }
+        val read = line.mapNotNull { box ->
+            currentCoroutineContext().ensureActive()
+            readBox(active, bitmap, box, maxCropWidth)?.let { box to it }
+        }
         if (read.isEmpty()) return null
 
         val joined = read.joinToString(" ") { it.second.text }

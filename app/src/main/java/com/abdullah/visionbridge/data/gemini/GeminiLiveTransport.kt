@@ -153,10 +153,11 @@ class GeminiLiveTransport(
 
     private var transcript = StringBuilder()
     private var reading: LiveReadingVoice? = null
-    // One new attempt can recover text after the phone focuses. Bound it to the same
-    // visual generation, and avoid replaying the one word that was already audible.
-    private var sparseReading: String? = null
-    private var sparseReadingRetried = false
+    // These belong to a tracked visit. Remember actual speech, rather than every proposed line,
+    // so a clearer view can add text without repeating what the user has already heard.
+    private val spokenCues = linkedSetOf<List<String>>()
+    private var priorOpticalRows = emptySet<List<String>>()
+    private var priorOpticalImage: String? = null
     private var opticalJob: Job? = null
     private var pacingJob: Job? = null
     @Volatile private var wireWaiting = false
@@ -226,16 +227,10 @@ class GeminiLiveTransport(
             val sameGeneration = activeTurn?.visualGeneration == currentGeneration
             val lastSent = lastSentAtElapsedMs.takeIf { it > 0L }
 
-            if (
-                sameGeneration &&
-                !LiveTurnPolicy.resendsSameView(
-                    mode = settings.mode,
-                    inFlight = responseInFlight,
-                    lastAnswerHadText = lastAnswerHadText,
-                    sinceLastSentMs = lastSent?.let { now - it } ?: Long.MAX_VALUE,
-                )
-            ) {
-                return null
+            if (sameGeneration && settings.mode == AnalysisMode.TEXT_READING && lastSent != null) {
+                // Text can change on a phone screen even when the full scene stays the same.
+                val interval = if (lastAnswerHadText) 6000L else LiveTurnPolicy.EMPTY_READING_RETRY_MS
+                if (now - lastSent < interval || audioPlayer.pendingMs() > 1100L) return null
             }
 
             // The target changed, but the policy that judged it said not to cut the reading.
@@ -379,7 +374,7 @@ class GeminiLiveTransport(
                     resetTurnOutputLocked()
                     responseInFlight = true
                     wireWaiting = sendImage
-                    reading = if (readingMode) LiveReadingVoice().apply { scanComplete = !sendImage } else null
+                    reading = if (readingMode) LiveReadingVoice(spokenCues.toSet()).apply { scanComplete = !sendImage } else null
                 }
 
                 val base64Started = SystemClock.elapsedRealtimeNanos()
@@ -521,8 +516,9 @@ class GeminiLiveTransport(
             lastReservedAtElapsedMs = 0L
             resetTurnOutputLocked()
         }
-        sparseReading = null
-        sparseReadingRetried = false
+        spokenCues.clear()
+        priorOpticalRows = emptySet()
+        priorOpticalImage = null
         if (interruptSpeech) audioPlayer.interrupt("visual_target_changed")
         if (oldSocket != null && draining == null) {
             draining = oldSocket
@@ -552,8 +548,9 @@ class GeminiLiveTransport(
             lastAnswerHadText = false
             resetTurnOutputLocked()
         }
-        sparseReading = null
-        sparseReadingRetried = false
+        spokenCues.clear()
+        priorOpticalRows = emptySet()
+        priorOpticalImage = null
         lastSentAtElapsedMs = 0L
         sessionStartedAtElapsedMs = 0L
         firstFrameSentThisSession = false
@@ -779,6 +776,11 @@ class GeminiLiveTransport(
     private fun interpretClose(model: String, code: Int, reason: String, attempt: Attempt) {
         val verdict = LiveCloseVerdict.of(code, reason)
         when {
+            reason.contains("client inactivity", ignoreCase = true) -> {
+                attempt.excused()
+                dropResumption()
+                retryImmediately = true
+            }
             verdict == LiveCloseVerdict.LANGUAGE_UNSUPPORTED && languageUnsupported.add(model) -> {
                 attempt.excused()
                 dropResumption()
@@ -1056,22 +1058,14 @@ class GeminiLiveTransport(
     private fun finishScan(turn: AnalysisTurn, voice: LiveReadingVoice) {
         if (!voice.scanComplete || voice.cue != null || !stillAnswerable(turn)) return
         val optical = voice.evidence ?: return
-        val opticalText = TextGroundingGate.liveReading(optical, voice.reported)
-        val sparse = sparseReading
-        val corroborated = if (sparse != null && voice.verifiedText.isEmpty()) {
-            val prior = TextGroundingGate.literalTokens(sparse)
-            val current = TextGroundingGate.literalTokens(opticalText)
-            current.any { it !in prior }
-        } else true
-        val text = if (corroborated) opticalText else ""
+        val corroborated = if (priorOpticalImage != turn.imageHash) priorOpticalRows else emptySet()
+        val opticalText = TextGroundingGate.liveReading(optical, voice.reported, corroborated)
         val previous = voice.verifiedText
-        val newLines = when {
-            previous.isEmpty() -> text
-            text.startsWith(previous + "\n") -> text.removePrefix(previous + "\n")
-            else -> ""
-        }
+        val priorKeys = previous.lineSequence().map(TextGroundingGate::literalTokens).toSet()
+        val newLines = opticalText.lineSequence()
+            .filter { TextGroundingGate.literalTokens(it) !in priorKeys }.joinToString("\n")
         val scene = if (voice.evidenceComplete && describeAlongside) voice.scene.trim() else ""
-        val verified = if (newLines.isNotBlank()) text else previous
+        val verified = listOf(previous, newLines).filter(String::isNotBlank).joinToString("\n")
         if (newLines.isNotBlank() || (scene.isNotBlank() && verified.isNotBlank())) {
             voice.verifiedText = verified
             DiagnosticHub.record("LIVE_OPTICAL_VERIFICATION", turn.fields() + mapOf(
@@ -1085,7 +1079,7 @@ class GeminiLiveTransport(
             runtime.liveStatus(exactText = true)
             if (speechEnabled) {
                 if (scene.isNotBlank()) voice.scene = ""
-                voice.prepare(newLines, if (scene.isBlank()) "" else "وصف المشهد. $scene")
+                voice.prepare(newLines, if (scene.isBlank()) "" else "وصف المشهد. $scene", voice.priorSpoken)
                 if (voice.next() != null) {
                     scheduleReadback(turn, voice)
                     return
@@ -1128,19 +1122,17 @@ class GeminiLiveTransport(
 
     private fun finishReading(delivered: Boolean) {
         val completed = reading
-        val sparse = sparseReading
-        var doneForView = delivered
-        if (sparse != null && !sparseReadingRetried) {
-            sparseReadingRetried = true
-            doneForView = true
-        } else if (delivered && !sparseReadingRetried && completed != null &&
-            completed.reported.isBlank() && TextGroundingGate.literalTokens(completed.verifiedText).size in 1..2) {
-            sparseReading = completed.verifiedText
-            doneForView = false
+        if (completed?.evidenceComplete == true) {
+            priorOpticalRows = completed.evidence?.recognizedLines.orEmpty().filter { row ->
+                val tokens = TextGroundingGate.literalTokens(row.text)
+                val threshold = if (tokens.none { token -> token.any(Char::isLetter) }) .94f else .83f
+                row.confidence >= threshold
+            }.map { TextGroundingGate.literalTokens(it.text) }.toSet()
+            priorOpticalImage = activeTurn?.imageHash
         }
         reading = null
         wireWaiting = false
-        lastAnswerHadText = doneForView
+        lastAnswerHadText = delivered
         responseInFlight = false
     }
 
@@ -1214,6 +1206,8 @@ class GeminiLiveTransport(
         return gate.commit(turn) {
             packets.forEach { audioPlayer.enqueue(activeEpoch, it.bytes, it.rate) }
             voice.released = true
+            voice.cue?.let { spokenCues += TextGroundingGate.literalTokens(it) }
+            while (spokenCues.size > 240) spokenCues.remove(spokenCues.first())
             if (!voice.heardAny) {
                 voice.heardAny = true
                 recordFirstText(turn, "verified_native_audio")
@@ -1389,7 +1383,7 @@ class GeminiLiveTransport(
             .joinToString("") { "%02x".format(it) }
 
     companion object {
-        const val PROMPT_VERSION = "live-optical-native-v5"
+        const val PROMPT_VERSION = "live-refined-optical-native-v6"
 
         /** The only modality this account's Live models answer; see [LiveTurnPolicy.playsModelAudio]. */
         private const val RESPONSE_MODALITY = "AUDIO"

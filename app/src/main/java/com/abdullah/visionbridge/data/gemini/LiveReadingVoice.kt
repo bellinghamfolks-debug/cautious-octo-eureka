@@ -5,7 +5,7 @@ import java.util.ArrayDeque
 
 /** One image owns its optical check, its reported lines and each short native-audio readback.
  * No samples can leave this buffer if its voice transcript disagrees with the approved phrase. */
-internal class LiveReadingVoice {
+internal class LiveReadingVoice(val priorSpoken: Set<List<String>> = emptySet()) {
     var evidence: TextGroundingGate.Evidence? = null
     var evidenceComplete = false
     var verifiedText = ""
@@ -25,18 +25,20 @@ internal class LiveReadingVoice {
     private var buffered = 0
     private var overflow = false
 
-    fun prepare(text: String, tail: String) {
+    fun prepare(text: String, tail: String, alreadySpoken: Set<List<String>> = emptySet()) {
         for (line in listOf(text, tail).flatMap { it.lines() }) {
             val words = line.trim().split(Regex("""\s+""")).filter(String::isNotEmpty)
             var phrase = ""
             for (word in words) {
                 if (phrase.isNotEmpty() && phrase.length + word.length > 96) {
-                    remaining.addLast(phrase)
+                    if (TextGroundingGate.literalTokens(phrase) !in alreadySpoken) remaining.addLast(phrase)
                     phrase = ""
                 }
                 phrase = if (phrase.isEmpty()) word else "$phrase $word"
             }
-            if (phrase.isNotEmpty()) remaining.addLast(phrase)
+            if (phrase.isNotEmpty() && TextGroundingGate.literalTokens(phrase) !in alreadySpoken) {
+                remaining.addLast(phrase)
+            }
         }
     }
 

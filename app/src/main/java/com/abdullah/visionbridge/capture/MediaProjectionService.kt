@@ -96,7 +96,7 @@ class MediaProjectionService : Service() {
         computationBudgetNanos = 50_000_000,
     )
     private var lastSmartTargetTrackAtElapsedMs = 0L
-    private val cloudDeparture = FocusDeparture()
+    private val cloudDeparture = FocusDeparture(thresholdMs = 1700L)
     private val localDeparture = FocusDeparture()
     private val frameQueueLock = Any()
 
@@ -686,6 +686,7 @@ class MediaProjectionService : Service() {
                         view,
                         baseSize = SMART_TARGET_BASE_SIZE,
                         depth = SMART_TARGET_PYRAMID_DEPTH,
+                        center = !scene,
                     ),
                 )
                 val smartTrackingMs =
@@ -1494,9 +1495,9 @@ class MediaProjectionService : Service() {
 
         // The Live observer is smaller and slightly more conservative than the local full tracker.
         // It is not an analysis gate; it exists only to decide speech freshness.
-        private const val LIVE_TEXT_TARGET_DISSIMILARITY = 0.30
+        private const val LIVE_TEXT_TARGET_DISSIMILARITY = 0.38
         private const val LIVE_SCENE_TARGET_DISSIMILARITY = 0.28
-        private const val LIVE_TEXT_TARGET_CHROMA = 32.0
+        private const val LIVE_TEXT_TARGET_CHROMA = 40.0
         private const val LIVE_SCENE_TARGET_CHROMA = 24.0
         private const val SMART_TARGET_BASE_SIZE = 64
         private const val SMART_TARGET_PYRAMID_DEPTH = 2

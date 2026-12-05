@@ -125,6 +125,18 @@ class PaddleOcrOnDeviceTest {
         }
     }
 
+    @Test
+    fun livePreviewPublishesCompleteRowsFromRealPixels() = runBlocking {
+        val image = render(listOf("Battery Health", "Open Settings", "شبكات الهاتف"))
+        val rows = mutableListOf<String>()
+        try {
+            engine.read(image, livePreview = true) { row, _, _ -> rows += row }
+            assertTrue(rows.any { it.contains("Battery", ignoreCase = true) && it.contains("Health", ignoreCase = true) })
+            assertTrue(rows.any { it.contains("Open", ignoreCase = true) && it.contains("Settings", ignoreCase = true) })
+            assertTrue(rows.any { it.contains("شبكات") && it.contains("الهاتف") })
+        } finally { image.recycle() }
+    }
+
     /** Small text is the whole reason the quality setting exists. */
     @Test
     fun higherQualitySeesSmallerText() {

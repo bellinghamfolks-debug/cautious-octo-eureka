@@ -33,6 +33,25 @@ class VerifiedNativeReadingTest {
         assertNull(voice.next())
     }
 
+    @Test fun aFragmentOrIsolatedNumberNeedsCorroborationAndExactDigits() {
+        fun evidence(text: String, confidence: Float) =
+            Gate.Evidence("", 0f, 1, listOf(Gate.OpticalLine(text, confidence)))
+        assertEquals("", Gate.liveReading(evidence("با", .99f), ""))
+        assertEquals("", Gate.liveReading(evidence("٧٧", .99f), "78"))
+        assertEquals("٧٧", Gate.liveReading(evidence("٧٧", .99f), "", setOf(listOf("77"))))
+        assertEquals("كريم مرطب", Gate.liveReading(evidence("كريم مرطب", .86f), ""))
+        assertEquals("كريم مرطب", Gate.liveReading(evidence("كريم مرطب", .77f), "كريمٌ مُرطب"))
+        assertEquals("", Gate.liveReading(evidence("السعر 77", .88f), "السعر 78"))
+    }
+
+    @Test fun sameViewQueuesNewPhrasesWithoutReplayingHeardOnes() {
+        val previous = setOf(listOf("كريم", "مرطب"))
+        val voice = LiveReadingVoice(previous)
+        voice.prepare("كريم مرطب\nللبشرة الجافة", "", voice.priorSpoken)
+        assertEquals("للبشرة الجافة", voice.next())
+        assertNull(voice.next())
+    }
+
     @Test fun overflowCannotReleaseIncompleteSpeech() {
         val voice = LiveReadingVoice()
         voice.prepare("Test", ""); voice.next()

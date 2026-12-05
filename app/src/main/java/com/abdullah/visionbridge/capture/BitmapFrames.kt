@@ -16,8 +16,8 @@ import com.abdullah.visionbridge.capture.vision.TrackedFrame
  */
 object BitmapFrames {
 
-    fun trackedFrame(bitmap: Bitmap, baseSize: Int = BASE_SIZE, depth: Int = DEPTH): TrackedFrame =
-        TrackedFrame(FramePyramid.of(planeOf(bitmap, baseSize), depth))
+    fun trackedFrame(bitmap: Bitmap, baseSize: Int = BASE_SIZE, depth: Int = DEPTH, center: Boolean = false): TrackedFrame =
+        TrackedFrame(FramePyramid.of(planeOf(bitmap, baseSize, center), depth))
 
     /**
      * A small plane that keeps the frame's aspect ratio, for anything that reasons about *where*
@@ -39,13 +39,15 @@ object BitmapFrames {
         }
     }
 
-    private fun planeOf(bitmap: Bitmap, baseSize: Int): ImagePlane {
+    private fun planeOf(bitmap: Bitmap, baseSize: Int, center: Boolean): ImagePlane {
         // Square, so a rotation of the subject cannot change the aspect the tracker reasons about.
         val scaled = Bitmap.createScaledBitmap(bitmap, baseSize, baseSize, true)
         return try {
-            val pixels = IntArray(baseSize * baseSize)
-            scaled.getPixels(pixels, 0, baseSize, 0, 0, baseSize, baseSize)
-            ImagePlane.fromArgb(baseSize, baseSize, pixels)
+            val inset = if (center) baseSize / 10 else 0
+            val side = baseSize - 2 * inset
+            val pixels = IntArray(side * side)
+            scaled.getPixels(pixels, 0, side, inset, inset, side, side)
+            ImagePlane.fromArgb(side, side, pixels)
         } finally {
             if (scaled !== bitmap) scaled.recycle()
         }

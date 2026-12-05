@@ -14,22 +14,27 @@ object TextGroundingGate {
 
     /** Work in optical reading order. The model may join/split lines differently, so lower
      * confidence text can be corroborated by a contiguous token sequence in its report. */
-    fun liveReading(evidence: Evidence, reported: String): String {
+    fun liveReading(evidence: Evidence, reported: String, repeatable: Set<List<String>> = emptySet()): String {
         if (evidence.detectedBoxes < 1) return ""
         if (evidence.recognizedLines.isEmpty()) return confirmedLines(reported, evidence)
         val remote = literalTokens(reported)
         return evidence.recognizedLines.mapNotNull { line ->
             val lexical = literalTokens(line.text)
             val characters = lexical.sumOf { token -> token.count(Char::isLetterOrDigit) }
+            val words = lexical.count { token -> token.any(Char::isLetter) }
             if (!line.confidence.isFinite() || characters < 2 || line.text.contains("[؟]")) return@mapNotNull null
-            val threshold = when {
-                lexical.any { token -> token.any(Char::isDigit) } -> .97f
-                characters <= 3 -> .96f
-                else -> .90f
+            val inReport = (0..remote.size - lexical.size).any { offset ->
+                lexical.indices.all { lexical[it] == remote[offset + it] }
             }
-            val corroborated = line.confidence >= .78f &&
-                (0..remote.size - lexical.size).any { offset -> lexical.indices.all { lexical[it] == remote[offset + it] } }
-            line.text.trim().takeIf { line.confidence >= threshold || corroborated }
+            val numeric = lexical.any { token -> token.any(Char::isDigit) }
+            val corroborated = when {
+                words == 0 -> line.confidence >= .94f && (inReport || lexical in repeatable)
+                numeric -> line.confidence >= .97f || (line.confidence >= .86f && inReport)
+                words == 1 -> (characters >= 5 && line.confidence >= .96f) ||
+                    (line.confidence >= .83f && (inReport || lexical in repeatable))
+                else -> line.confidence >= .85f || (line.confidence >= .74f && inReport)
+            }
+            line.text.trim().takeIf { corroborated }
         }.joinToString("\n")
     }
     data class Decision(val accepted: Boolean, val retry: Boolean, val reason: String)
