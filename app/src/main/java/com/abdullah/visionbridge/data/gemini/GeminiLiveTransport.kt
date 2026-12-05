@@ -1130,7 +1130,7 @@ class GeminiLiveTransport(
         if (voice.evidenceComplete) {
             if (verified.isBlank()) DiagnosticHub.record("LIVE_READING_SKIPPED", turn.fields() +
                 mapOf("reason" to "no_matching_print", "detectedBoxes" to optical.detectedBoxes))
-            finishReading(if (speechEnabled) voice.heardAny else verified.isNotBlank())
+            finishReading(verified.isNotBlank())
         }
     }
 
