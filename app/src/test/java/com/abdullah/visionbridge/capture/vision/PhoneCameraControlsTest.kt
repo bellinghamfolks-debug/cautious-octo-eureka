@@ -24,7 +24,9 @@ class PhoneCameraControlsTest {
         val luma = FloatArray(w * h) { i ->
             val dx = i % w - 71.5
             val dy = i / w - 278.0
-            if (shutter && dx * dx + dy * dy <= 12 * 12) 255f else 0f
+            val radiusSquared = dx * dx + dy * dy
+            if (shutter && (radiusSquared <= 10 * 10 ||
+                    radiusSquared in (12.0 * 12.0)..(13.0 * 13.0))) 255f else 0f
         }
         return ImagePlane(w, h, luma, FloatArray(w * h), FloatArray(w * h))
     }

@@ -9,7 +9,8 @@ internal object PhoneCameraControls {
         val cx = (plane.width - 1) / 2.0
         val start = (bounds.bottom * plane.height + plane.width * .19).toInt()
         val end = (bounds.bottom * plane.height + plane.width * .35).toInt()
-        val core = plane.width * .055
+        // Sample inside the filled disk, away from the dark ring separating it from the rim.
+        val core = plane.width * .04
         val outside = plane.width * .105
         for (cy in start..end) {
             if (cy + outside >= plane.height || cy - outside <= bounds.bottom * plane.height) continue
