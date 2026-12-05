@@ -68,8 +68,10 @@ class LiveVoiceSessionTest {
         val audio = Output()
         val runtime = CaptureRuntime()
         val evidence = CompletableDeferred<TextGroundingGate.Evidence>()
-        val live = GeminiLiveTransport(runtime, keys, audio, opticalEvidence = {
-            assertTrue(it.width > 0 && it.height > 0)
+        val firstLine = CompletableDeferred<TextGroundingGate.Evidence>()
+        val live = GeminiLiveTransport(runtime, keys, audio, opticalEvidence = { image, publish ->
+            assertTrue(image.width > 0 && image.height > 0)
+            publish(firstLine.await())
             evidence.await()
         }, socketFactory = WebSocket.Factory { request, listener ->
             Wire(request, listener).also { wires.put(it) }
@@ -107,7 +109,7 @@ class LiveVoiceSessionTest {
             wire.message(pcm); wire.message(words("Free delivery")); wire.message(report()); wire.message(done)
             assertTrue(audio.packets.isEmpty())
             assertNull(runtime.state.value.lastResult)
-            evidence.complete(TextGroundingGate.Evidence("Price 15", .96f, 1))
+            firstLine.complete(TextGroundingGate.Evidence("Price 15", .96f, 1))
             withTimeout(4000) { while (wire.sent.none { it.toString().contains("READBACK") && it.has("clientContent") }) delay(10) }
             assertEquals("Price 15", runtime.state.value.lastResult?.text)
             wire.message(pcm); wire.message(words("Price 50")); wire.message(done)
@@ -115,6 +117,8 @@ class LiveVoiceSessionTest {
             wire.message(words("Price 15")); wire.message(pcm)
             wire.message("""{"serverContent":{"generationComplete":true}}""")
             assertEquals(1, audio.packets.size)
+            assertFalse(evidence.isCompleted)
+            evidence.complete(TextGroundingGate.Evidence("Price 15", .96f, 1))
             wire.message(done)
             assertArrayEquals(byteArrayOf(7, 0, 9, 0), audio.packets.single())
 

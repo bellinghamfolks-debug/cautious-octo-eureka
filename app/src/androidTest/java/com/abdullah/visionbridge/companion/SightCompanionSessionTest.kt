@@ -37,8 +37,9 @@ class SightCompanionSessionTest {
     private class Wire(private val req: Request, val listener: WebSocketListener) : WebSocket {
         val sent = mutableListOf<JSONObject>()
         var cancelled = false
+        var queuedBytes = 0L
         override fun request() = req
-        override fun queueSize() = 0L
+        override fun queueSize() = queuedBytes
         override fun send(text: String): Boolean { sent.add(JSONObject(text)); return true }
         override fun send(bytes: ByteString) = send(bytes.utf8())
         override fun close(code: Int, reason: String?) = true
@@ -111,6 +112,35 @@ class SightCompanionSessionTest {
             assertTrue(mic.closed && fresh.cancelled)
             assertEquals(2, mic.packets)
         } finally { session.close(); frame.recycle() }
+    }
+
+    @Test fun briefDarkFrameAndTemporaryUploadBacklogKeepTheLiveConversationOpen() {
+        val wires = LinkedBlockingQueue<Wire>()
+        val mic = Mic()
+        lateinit var input: (ByteArray) -> Unit
+        val session = SightCompanion(context, keys, {}, { error(it) },
+            socketFactory = WebSocket.Factory { r, l -> Wire(r, l).also(wires::add) },
+            audioFactory = { _, send, _ -> input = send; mic })
+        val bright = Bitmap.createBitmap(200, 140, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(android.graphics.Color.GREEN)
+        }
+        val dark = Bitmap.createBitmap(200, 140, Bitmap.Config.ARGB_8888)
+        try {
+            session.start()
+            val wire = requireNotNull(wires.poll(5, TimeUnit.SECONDS)).also { it.start() }
+            session.frame(bright, SystemClock.elapsedRealtime())
+            val interruptions = mic.interruptions
+            session.frame(dark, SystemClock.elapsedRealtime())
+            wire.queuedBytes = 200_000
+            input(ByteArray(1280))
+            session.frame(bright, SystemClock.elapsedRealtime())
+            assertFalse(wire.cancelled)
+            assertEquals(interruptions, mic.interruptions)
+            assertTrue(wires.isEmpty())
+            wire.queuedBytes = 0
+            input(ByteArray(1280))
+            assertTrue(wire.sent.last().getJSONObject("realtimeInput").has("audio"))
+        } finally { session.close(); bright.recycle(); dark.recycle() }
     }
 
     @Test fun fallbackCompletesHistoryBeforeSendingTheFirstCameraViewAndMicrophoneAudio() {

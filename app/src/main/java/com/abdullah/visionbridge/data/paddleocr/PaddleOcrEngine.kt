@@ -242,6 +242,7 @@ class PaddleOcrEngine(
         bitmap: Bitmap,
         quality: LocalReadingQuality = LocalReadingQuality.AUTO,
         subjectScale: Double = 1.0,
+        onRecognizedLine: ((String, Float, Int) -> Unit)? = null,
     ): PaddleOcrResult = inferenceMutex.withLock {
         val active = sessions ?: throw NotPackagedException()
 
@@ -252,6 +253,7 @@ class PaddleOcrEngine(
             val scale = if(advisoryProfile) AdaptiveReadingScale.Decision(640,640,"advisory_bounded",null,null)
                 else resolutionFor(bitmap, quality, subjectScale)
             var detection = detect(active, page, scale.detectionLongEdge)
+            currentCoroutineContext().ensureActive()
             var boxes = detection.boxes
 
             // Deskew the page, then detect again. Straightening each crop instead pads a wide strip
@@ -337,7 +339,13 @@ class PaddleOcrEngine(
                 }
                 val selected = if(advisoryProfile) line.take((2-cropsRead).coerceAtLeast(0)) else line
                 cropsRead += selected.size
-                readLine(active, page, selected, scale.recognitionMaxWidth)
+                val recognized = readLine(active, page, selected, scale.recognitionMaxWidth)
+                if (recognized != null && onRecognizedLine != null) {
+                    currentCoroutineContext().ensureActive()
+                    val row = listOf(recognized)
+                    onRecognizedLine(PageAssembler.assemble(row), PageAssembler.meanConfidence(row), boxes.size)
+                }
+                recognized
             }
             if (capped) {
                 DiagnosticHub.record(

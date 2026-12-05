@@ -92,7 +92,7 @@ class MediaProjectionService : Service() {
     private val liveSceneTargetTracker = VisualTargetTracker(
         maximumDissimilarity = LIVE_SCENE_TARGET_DISSIMILARITY,
         maximumChromaDifference = LIVE_SCENE_TARGET_CHROMA,
-        framesToConfirm = SMART_TARGET_CONFIRM_FRAMES,
+        framesToConfirm = 4,
         computationBudgetNanos = 50_000_000,
     )
     private var lastSmartTargetTrackAtElapsedMs = 0L
@@ -311,7 +311,7 @@ class MediaProjectionService : Service() {
      * unloaded on the way out rather than left for the garbage collector.
      */
     override fun onDestroy() {
-        releaseProjection(stopProjection = true, reason = "service_destroyed")
+        if (mediaProjection != null) releaseProjection(stopProjection = true, reason = "service_destroyed")
         settingsJob?.cancel()
         captureThread?.quitSafely()
         captureThread = null
@@ -412,11 +412,16 @@ class MediaProjectionService : Service() {
         lateinit var session: SightCompanion
         session = SightCompanion(this, container.apiKeyStore, status = { message ->
             container.runtime.notice(message)
-            val missing = message.startsWith("الرفيق ينتظر") || message.startsWith("انقطع")
-            val now = SystemClock.elapsedRealtime()
-            if (missing && now - lastAudibleNotice >= 30_000) {
-                lastAudibleNotice = now
-                container.tts.speakUrgentNotice(message)
+            if (message.startsWith("الرفيق ينتظر") || message.startsWith("انقطع")) {
+                serviceScope.launch {
+                    kotlinx.coroutines.delay(5_000)
+                    val now = SystemClock.elapsedRealtime()
+                    if (companionSession === session && container.runtime.state.value.status == message &&
+                        now - lastAudibleNotice >= 30_000) {
+                        lastAudibleNotice = now
+                        container.tts.speakUrgentNotice(message)
+                    }
+                }
             }
         }, terminal = { reason ->
             Handler(mainLooper).post {
@@ -465,7 +470,7 @@ class MediaProjectionService : Service() {
                 companionSampleAt = elapsed
                 val source = runCatching { ImageFrameConverter.toBitmap(it) }.getOrNull() ?: return
                 val view = cropToViewport(source, trace, privateSession = true)
-                if (view == null) session.noImage()
+                if (view == null) session.obscuredView()
                 else try { session.frame(view, captured) } finally { view.recycle() }
             }
             return
@@ -635,7 +640,7 @@ class MediaProjectionService : Service() {
                 val smartTrackingMs =
                     (SystemClock.elapsedRealtimeNanos() - smartStarted) / 1_000_000.0
                 FrameStages.record(trace,"tracking",smartStarted)
-                if (cloudDeparture.observe(decision.reason, smartNow)) {
+                if (!scene && cloudDeparture.observe(decision.reason, smartNow)) {
                     container.coordinator.onVisualTargetChanged(settings.interruptSpeechOnVisualChange)
                     container.liveTransport.onVisualTargetChanged(settings.interruptSpeechOnVisualChange)
                 }
@@ -696,7 +701,7 @@ class MediaProjectionService : Service() {
                 null
             }
 
-            if (cloudDeparture.searching) {
+            if (cloudDeparture.searching || (scene && smartDecision?.reason == "awaiting_target_consensus")) {
                 view.recycle()
                 return
             }

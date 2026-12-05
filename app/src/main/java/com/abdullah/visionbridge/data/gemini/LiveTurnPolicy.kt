@@ -89,7 +89,7 @@ object LiveTurnPolicy {
         audio || transcript || toolCall
 
     /** How long a turn may go without any sign of an answer before the lane is freed. */
-    const val FIRST_ANSWER_DEADLINE_MS = 6_000L
+    const val FIRST_ANSWER_DEADLINE_MS = 9_000L
 
     /**
      * Quiet turns in a row on one socket before it is reopened, to the same model.

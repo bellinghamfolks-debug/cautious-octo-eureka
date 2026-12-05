@@ -7,6 +7,8 @@ import java.util.ArrayDeque
  * No samples can leave this buffer if its voice transcript disagrees with the approved phrase. */
 internal class LiveReadingVoice {
     var evidence: TextGroundingGate.Evidence? = null
+    var evidenceComplete = false
+    var verifiedText = ""
     var reported = ""
     var scene = ""
     var scanComplete = false
