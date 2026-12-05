@@ -9,6 +9,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -71,9 +73,17 @@ object DiagnosticHub {
         data class Status(val completion: CompletableDeferred<DiagnosticRecorder.StorageStatus>) : Command
         data class Flush(val completion: CompletableDeferred<Unit>) : Command
         data class Fatal(val error: Throwable, val completion: CompletableDeferred<Unit>) : Command
+        data class SaveReadingPlayback(
+            val permit: EvidenceStore.PlaybackPermit, val cueId: String, val pcm: ByteArray,
+            val playedFrames: Int, val rate: Int, val fields: Map<String, Any?>,
+        ) : Command
+        data class ClearReadingPlayback(val completion: CompletableDeferred<Unit>) : Command
     }
 
     private val commands = Channel<Command>(Channel.UNLIMITED)
+    private val playbackWrites = java.util.concurrent.Semaphore(6)
+    private val readingAudioEnabled = MutableStateFlow(false)
+    val readingAudioEvidence = readingAudioEnabled.asStateFlow()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private sealed interface EvidenceTask {
         data class Capture(val bitmap: Bitmap,val frameId: String,val reason: String,
@@ -226,6 +236,35 @@ object DiagnosticHub {
 
     /** How many failure frames are currently held, for anything that has to say so out loud. */
     fun evidenceFrameCount(): Int = evidence?.frameCount() ?: 0
+
+    /** This choice is process-local and independent of consent to capture screen frames. */
+    fun setReadingAudioEvidence(enabled: Boolean) {
+        evidence?.setPlaybackCapture(enabled)
+        readingAudioEnabled.value = enabled
+        record("READING_PLAYBACK_EVIDENCE_SETTING", mapOf("enabled" to enabled, "includesMicrophone" to false))
+    }
+
+    fun readingEvidencePermit(): EvidenceStore.PlaybackPermit? = evidence?.playbackPermit()
+
+    fun saveReadingPlayback(
+        permit: EvidenceStore.PlaybackPermit?, cueId: String, pcm: ByteArray,
+        playedFrames: Int, rate: Int, fields: Map<String, Any?>,
+    ) {
+        if (permit == null || readingEvidencePermit() != permit) return
+        if (!playbackWrites.tryAcquire()) {
+            record("READING_PLAYBACK_EVIDENCE_SKIPPED", mapOf("cueId" to cueId, "reason" to "writer_capacity"))
+            return
+        }
+        if (!commands.trySend(Command.SaveReadingPlayback(permit, cueId, pcm, playedFrames, rate, fields)).isSuccess) {
+            playbackWrites.release()
+        }
+    }
+
+    suspend fun clearReadingPlayback() {
+        val completion = CompletableDeferred<Unit>()
+        commands.send(Command.ClearReadingPlayback(completion))
+        completion.await()
+    }
 
     /**
      * Keeps the frame behind a named failure, when the user has switched capture on.
@@ -551,6 +590,24 @@ object DiagnosticHub {
 
         when (command) {
             is Command.Record -> runCatching { target.record(command.type, command.fields) }
+            is Command.SaveReadingPlayback -> try {
+                val path = runCatching {
+                    target.evidenceStore.savePlayback(command.permit, command.cueId, command.pcm,
+                        command.playedFrames, command.rate)
+                }.getOrNull()
+                runCatching {
+                    if (path == null) {
+                        target.record("READING_PLAYBACK_EVIDENCE_SKIPPED", mapOf("cueId" to command.cueId,
+                            "reason" to "disabled_full_or_unavailable"))
+                    } else {
+                        target.record("READING_PLAYBACK_EVIDENCE_SAVED", command.fields + ("file" to "evidence/$path"))
+                    }
+                }
+            } finally { playbackWrites.release() }
+            is Command.ClearReadingPlayback -> complete(command.completion) {
+                target.evidenceStore.clearPlayback()
+                target.record("READING_PLAYBACK_EVIDENCE_DISCARDED")
+            }
             is Command.Failure -> runCatching {
                 target.recordFailure(command.stage, command.error, command.fields)
             }
@@ -617,6 +674,8 @@ object DiagnosticHub {
             is Command.StartSession -> command.completion.completeExceptionally(error)
             is Command.EndSession -> command.completion.completeExceptionally(error)
             is Command.ClearHistory -> command.completion.completeExceptionally(error)
+            is Command.ClearReadingPlayback -> command.completion.completeExceptionally(error)
+            is Command.SaveReadingPlayback -> playbackWrites.release()
             is Command.Export -> command.completion.completeExceptionally(error)
             is Command.Status -> command.completion.completeExceptionally(error)
             is Command.Flush -> command.completion.complete(Unit)

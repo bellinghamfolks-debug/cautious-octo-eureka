@@ -111,6 +111,9 @@ class MainActivity : ComponentActivity() {
                         onLocalReadingQualityChange = viewModel::setLocalReadingQuality,
                         onViewportModeChange = viewModel::setViewportMode,
                         onCaptureFailureEvidenceChange = viewModel::setCaptureFailureEvidence,
+                        readingAudioEvidence = DiagnosticHub.readingAudioEvidence.collectAsStateWithLifecycle().value,
+                        onReadingAudioEvidenceChange = DiagnosticHub::setReadingAudioEvidence,
+                        onDiscardReadingAudio = viewModel::discardReadingAudio,
                         onDiscardEvidenceFrames = viewModel::discardEvidenceFrames,
                         onOpenAccessibilityShortcutSettings = {
                             this@MainActivity.openAccessibilityShortcutSettings()

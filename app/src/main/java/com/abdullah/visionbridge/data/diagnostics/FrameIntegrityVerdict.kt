@@ -8,7 +8,8 @@ object FrameIntegrityVerdict {
     private val outputs=setOf("RUNTIME_RESULT","TEXT_DISPLAYED","TTS_UTTERANCE_STARTED")
 
     /** The events that mean "this turn's image is now with an engine", one per transport. */
-    private val submissions=setOf("FRAME_REQUEST_SENT","LIVE_FRAME_SENT","LOCAL_FRAME_BOUND")
+    private val submissions=setOf("FRAME_REQUEST_SENT","LIVE_FRAME_SENT","LOCAL_FRAME_BOUND",
+        "LIVE_FRAME_SELECTED_FOR_LOCAL_VERIFICATION")
     fun analyse(events:List<SessionVerdict.Event>):List<SessionVerdict.Finding> {
         val submitted=mutableMapOf<String,SessionVerdict.Event>()
         // Streaming can accept several increasing prefixes for one image. A speech delta may

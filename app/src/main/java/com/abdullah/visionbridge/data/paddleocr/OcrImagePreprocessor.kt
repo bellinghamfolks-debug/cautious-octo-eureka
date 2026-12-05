@@ -111,13 +111,18 @@ object OcrImagePreprocessor {
         return if (scaled === source) source.copy(Bitmap.Config.ARGB_8888, false) else scaled
     }
 
-    fun rectifiedLine(source: Bitmap, line: TextBaseline, height: Int, maxWidth: Int): Bitmap? {
+    fun rectifiedLine(
+        source: Bitmap, line: TextBaseline, height: Int, maxWidth: Int, extraSideSpace: Float = 0f,
+    ): Bitmap? {
         val along = hypot(line.x1 - line.x0, line.y1 - line.y0)
         val across = hypot(line.x2 - line.x0, line.y2 - line.y0)
-        if (across < 2f) return null
-        val width = (height * along / across).roundToInt().coerceIn(2, maxWidth)
+        if (across < 2f || along < 2f) return null
+        val pad = across * extraSideSpace / along
+        val dx = (line.x1 - line.x0) * pad
+        val dy = (line.y1 - line.y0) * pad
+        val width = (height * (along / across + 2 * extraSideSpace)).roundToInt().coerceIn(2, maxWidth)
         val matrix = Matrix()
-        val corners = floatArrayOf(line.x0, line.y0, line.x1, line.y1, line.x2, line.y2)
+        val corners = floatArrayOf(line.x0 - dx, line.y0 - dy, line.x1 + dx, line.y1 + dy, line.x2 - dx, line.y2 - dy)
         val target = floatArrayOf(0f, 0f, width.toFloat(), 0f, 0f, height.toFloat())
         if (!matrix.setPolyToPoly(corners, 0, target, 0, 3)) return null
         return Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also {

@@ -51,8 +51,8 @@ assert on-device behaviour from unit tests alone.
   place that chooses a lane for each frame.
 - `capture/FrameBoundCoordinator.kt`: the single analysis lane. One turn is active at a time and a
   superseding turn cancels it.
-- `data/gemini/GeminiLiveTransport.kt` owns the persistent native-audio connection for reading and describing. A reading uses the reported lines, optical evidence from the same encoded image and the provider's voice. Keep image turns and readbacks ordered and reject retired generations.
-- `data/gemini/LiveReadingVoice.kt` holds one short phrase of PCM until its output transcription matches. The Android TTS engine handles local OCR and system feedback.
+- `data/gemini/GeminiLiveTransport.kt` owns the persistent native-audio connection for reading and describing. The reader sends only legible optical lines from the current image to the voice. Keep image turns and speech ordered and reject retired generations.
+- `data/gemini/LiveReadingVoice.kt` queues the current image's lines. Native PCM streams as it arrives. The opt-in playback export uses the Android audio playhead to retain only the samples that actually played. Android TTS handles local OCR and system feedback.
 - `data/network/CellularNetworkManager.kt`: per-request cellular acquisition.
 - `data/security/AndroidKeystoreApiKeyStore.kt`: AES-GCM key storage.
 - `data/speech/BilingualTtsEngine.kt`: Arabic/English speech segmentation and the ordered, lossless

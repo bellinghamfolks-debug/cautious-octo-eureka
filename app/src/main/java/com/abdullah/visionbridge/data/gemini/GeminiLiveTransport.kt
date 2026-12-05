@@ -8,6 +8,8 @@ import com.abdullah.visionbridge.data.diagnostics.DiagnosticHub
 import com.abdullah.visionbridge.data.diagnostics.DiagnosticTrace
 import com.abdullah.visionbridge.data.speech.LiveAudioOutput
 import com.abdullah.visionbridge.data.speech.LivePcmAudioPlayer
+import com.abdullah.visionbridge.data.speech.ReadingPlayout
+import com.abdullah.visionbridge.data.paddleocr.TextDetailWindow
 import android.graphics.BitmapFactory
 import com.abdullah.visionbridge.data.vision.TextGroundingGate
 import com.abdullah.visionbridge.domain.model.AnalysisMode
@@ -46,13 +48,15 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
-/** One native-audio WebSocket per active mode. Reading verifies the image and each spoken
- * phrase before release. Description streams the same provider's PCM immediately. */
+/** One native-audio WebSocket per active mode. The reader passes legible optical lines to
+ * native speech, which streams to the same output as description. */
 class GeminiLiveTransport(
     private val runtime: CaptureRuntime,
     private val keys: ApiKeyStore,
     private val audioPlayer: LiveAudioOutput,
-    private val opticalEvidence: suspend (Bitmap, Boolean, (TextGroundingGate.Evidence) -> Unit) -> TextGroundingGate.Evidence,
+    private val opticalEvidence: suspend (
+        Bitmap, Boolean, TextDetailWindow?, (TextGroundingGate.Evidence) -> Unit,
+    ) -> TextGroundingGate.Evidence,
     private val socketFactory: WebSocket.Factory? = null,
 ) {
     private val gate = runtime.turnGate
@@ -156,10 +160,9 @@ class GeminiLiveTransport(
     // These belong to a tracked visit. Remember actual speech, rather than every proposed line,
     // so a clearer view can add text without repeating what the user has already heard.
     private val spokenCues = linkedSetOf<List<String>>()
-    private var priorOpticalRows = emptySet<List<String>>()
-    private var priorOpticalImage: String? = null
+    private val queuedCues = linkedMapOf<String, List<List<String>>>()
+    private var textDetailWindow: TextDetailWindow? = null
     private var opticalJob: Job? = null
-    private var readbackBatchJob: Job? = null
     @Volatile private var nextReadingDetailed = false
     private var pacingJob: Job? = null
     @Volatile private var wireWaiting = false
@@ -376,7 +379,9 @@ class GeminiLiveTransport(
                     resetTurnOutputLocked()
                     responseInFlight = true
                     wireWaiting = sendImage
-                    reading = if (readingMode) LiveReadingVoice(spokenCues.toSet()).apply { scanComplete = !sendImage } else null
+                    reading = if (readingMode) {
+                        LiveReadingVoice(spokenCues + queuedCues.values.flatten()).apply { scanComplete = !sendImage }
+                    } else null
                 }
 
                 val base64Started = SystemClock.elapsedRealtimeNanos()
@@ -434,7 +439,7 @@ class GeminiLiveTransport(
                 if (reading != null) {
                     val detailed = nextReadingDetailed
                     nextReadingDetailed = !detailed
-                    verifyImage(bound, currentSocket, encoded.bytes, detailed)
+                    verifyImage(bound, currentSocket, encoded.bytes, detailed, textDetailWindow.takeIf { detailed })
                 }
                 true
             }
@@ -508,13 +513,12 @@ class GeminiLiveTransport(
         latestTicket.incrementAndGet()
         watchdogJob?.cancel()
         opticalJob?.cancel()
-        readbackBatchJob?.cancel()
-        readbackBatchJob = null
         nextReadingDetailed = false
         pacingJob?.cancel()
         if (!LiveTurnPolicy.honoursTargetChange(firstFrameSentThisSession)) return@synchronized
         activeTurn?.let { DiagnosticHub.record("LIVE_VISUAL_TURN_RETIRED", it.fields()) }
         val oldSocket = socket?.takeIf { responseInFlight && wireWaiting }
+        if (!interruptSpeech) finishReadbackAudio(generatedFully = false)
         synchronized(stateLock) {
             activeTurn = null
             responseInFlight = false
@@ -526,8 +530,8 @@ class GeminiLiveTransport(
             resetTurnOutputLocked()
         }
         spokenCues.clear()
-        priorOpticalRows = emptySet()
-        priorOpticalImage = null
+        queuedCues.clear()
+        textDetailWindow = null
         if (interruptSpeech) audioPlayer.interrupt("visual_target_changed")
         if (oldSocket != null && draining == null) {
             draining = oldSocket
@@ -558,15 +562,13 @@ class GeminiLiveTransport(
             resetTurnOutputLocked()
         }
         spokenCues.clear()
-        priorOpticalRows = emptySet()
-        priorOpticalImage = null
+        queuedCues.clear()
+        textDetailWindow = null
         lastSentAtElapsedMs = 0L
         sessionStartedAtElapsedMs = 0L
         firstFrameSentThisSession = false
         audioPlayer.stopSession(reason)
         opticalJob?.cancel()
-        readbackBatchJob?.cancel()
-        readbackBatchJob = null
         nextReadingDetailed = false
         pacingJob?.cancel()
         reading = null
@@ -939,14 +941,10 @@ class GeminiLiveTransport(
         server.optJSONObject("modelTurn")?.optJSONArray("parts")?.let { handleAudio(it) }
 
         server.optJSONObject("outputTranscription")?.optString("text").orEmpty().let { delta ->
-            if (delta.isNotBlank()) publishTranscript(delta)
+            if (delta.isNotEmpty()) publishTranscript(delta)
         }
 
-        if (server.optBoolean("generationComplete")) {
-            val voice = reading
-            val turn = activeTurn
-            if (voice?.cue != null && turn != null) releaseVerifiedVoice(turn, voice)
-        }
+        if (server.optBoolean("generationComplete")) finishReadbackAudio(generatedFully = true)
         if (server.optBoolean("turnComplete", false)) completeTurn()
     }
 
@@ -956,6 +954,13 @@ class GeminiLiveTransport(
             val mime = inline.optString("mimeType")
             val data = inline.optString("data")
             if (!mime.startsWith("audio/pcm") || data.isBlank()) continue
+            val voice = reading
+            val play = voice?.playout
+            // The optional image/description turn never reads its speculative audio aloud.
+            if (activeMode == AnalysisMode.TEXT_READING && (play == null || voice?.inputEnded != false)) continue
+            val bytes = runCatching { Base64.decode(data, Base64.DEFAULT) }.getOrNull() ?: continue
+            // Some native sessions send a two-byte placeholder instead of real audio.
+            if (bytes.size < 2 || bytes.size % 2 != 0 || (voice?.queuedPackets == 0 && bytes.size < 32)) continue
 
             val turn: AnalysisTurn
             val epoch: Long
@@ -980,17 +985,24 @@ class GeminiLiveTransport(
                     turn.fields() + mapOf(
                         "receivedAtElapsedNanos" to now,
                         "submitToFirstAudioMs" to submitToFirstAudioMs,
-                        "played" to (activeMode == AnalysisMode.SCENE_DESCRIPTION && speechEnabled),
+                        "scheduledForPlayback" to speechEnabled,
+                        "readingCue" to (play != null),
                         "epoch" to epoch,
                     ),
                 )
             }
             if (!speechEnabled) continue
             val rate = sampleRateFromMime(mime)
-            val voice = reading
-            if (voice != null && voice.cue == null) continue
-            val bytes = runCatching { Base64.decode(data, Base64.DEFAULT) }.getOrNull() ?: continue
-            if (voice != null) voice.packet(bytes, rate) else audioPlayer.enqueue(epoch, bytes, rate)
+            if (voice == null || play == null) {
+                audioPlayer.enqueue(epoch, bytes, rate)
+            } else {
+                gate.commit(turn) {
+                    if (audioPlayer.enqueueReading(epoch, bytes, rate, play)) {
+                        if (voice.queuedPackets++ == 0) DiagnosticHub.record("LIVE_READING_FIRST_PCM_QUEUED",
+                            turn.fields() + mapOf("cueId" to play.id, "source" to "GEMINI_PCM"))
+                    }
+                }
+            }
         }
     }
 
@@ -1036,11 +1048,13 @@ class GeminiLiveTransport(
             )
             if (turn == null) continue
             markAnswered("tool")
-            if (text.isNotBlank()) reading?.let { it.reported = text; it.scene = scene }
+            if (text.isNotBlank()) reading?.scene = scene
         }
     }
 
-    private fun verifyImage(turn: AnalysisTurn, owner: WebSocket, jpeg: ByteArray, detailed: Boolean) {
+    private fun verifyImage(
+        turn: AnalysisTurn, owner: WebSocket, jpeg: ByteArray, detailed: Boolean, region: TextDetailWindow?,
+    ) {
         opticalJob?.cancel()
         opticalJob = watchdogScope.launch {
             val started = SystemClock.elapsedRealtime()
@@ -1051,6 +1065,7 @@ class GeminiLiveTransport(
                     if (socket !== owner || activeTurn !== turn || !stillAnswerable(turn)) return
                     voice.evidence = evidence
                     voice.evidenceComplete = complete
+                    if (!detailed) textDetailWindow = evidence.detailWindow
                     if (complete) DiagnosticHub.record("LIVE_OPTICAL_FINISHED", turn.fields() + mapOf(
                         "elapsedMs" to SystemClock.elapsedRealtime() - started,
                         "detectedBoxes" to evidence.detectedBoxes,
@@ -1064,7 +1079,7 @@ class GeminiLiveTransport(
                 val image = checkNotNull(BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size))
                 try {
                     withTimeoutOrNull(if (detailed) 8000L else 6000L) {
-                        opticalEvidence(image, detailed) {
+                        opticalEvidence(image, detailed, region) {
                             latest = it
                             publish(it, complete = false)
                         }
@@ -1082,31 +1097,16 @@ class GeminiLiveTransport(
         }
     }
 
-    private fun finishScan(turn: AnalysisTurn, voice: LiveReadingVoice, flushBatch: Boolean = false) {
+    private fun finishScan(turn: AnalysisTurn, voice: LiveReadingVoice) {
         if (!voice.scanComplete || voice.cue != null || !stillAnswerable(turn)) return
         val optical = voice.evidence ?: return
-        val corroborated = if (priorOpticalImage != turn.imageHash) priorOpticalRows else emptySet()
-        val opticalText = TextGroundingGate.liveReading(optical, voice.reported, corroborated)
+        val opticalText = TextGroundingGate.liveReading(optical)
         val previous = voice.verifiedText
         val priorKeys = previous.lineSequence().map(TextGroundingGate::literalTokens).toSet()
         val newLines = opticalText.lineSequence()
             .filter { TextGroundingGate.literalTokens(it) !in priorKeys }.joinToString("\n")
         val scene = if (voice.evidenceComplete && describeAlongside) voice.scene.trim() else ""
         val verified = listOf(previous, newLines).filter(String::isNotBlank).joinToString("\n")
-        if (newLines.isNotBlank() && speechEnabled && !voice.evidenceComplete && !flushBatch) {
-            if (readbackBatchJob?.isActive != true) {
-                readbackBatchJob = watchdogScope.launch {
-                    delay(1100)
-                    synchronized(messageLock) {
-                        readbackBatchJob = null
-                        if (reading === voice) finishScan(turn, voice, flushBatch = true)
-                    }
-                }
-            }
-            return
-        }
-        readbackBatchJob?.cancel()
-        readbackBatchJob = null
         if (newLines.isNotBlank() || (scene.isNotBlank() && verified.isNotBlank())) {
             voice.verifiedText = verified
             DiagnosticHub.record("LIVE_OPTICAL_VERIFICATION", turn.fields() + mapOf(
@@ -1150,27 +1150,43 @@ class GeminiLiveTransport(
     private fun requestVoice(turn: AnalysisTurn, voice: LiveReadingVoice) {
         val cue = voice.cue ?: return finishReading(true)
         if (!stillAnswerable(turn)) { finishReading(false); return }
+        val id = UUID.randomUUID().toString()
+        queuedCues[id] = voice.lineKeys
+        voice.playout = ReadingPlayout(
+            id = id, trace = turn.fields(), requestedAtNanos = SystemClock.elapsedRealtimeNanos(),
+            started = { started ->
+                synchronized(messageLock) {
+                    if (stillAnswerable(turn)) {
+                        turn.submittedAtNanos?.let {
+                            runtime.liveStatus(firstAnswerMs = (started - it).coerceAtLeast(0L) / 1_000_000.0)
+                        }
+                    }
+                }
+            },
+            finished = { fullyPlayed ->
+                synchronized(messageLock) {
+                    val keys = queuedCues.remove(id)
+                    if (fullyPlayed && keys != null) {
+                        spokenCues.addAll(keys)
+                        while (spokenCues.size > 240) spokenCues.remove(spokenCues.first())
+                    }
+                }
+            },
+        )
         synchronized(stateLock) { resetTurnOutputLocked(); wireWaiting = true }
-        if (socket?.send(LiveFrameMessages.readback(cue, speechRate)) != true) {
+        if (socket?.send(LiveFrameMessages.readback(cue, speechRate, voice.retried)) != true) {
+            finishReadbackAudio(generatedFully = false)
             finishReading(false)
             invalidateSocket("readback_send_failed")
             return
         }
         DiagnosticHub.record("LIVE_READBACK_SENT", turn.fields() + mapOf(
-            "characters" to cue.length, "retry" to voice.retried))
+            "cueId" to id, "characters" to cue.length, "lines" to cue.lines().size,
+            "arabicCharacters" to cue.count { it in '؀'..'ۿ' && it.isLetter() }, "retry" to voice.retried))
         watchFirstAnswer(turn, activeEpoch, activeModel)
     }
 
     private fun finishReading(delivered: Boolean) {
-        val completed = reading
-        if (completed?.evidenceComplete == true) {
-            priorOpticalRows = completed.evidence?.recognizedLines.orEmpty().filter { row ->
-                val tokens = TextGroundingGate.literalTokens(row.text)
-                val threshold = if (tokens.none { token -> token.any(Char::isLetter) }) .94f else .83f
-                row.confidence >= threshold
-            }.map { TextGroundingGate.literalTokens(it.text) }.toSet()
-            priorOpticalImage = activeTurn?.imageHash
-        }
         reading = null
         wireWaiting = false
         lastAnswerHadText = delivered
@@ -1178,12 +1194,8 @@ class GeminiLiveTransport(
     }
 
     private fun publishTranscript(delta: String) {
-        if (activeMode == AnalysisMode.TEXT_READING) {
-            reading?.transcription(delta)
-            firstTextSeen = true
-            markAnswered("transcript")
-            return
-        }
+        if (activeMode == AnalysisMode.TEXT_READING) return
+        if (delta.isBlank()) return
         val turn: AnalysisTurn
         val fullText: String
         val first: Boolean
@@ -1219,7 +1231,11 @@ class GeminiLiveTransport(
         val turn = activeTurn ?: return
         watchdogJob?.cancel()
         wireWaiting = false
-        if (!stillAnswerable(turn)) { finishReading(false); return }
+        if (!stillAnswerable(turn)) {
+            finishReadbackAudio(generatedFully = false)
+            finishReading(false)
+            return
+        }
         val voice = reading
         if (voice == null) {
             responseInFlight = false
@@ -1227,37 +1243,28 @@ class GeminiLiveTransport(
             voice.scanComplete = true
             finishScan(turn, voice)
         } else {
-            if (!releaseVerifiedVoice(turn, voice)) {
-                DiagnosticHub.record("LIVE_READBACK_REJECTED", turn.fields() + mapOf("retried" to voice.retried))
-                if (voice.retry()) requestVoice(turn, voice)
-                else if (voice.next() != null) scheduleReadback(turn, voice)
-                else finishScan(turn, voice)
-            } else {
-                if (voice.next() == null) finishScan(turn, voice)
-                else scheduleReadback(turn, voice)
+            finishReadbackAudio(generatedFully = true)
+            if (voice.queuedPackets == 0) {
+                DiagnosticHub.record("LIVE_READBACK_NO_AUDIO", turn.fields() + mapOf(
+                    "cueId" to voice.playout?.id, "retried" to voice.retried))
+                val ageMs = (SystemClock.elapsedRealtimeNanos() - turn.capturedAtNanos) / 1_000_000
+                if (ageMs < 5_000 && voice.retry()) {
+                    requestVoice(turn, voice)
+                    return
+                }
             }
+            if (voice.next() == null) finishScan(turn, voice) else scheduleReadback(turn, voice)
         }
         DiagnosticHub.record("LIVE_TURN_COMPLETE", turn.fields() + mapOf("mode" to activeMode.name))
     }
 
-    /** All transcription and PCM precede generationComplete. Start playout at that boundary
-     * when available, while keeping turnComplete as the barrier for sending the next request. */
-    private fun releaseVerifiedVoice(turn: AnalysisTurn, voice: LiveReadingVoice): Boolean {
-        if (voice.released) return true
-        val packets = voice.verified(SpokenPhrase::matches)
-        if (packets.isEmpty()) return false
-        return gate.commit(turn) {
-            packets.forEach { audioPlayer.enqueue(activeEpoch, it.bytes, it.rate) }
-            voice.released = true
-            spokenCues.addAll(voice.lineKeys)
-            while (spokenCues.size > 240) spokenCues.remove(spokenCues.first())
-            if (!voice.heardAny) {
-                voice.heardAny = true
-                recordFirstText(turn, "verified_native_audio")
-            }
-            DiagnosticHub.record("LIVE_NATIVE_READING_AUDIO", turn.fields() + mapOf(
-                "source" to "GEMINI_PCM", "packets" to packets.size))
-        }
+    private fun finishReadbackAudio(generatedFully: Boolean) {
+        val voice = reading ?: return
+        val play = voice.playout ?: return
+        if (voice.inputEnded) return
+        voice.inputEnded = true
+        if (voice.queuedPackets == 0) queuedCues.remove(play.id)
+        else audioPlayer.finishReading(activeEpoch, play.id, generatedFully)
     }
 
     /** New speech must still belong to the frame accepted by the live turn gate. */
@@ -1267,7 +1274,6 @@ class GeminiLiveTransport(
     private fun recordFirstText(turn: AnalysisTurn, channel: String) {
         val now = SystemClock.elapsedRealtimeNanos()
         val elapsed = turn.submittedAtNanos?.let { (now - it) / 1_000_000.0 }
-        if (activeMode == AnalysisMode.TEXT_READING) elapsed?.let { runtime.liveStatus(firstAnswerMs = it) }
         DiagnosticHub.record(
             "LIVE_FIRST_TEXT",
             turn.fields() + mapOf(
@@ -1393,6 +1399,7 @@ class GeminiLiveTransport(
     }
 
     private fun invalidateSocket(reason: String) {
+        finishReadbackAudio(generatedFully = false)
         synchronized(socketLock) {
             closeSocketLocked(reason)
             keyFingerprint = null
@@ -1401,7 +1408,7 @@ class GeminiLiveTransport(
         DiagnosticHub.record("LIVE_SOCKET_INVALIDATED", mapOf("reason" to reason))
     }
 
-    private fun clearSocketIfCurrent(webSocket: WebSocket) {
+    private fun clearSocketIfCurrent(webSocket: WebSocket): Unit = synchronized(messageLock) {
         val wasCurrent: Boolean
         synchronized(socketLock) {
             wasCurrent = socket === webSocket
@@ -1415,6 +1422,7 @@ class GeminiLiveTransport(
             }
         }
         if (wasCurrent) {
+            finishReadbackAudio(generatedFully = false)
             synchronized(stateLock) { responseInFlight = false; wireWaiting = false; draining = null }
         }
     }
@@ -1426,7 +1434,7 @@ class GeminiLiveTransport(
             .joinToString("") { "%02x".format(it) }
 
     companion object {
-        const val PROMPT_VERSION = "live-refined-optical-native-v6"
+        const val PROMPT_VERSION = "live-confirmed-playback-v7"
 
         /** The only modality this account's Live models answer; see [LiveTurnPolicy.playsModelAudio]. */
         private const val RESPONSE_MODALITY = "AUDIO"

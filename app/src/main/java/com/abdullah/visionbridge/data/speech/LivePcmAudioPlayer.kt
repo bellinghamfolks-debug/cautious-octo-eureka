@@ -5,6 +5,7 @@ import android.media.AudioFormat
 import android.media.AudioTrack
 import android.os.SystemClock
 import com.abdullah.visionbridge.data.diagnostics.DiagnosticHub
+import com.abdullah.visionbridge.data.diagnostics.EvidenceStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -12,12 +13,15 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 
 interface LiveAudioOutput {
     fun currentEpoch(): Long
     fun enqueue(packetEpoch: Long, bytes: ByteArray, sampleRateHz: Int)
+    fun enqueueReading(packetEpoch: Long, bytes: ByteArray, sampleRateHz: Int, reading: ReadingPlayout): Boolean
+    fun finishReading(packetEpoch: Long, cueId: String, generatedFully: Boolean)
     fun interrupt(reason: String)
     fun stopSession(reason: String) = interrupt(reason)
     fun pendingMs(): Long
@@ -25,7 +29,23 @@ interface LiveAudioOutput {
 
 /** Native Gemini speech follows the Android media volume and selected media output. */
 class LivePcmAudioPlayer : LiveAudioOutput {
-    private data class Packet(val epoch: Long, val bytes: ByteArray, val sampleRateHz: Int)
+    private data class Packet(
+        val epoch: Long, val bytes: ByteArray, val sampleRateHz: Int, val reading: ActiveReading? = null,
+    )
+
+    private class ActiveReading(
+        val cue: ReadingPlayout,
+        val rate: Int,
+        val evidence: EvidenceStore.PlaybackPermit?,
+    ) {
+        val samples = PlayedSamples()
+        var capture = evidence?.let { ByteArrayOutputStream() }
+        var generationEnded = false
+        var generatedFully = false
+        var startedAtNanos: Long? = null
+        var firstRoute: Int? = null
+        var lastAdvanceNanos: Long? = null
+    }
 
     private val epoch = AtomicLong(0L)
     private val firstPlayedEpoch = AtomicLong(Long.MIN_VALUE)
@@ -44,6 +64,8 @@ class LivePcmAudioPlayer : LiveAudioOutput {
     private val level = SpeechLevel()
     private var queuedMs = 0L
     private var writtenFrames = 0L
+    private val readings = ArrayDeque<ActiveReading>()
+    private var watchingReadings = false
 
     init {
         scope.launch {
@@ -63,6 +85,7 @@ class LivePcmAudioPlayer : LiveAudioOutput {
     private suspend fun play(packet: Packet) {
         synchronized(trackLock) {
             if (packet.epoch != epoch.get()) return
+            if (packet.reading != null && packet.reading !in readings) return
             level.adjust(packet.bytes, packet.sampleRateHz)
         }
         var offset = 0
@@ -71,10 +94,22 @@ class LivePcmAudioPlayer : LiveAudioOutput {
         while (offset < packet.bytes.size) {
             val count = synchronized(trackLock) {
                 if (packet.epoch != epoch.get()) return
+                if (packet.reading != null && packet.reading !in readings) return
                 try {
                     trackForLocked(packet.sampleRateHz)
                         .write(packet.bytes, offset, minOf(4096, packet.bytes.size - offset), AudioTrack.WRITE_NON_BLOCKING)
-                        .also { if (it > 0) writtenFrames += it / 2 }
+                        .also {
+                            if (it > 0) {
+                                packet.reading?.let { reading ->
+                                    reading.samples.wrote(writtenFrames, it / 2)
+                                    reading.capture?.let { clip ->
+                                        if (clip.size() + it <= MAX_CAPTURED_CUE_BYTES) clip.write(packet.bytes, offset, it)
+                                        else reading.capture = null
+                                    }
+                                }
+                                writtenFrames += it / 2
+                            }
+                        }
                 } catch (_: RuntimeException) { AudioTrack.ERROR_INVALID_OPERATION }
             }
             val now = SystemClock.elapsedRealtime()
@@ -91,10 +126,10 @@ class LivePcmAudioPlayer : LiveAudioOutput {
             } else {
                 synchronized(trackLock) {
                     if (packet.epoch != epoch.get()) return
-                    releaseTrackLocked()
+                    releaseTrackLocked("audio_write_failed")
                 }
                 DiagnosticHub.record("LIVE_AUDIO_WRITE_FAILED", mapOf("code" to count, "retry" to !recovered))
-                if (recovered) return
+                if (recovered || packet.reading != null) return
                 recovered = true
                 lastProgress = now
             }
@@ -121,6 +156,112 @@ class LivePcmAudioPlayer : LiveAudioOutput {
 
     private fun durationMs(bytes: ByteArray, rate: Int) = bytes.size * 500L / rate
 
+    override fun enqueueReading(
+        packetEpoch: Long, bytes: ByteArray, sampleRateHz: Int, reading: ReadingPlayout,
+    ): Boolean {
+        if (bytes.size < 2 || bytes.size % 2 != 0 || sampleRateHz !in 8_000..96_000) return false
+        return synchronized(trackLock) {
+            if (packetEpoch != epoch.get()) return@synchronized false
+            val previous = readings.lastOrNull { it.cue.id == reading.id }
+            val item = previous ?: ActiveReading(reading, sampleRateHz, DiagnosticHub.readingEvidencePermit())
+            if (item.rate != sampleRateHz || item.generationEnded ||
+                item.samples.total + bytes.size / 2 > sampleRateHz * 30) return@synchronized false
+            if (!packets.trySend(Packet(packetEpoch, bytes, sampleRateHz, item)).isSuccess) return@synchronized false
+            if (previous == null) readings += item
+            item.samples.queued(bytes.size / 2)
+            queuedMs += durationMs(bytes, sampleRateHz)
+            if (!watchingReadings) {
+                watchingReadings = true
+                scope.launch { watchReadings() }
+            }
+            true
+        }
+    }
+
+    override fun finishReading(packetEpoch: Long, cueId: String, generatedFully: Boolean) {
+        synchronized(trackLock) {
+            if (packetEpoch != epoch.get()) return
+            val item = readings.firstOrNull { it.cue.id == cueId } ?: return
+            item.generationEnded = true
+            item.generatedFully = item.generatedFully || generatedFully
+            observeReadingsLocked()
+        }
+    }
+
+    private suspend fun watchReadings() {
+        while (true) {
+            delay(40)
+            synchronized(trackLock) {
+                observeReadingsLocked()
+                val stalled = readings.any { item ->
+                    item.samples.written > item.samples.played && item.lastAdvanceNanos?.let {
+                        SystemClock.elapsedRealtimeNanos() - it > 2_500_000_000L
+                    } == true
+                }
+                if (stalled) interrupt("reading_playhead_stalled")
+                if (readings.isEmpty()) {
+                    watchingReadings = false
+                    return
+                }
+            }
+        }
+    }
+
+    private fun observeReadingsLocked(cancelReason: String? = null) {
+        val track = audioTrack
+        val head = track?.playbackHeadPosition?.toLong()?.and(0xffffffffL) ?: 0L
+        val now = SystemClock.elapsedRealtimeNanos()
+        val items = readings.iterator()
+        while (items.hasNext()) {
+            val item = items.next()
+            val before = item.samples.played
+            val played = item.samples.observe(head)
+            if (played > before || (item.samples.written > 0 && item.lastAdvanceNanos == null)) {
+                item.lastAdvanceNanos = now
+            }
+            val complete = item.generationEnded && played == item.samples.total
+            val starting = played > 0 && item.startedAtNanos == null
+            if (!starting && !complete && cancelReason == null) continue
+            val fields = item.cue.trace + mapOf(
+                "cueId" to item.cue.id, "source" to "GEMINI_PCM",
+                "sampleRateHz" to item.rate, "totalFrames" to item.samples.total,
+            )
+            if (starting) {
+                item.startedAtNanos = now
+                item.firstRoute = track?.routedDevice?.type
+                val captureNanos = (item.cue.trace["capturedAtElapsedNanos"] as? Number)?.toLong()
+                DiagnosticHub.record("READING_PLAYOUT_STARTED", fields + mapOf(
+                    "playedFrames" to played, "routeType" to item.firstRoute,
+                    "startedAtElapsedNanos" to now,
+                    "requestToPlayoutMs" to (now - item.cue.requestedAtNanos) / 1_000_000,
+                    "captureToPlayoutMs" to captureNanos?.let { (now - it) / 1_000_000 },
+                ))
+                scope.launch { item.cue.started(now) }
+            }
+            if (!complete && cancelReason == null) continue
+            items.remove()
+            val receipt = fields + mapOf(
+                "writtenFrames" to item.samples.written, "playedFrames" to played,
+                "firstPlayedAtElapsedNanos" to item.startedAtNanos, "finishedAtElapsedNanos" to now,
+                "routeType" to item.firstRoute,
+                "outcome" to when {
+                    complete && item.generatedFully -> "fully_played"
+                    played > 0 -> "partly_played"
+                    else -> "not_played"
+                },
+                "stopReason" to cancelReason,
+            )
+            DiagnosticHub.record("READING_PLAYOUT_FINISHED", receipt)
+            if (played > 0 && DiagnosticHub.readingEvidencePermit() == item.evidence) {
+                item.capture?.let { clip ->
+                    DiagnosticHub.saveReadingPlayback(item.evidence, item.cue.id, clip.toByteArray(), played, item.rate, receipt)
+                }
+            }
+            // Transport takes its own message lock in this callback, never under trackLock.
+            scope.launch { item.cue.finished(complete && item.generatedFully) }
+        }
+    }
+
     override fun pendingMs(): Long = synchronized(trackLock) {
         val track = audioTrack ?: return@synchronized queuedMs
         val played = track.playbackHeadPosition.toLong() and 0xffffffffL
@@ -138,6 +279,7 @@ class LivePcmAudioPlayer : LiveAudioOutput {
         firstPlayedEpoch.set(Long.MIN_VALUE)
         queuedMs = 0
         level.reset()
+        observeReadingsLocked(reason)
         audioTrack?.let { track ->
             runCatching { track.pause() }
             runCatching { track.flush() }
@@ -150,7 +292,7 @@ class LivePcmAudioPlayer : LiveAudioOutput {
 
     override fun stopSession(reason: String) = synchronized(trackLock) {
         interrupt(reason)
-        releaseTrackLocked()
+        releaseTrackLocked(reason)
     }
 
     fun close() {
@@ -160,7 +302,14 @@ class LivePcmAudioPlayer : LiveAudioOutput {
     }
 
     private fun trackForLocked(rate: Int): AudioTrack {
-        if (rate != configuredSampleRateHz) releaseTrackLocked()
+        if (audioTrack != null && rate != configuredSampleRateHz) {
+            // This path is only for provider rate changes. Keep the currently starting cue,
+            // whose frames have not been written to the old clock.
+            val pending = readings.filter { it.samples.written == 0 }
+            readings.removeAll(pending.toSet())
+            releaseTrackLocked("audio_rate_changed")
+            readings.addAll(pending)
+        }
         val track = audioTrack ?: createTrack(rate).also {
             audioTrack = it
             configuredSampleRateHz = rate
@@ -169,7 +318,8 @@ class LivePcmAudioPlayer : LiveAudioOutput {
         return track
     }
 
-    private fun releaseTrackLocked() {
+    private fun releaseTrackLocked(reason: String) {
+        observeReadingsLocked(reason)
         audioTrack?.let { track -> runCatching { track.release() } }
         audioTrack = null
         writtenFrames = 0
@@ -204,5 +354,6 @@ class LivePcmAudioPlayer : LiveAudioOutput {
     companion object {
         const val DEFAULT_SAMPLE_RATE_HZ = 24_000
         private const val FALLBACK_BUFFER_BYTES = 9_600
+        private const val MAX_CAPTURED_CUE_BYTES = 1_536_000
     }
 }

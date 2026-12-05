@@ -9,6 +9,7 @@ import com.abdullah.visionbridge.capture.CaptureRuntime
 import com.abdullah.visionbridge.capture.SharedCameraViewport
 import com.abdullah.visionbridge.data.diagnostics.DiagnosticTrace
 import com.abdullah.visionbridge.data.speech.LiveAudioOutput
+import com.abdullah.visionbridge.data.speech.ReadingPlayout
 import com.abdullah.visionbridge.data.vision.TextGroundingGate
 import com.abdullah.visionbridge.domain.model.AnalysisMode
 import com.abdullah.visionbridge.domain.model.AppSettings
@@ -30,11 +31,23 @@ class LiveVoiceSessionTest {
     private class Output : LiveAudioOutput {
         var epoch = 0L
         val packets = mutableListOf<ByteArray>()
+        private val active = mutableMapOf<String, ReadingPlayout>()
         override fun currentEpoch() = epoch
-        override fun interrupt(reason: String) { epoch++; packets.clear() }
+        override fun interrupt(reason: String) { epoch++; packets.clear(); active.clear() }
         override fun pendingMs() = 0L
         override fun enqueue(packetEpoch: Long, bytes: ByteArray, sampleRateHz: Int) {
             if (packetEpoch == epoch) packets += bytes
+        }
+        override fun enqueueReading(
+            packetEpoch: Long, bytes: ByteArray, sampleRateHz: Int, reading: ReadingPlayout,
+        ): Boolean {
+            if (packetEpoch != epoch) return false
+            active[reading.id] = reading
+            enqueue(packetEpoch, bytes, sampleRateHz)
+            return true
+        }
+        override fun finishReading(packetEpoch: Long, cueId: String, generatedFully: Boolean) {
+            if (packetEpoch == epoch) active.remove(cueId)?.finished?.invoke(generatedFully)
         }
     }
     private class Wire(val req: Request, val listener: WebSocketListener) : WebSocket {
@@ -58,18 +71,21 @@ class LiveVoiceSessionTest {
         override suspend fun save(apiKey: String) = Unit
         override suspend fun clear() = Unit
     }
-    private val pcm = """{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"BwAJAA=="}}]}}}"""
+    private val sample = ByteArray(96) { it.toByte() }
+    private val pcm get() = pcmMessage(Base64.encodeToString(sample, Base64.NO_WRAP))
+    private fun pcmMessage(data: String) =
+        """{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"$data"}}]}}}"""
     private val done = """{"serverContent":{"turnComplete":true}}"""
     private fun words(text: String) = """{"serverContent":{"outputTranscription":{"text":${JSONObject.quote(text)}}}}"""
     private fun report() = """{"toolCall":{"functionCalls":[{"id":"fixture","name":"report_visible_text","args":{"lines":["Price 15","Free delivery"]}}]}}"""
 
-    @Test fun imageToNativePcmRejectsWrongPriceAndLateAudioThenDescribesTwoViews() = runBlocking {
+    @Test fun onlyTheReadingCueStreamsAndLatePacketsCannotCrossToTheNextView() = runBlocking {
         val wires = LinkedBlockingQueue<Wire>()
         val audio = Output()
         val runtime = CaptureRuntime()
         val evidence = CompletableDeferred<TextGroundingGate.Evidence>()
         val firstLine = CompletableDeferred<TextGroundingGate.Evidence>()
-        val live = GeminiLiveTransport(runtime, keys, audio, opticalEvidence = { image, _, publish ->
+        val live = GeminiLiveTransport(runtime, keys, audio, opticalEvidence = { image, _, _, publish ->
             assertTrue(image.width > 0 && image.height > 0)
             publish(firstLine.await())
             evidence.await()
@@ -109,18 +125,20 @@ class LiveVoiceSessionTest {
             wire.message(pcm); wire.message(words("Free delivery")); wire.message(report()); wire.message(done)
             assertTrue(audio.packets.isEmpty())
             assertNull(runtime.state.value.lastResult)
-            firstLine.complete(TextGroundingGate.Evidence("Price 15", .96f, 1))
+            val optical = TextGroundingGate.Evidence("", 0f, 1,
+                listOf(TextGroundingGate.OpticalLine("Price 15", .96f)))
+            firstLine.complete(optical)
             withTimeout(4000) { while (wire.sent.none { it.toString().contains("READBACK") && it.has("clientContent") }) delay(10) }
             assertEquals("Price 15", runtime.state.value.lastResult?.text)
-            wire.message(pcm); wire.message(words("Price 50")); wire.message(done)
+            wire.message(pcmMessage("AAA="))
             assertTrue(audio.packets.isEmpty())
-            wire.message(words("Price 15")); wire.message(pcm)
-            wire.message("""{"serverContent":{"generationComplete":true}}""")
+            wire.message(pcm)
             assertEquals(1, audio.packets.size)
             assertFalse(evidence.isCompleted)
-            evidence.complete(TextGroundingGate.Evidence("Price 15", .96f, 1))
+            wire.message(words("Price fifteen"))
+            evidence.complete(optical)
             wire.message(done)
-            assertArrayEquals(byteArrayOf(7, 0, 9, 0), audio.packets.single())
+            assertArrayEquals(sample, audio.packets.single())
 
             retire(); submit()
             wire.message(report()); wire.message(done)
@@ -149,9 +167,9 @@ class LiveVoiceSessionTest {
         val runtime = CaptureRuntime()
         val settings = AppSettings(describeAlongsideText = false)
         var captures = 0
-        val live = GeminiLiveTransport(runtime, keys, output, opticalEvidence = { _, _, _ ->
+        val live = GeminiLiveTransport(runtime, keys, output, opticalEvidence = { _, _, _, _ ->
             val rows = mutableListOf(
-                TextGroundingGate.OpticalLine("ضمان أصلي", .74f),
+                TextGroundingGate.OpticalLine("قدم مكعب", .797f),
                 TextGroundingGate.OpticalLine("Premium cream", .98f),
                 TextGroundingGate.OpticalLine("77", .98f),
             )
@@ -170,9 +188,15 @@ class LiveVoiceSessionTest {
                 while (wire.sent.none { it.has("clientContent") && it.toString().contains("READBACK") }) delay(10)
             }
             assertTrue(wire.sent.none { it.toString().contains("inlineData") })
-            assertEquals("Premium cream", runtime.state.value.lastResult?.text)
-            wire.message(words("Premium cream")); wire.message(pcm); wire.message(done)
+            assertEquals("قدم مكعب\nPremium cream\n77", runtime.state.value.lastResult?.text)
+            assertTrue(wire.sent.last().toString().contains("قدم مكعب"))
+            wire.message(pcm)
             assertEquals(1, output.packets.size)
+            wire.message(done)
+            assertTrue(wire.sent.last().toString().contains("Premium cream"))
+            wire.message(pcm); wire.message(done)
+            assertTrue(wire.sent.last().toString().contains("77"))
+            wire.message(pcm); wire.message(done)
 
             // The pixels change slightly but the capture continues on the same visual generation.
             frame.eraseColor(0xff121212.toInt())
@@ -184,27 +208,12 @@ class LiveVoiceSessionTest {
             assertTrue(live.submitFrame(frame, DiagnosticTrace("next", "next", System.currentTimeMillis(),
                 SystemClock.elapsedRealtimeNanos()), settings, next))
             withTimeout(4000) {
-                while (wire.sent.none { it.has("clientContent") && it.toString().contains("77") }) delay(10)
-            }
-            assertTrue(wire.sent.last().toString().contains("77"))
-            wire.message(words("77")); wire.message(pcm); wire.message(done)
-            withTimeout(4000) {
                 while (wire.sent.none { it.has("clientContent") && it.toString().contains("For dry skin") }) delay(10)
             }
             assertEquals(1, wire.sent.count { it.has("clientContent") && it.toString().contains("Premium cream") })
-            wire.message(words("For dry skin")); wire.message(pcm); wire.message(done)
-            assertEquals(3, output.packets.size)
+            wire.message(pcm); wire.message(done)
+            assertEquals(4, output.packets.size)
             assertTrue(wires.isEmpty())
         } finally { live.stop(); frame.recycle() }
-    }
-
-    @Test fun spokenNumeralsAreExactAcrossScripts() {
-        assertTrue(SpokenPhrase.matches("Price 15", "Price fifteen."))
-        assertTrue(SpokenPhrase.matches("السعر ١٥", "السعر 15"))
-        assertFalse(SpokenPhrase.matches("Price 15", "Price fifty"))
-        assertFalse(SpokenPhrase.matches("15%", "15"))
-        assertFalse(SpokenPhrase.matches("€15", "$15"))
-        assertFalse(SpokenPhrase.matches("1/2", "1.2"))
-        assertFalse(SpokenPhrase.matches("Price 15", "The price is 15"))
     }
 }

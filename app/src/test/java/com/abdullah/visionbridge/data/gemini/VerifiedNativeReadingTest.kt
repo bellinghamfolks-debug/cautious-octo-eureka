@@ -5,43 +5,34 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class VerifiedNativeReadingTest {
-    @Test fun mixedPrintRequiresOrderNumbersAndIndependentOpticalEvidence() {
-        val optical = Gate.Evidence("مياه للشرب\nPrice ١٢٫٥٠ ريال\nNET 500 ml", .95f, 3)
-        val reported = "مِياه للشرب\nfree delivery\nPrice 1250 ريال\nPrice 12.50 ريال\nml 500 NET\nNET 500 ml\nNET 500 ml"
-        assertEquals("مِياه للشرب\nPrice 12.50 ريال\nNET 500 ml", Gate.confirmedLines(reported, optical))
-        assertEquals("", Gate.confirmedLines(reported, optical.copy(confidence = .41f)))
-        assertEquals("", Gate.confirmedLines(reported, optical.copy(detectedBoxes = 0)))
+    @Test fun legibleMixedPrintKeepsDigitsAndTheOrderOfTheImage() {
+        val optical = Gate.Evidence("", 0f, 4, listOf(
+            Gate.OpticalLine("قدم مكعب", .797f),
+            Gate.OpticalLine("Price ١٢٫٥٠ ريال", .95f),
+            Gate.OpticalLine("NET 500 ml", .95f),
+            Gate.OpticalLine("١٥٠٠", .41f),
+        ))
+        assertEquals("قدم مكعب\nPrice ١٢٫٥٠ ريال\nNET 500 ml", Gate.liveReading(optical))
+        assertEquals("", Gate.liveReading(optical.copy(detectedBoxes = 0)))
     }
 
-    @Test fun speculativeAudioAndAnIncorrectPriceAreWithheld() {
+    @Test fun anEmptyAudioResponseDoesNotBlockTheFollowingLine() {
         val voice = LiveReadingVoice()
-        val pcm = byteArrayOf(23, 44)
-        voice.packet(pcm, 24000)
         voice.prepare("الحليب 15 ريال\nWater", "")
         assertEquals("الحليب 15 ريال", voice.next())
-        voice.packet(pcm, 24000)
-        assertTrue(voice.verified(String::equals).isEmpty())
-        voice.transcription("الحليب 50 ريال")
-        assertTrue(voice.verified(String::equals).isEmpty())
         assertTrue(voice.retry())
         assertFalse(voice.retry())
-        voice.packet(pcm, 24000)
-        voice.transcription("الحليب "); voice.transcription("15 ريال")
-        assertArrayEquals(pcm, voice.verified(String::equals).single().bytes)
         assertEquals("Water", voice.next())
-        assertTrue(voice.verified(String::equals).isEmpty())
         assertNull(voice.next())
     }
 
-    @Test fun aFragmentOrIsolatedNumberNeedsCorroborationAndExactDigits() {
+    @Test fun theFirstLegibleFrameCanReadShortWordsAndNumbers() {
         fun evidence(text: String, confidence: Float) =
             Gate.Evidence("", 0f, 1, listOf(Gate.OpticalLine(text, confidence)))
-        assertEquals("", Gate.liveReading(evidence("با", .99f), ""))
-        assertEquals("", Gate.liveReading(evidence("٧٧", .99f), "78"))
-        assertEquals("٧٧", Gate.liveReading(evidence("٧٧", .99f), "", setOf(listOf("77"))))
-        assertEquals("كريم مرطب", Gate.liveReading(evidence("كريم مرطب", .86f), ""))
-        assertEquals("كريم مرطب", Gate.liveReading(evidence("كريم مرطب", .77f), "كريمٌ مُرطب"))
-        assertEquals("", Gate.liveReading(evidence("السعر 77", .88f), "السعر 78"))
+        assertEquals("٧٧", Gate.liveReading(evidence("٧٧", .99f)))
+        assertEquals("NOIR", Gate.liveReading(evidence("NOIR", .95f)))
+        assertEquals("كريم مرطب", Gate.liveReading(evidence("كريم مرطب", .77f)))
+        assertEquals("", Gate.liveReading(evidence("السعر 77", .88f)))
     }
 
     @Test fun sameViewQueuesNewPhrasesWithoutReplayingHeardOnes() {
@@ -59,7 +50,7 @@ class VerifiedNativeReadingTest {
             Gate.OpticalLine("EXTREME", .991f),
         ))
         val voice = LiveReadingVoice()
-        voice.prepare(Gate.liveReading(evidence, ""), "")
+        voice.prepare(Gate.liveReading(evidence), "")
         assertEquals("TOM FORD\nNOIR\nEXTREME", voice.next())
         assertEquals(listOf(listOf("tom", "ford"), listOf("noir"), listOf("extreme")), voice.lineKeys)
         assertNull(voice.next())
@@ -74,13 +65,5 @@ class VerifiedNativeReadingTest {
         assertTrue(cues.size > 1)
         assertTrue(cues.all { it.length <= 96 })
         assertEquals(tail, cues.joinToString(" "))
-    }
-
-    @Test fun overflowCannotReleaseIncompleteSpeech() {
-        val voice = LiveReadingVoice()
-        voice.prepare("Test", ""); voice.next()
-        voice.packet(ByteArray(1_536_002), 24000)
-        voice.packet(byteArrayOf(1, 2), 24000); voice.transcription("Test")
-        assertTrue(voice.verified(String::equals).isEmpty())
     }
 }

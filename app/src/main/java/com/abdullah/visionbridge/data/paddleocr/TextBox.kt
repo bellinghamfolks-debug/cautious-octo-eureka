@@ -22,11 +22,11 @@ data class TextBox(
     val centerY: Float get() = (top + bottom) / 2f
     val centerX: Float get() = (left + right) / 2f
 
-    fun expanded(pixels: Int, maxWidth: Int, maxHeight: Int): TextBox = TextBox(
+    fun expanded(pixels: Int, maxWidth: Int, maxHeight: Int, vertical: Int = pixels): TextBox = TextBox(
         left = max(0, left - pixels),
-        top = max(0, top - pixels),
+        top = max(0, top - vertical),
         right = min(maxWidth, right + pixels),
-        bottom = min(maxHeight, bottom + pixels),
+        bottom = min(maxHeight, bottom + vertical),
         confidence = confidence,
     )
 }

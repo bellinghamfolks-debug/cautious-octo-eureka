@@ -46,6 +46,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         container.settingsRepository.setCaptureFailureEvidence(enabled)
     }
 
+    fun discardReadingAudio() {
+        viewModelScope.launch {
+            message.value = runCatching { DiagnosticHub.clearReadingPlayback() }
+                .fold({ "حُذفت عينات صوت القراءة." }, { "تعذر حذف بعض عينات صوت القراءة." })
+        }
+    }
+
     fun discardEvidenceFrames() {
         val held = DiagnosticHub.evidenceFrameCount()
         DiagnosticHub.discardEvidence()

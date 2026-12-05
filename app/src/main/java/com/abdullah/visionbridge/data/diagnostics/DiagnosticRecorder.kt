@@ -211,12 +211,13 @@ class DiagnosticRecorder(context: Context) {
                     it.relativeTo(evidenceStore.directory).invariantSeparatorsPath,it.length(),it.lastModified()) },
                 EvidenceVideoPlan.EVIDENCE_BYTE_CAP)
             val evidencePaths=selection.included.map { it.path }.filter(EvidenceExportSelection::isMedia)
+            val playbackPaths = evidencePaths.filter { it.endsWith(".wav") }
             val evidenceReferences=mutableListOf<String>()
             sessionFiles().forEach { session -> forEachEvent(session) { e ->
                 if(e.optString("type")=="EVIDENCE_FRAME_CAPTURED") evidenceReferences+=e.optString("file")
             } }
             val absent=evidenceStore.absentReferences()
-            val evidenceAudit=EvidenceArchiveAudit.check(evidencePaths,evidenceReferences,
+            val evidenceAudit=EvidenceArchiveAudit.check(evidencePaths - playbackPaths.toSet(),evidenceReferences,
                 accountedFor=absent.keys+selection.omitted.map { it.path })
             val summary = buildSummaryLocked()
             val findings = buildAutomaticFindingsLocked()
@@ -266,7 +267,12 @@ class DiagnosticRecorder(context: Context) {
                 writeZipText(zip, "diagnostic_summary.json", summary.toString(2))
                 writeZipText(zip, "automatic_findings.json", findings.toString(2))
                 writeZipText(zip, "trace_analysis.json", traceAnalysis.toString(2))
-                writeZipText(zip, "README_AR.txt", readmeFor(evidenceStore.frameCount(), evidenceStore.manifest()["evidenceFormat"] as? String))
+                val playbackNote = if (playbackPaths.isEmpty()) "" else
+                    "\n\nصوت القراءة: توجد ${playbackPaths.size} عينة WAV في evidence/. اربطها بحدث " +
+                        "READING_PLAYBACK_EVIDENCE_SAVED. الملف ينتهي عند آخر عينة أكدها مؤشر تشغيل أندرويد. " +
+                        "لا يتضمن صوت الميكروفون أو الرفيق، ولا يقيس علو الصوت عند الأذن."
+                writeZipText(zip, "README_AR.txt",
+                    readmeFor(evidenceStore.frameCount(), evidenceStore.manifest()["evidenceFormat"] as? String) + playbackNote)
                 writeZipText(
                     zip,
                     "export_manifest.json",
@@ -285,6 +291,10 @@ class DiagnosticRecorder(context: Context) {
                         put("includesQueueAndCancellationTimeline", true)
                         put("includesNetworkTiming", true)
                         put("includesSpeechTiming", true)
+                        put("includesReadingPlaybackAudio", playbackPaths.isNotEmpty())
+                        put("readingPlaybackClipCount", playbackPaths.size)
+                        put("readingPlaybackAudioSource", "app_pcm_confirmed_by_android_playback_head")
+                        put("includesMicrophoneAudio", false)
                         put("includesAutomaticFindings", true)
                         put("includesPerTraceAnalysis", true)
                         put("includesModeCoverage", true)
@@ -304,11 +314,11 @@ class DiagnosticRecorder(context: Context) {
                         put("maximumRawBytes", MAX_TOTAL_BYTES)
                         put(
                             "privacyWarning",
-                            if (evidenceStore.frameCount() > 0) {
+                            (if (evidenceStore.frameCount() > 0) {
                                 "Contains recognized text, model output, app settings, timing data and opt-in screen evidence frames, stored as compressed video. Excludes API keys and authorization headers."
                             } else {
                                 "Contains recognized text, model output, app settings and timing data. It contains no screen images and excludes API keys and authorization headers."
-                            },
+                            }) + if (playbackPaths.isNotEmpty()) " Includes opt-in reading playback audio." else "",
                         )
                     }.toString(2),
                 )

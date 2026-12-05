@@ -70,6 +70,9 @@ fun VerifiedSettingsScreen(
     onLocalReadingQualityChange: (LocalReadingQuality) -> Unit,
     onViewportModeChange: (ViewportMode) -> Unit,
     onCaptureFailureEvidenceChange: (Boolean) -> Unit,
+    readingAudioEvidence: Boolean,
+    onReadingAudioEvidenceChange: (Boolean) -> Unit,
+    onDiscardReadingAudio: () -> Unit,
     onDiscardEvidenceFrames: () -> Unit,
     onOpenAccessibilityShortcutSettings: () -> Unit,
     onExportDiagnostics: () -> Unit,
@@ -356,6 +359,17 @@ fun VerifiedSettingsScreen(
                     Icon(Icons.Default.Delete, contentDescription = null)
                     Text(" حذف اللقطات المحفوظة")
                 }
+                AccessibleSwitchRow(
+                    title = "حفظ صوت القراءة للتشخيص",
+                    description = "يحفظ مقاطع صوت القراءة التي شغّلها أندرويد عند تفعيله. قد تتضمن ما قرأته. " +
+                        "يمكنك إيقاف الحفظ في أي وقت. لا يسجّل الميكروفون أو الرفيق.",
+                    checked = readingAudioEvidence,
+                    onCheckedChange = onReadingAudioEvidenceChange,
+                )
+                OutlinedButton(
+                    onClick = onDiscardReadingAudio,
+                    modifier = Modifier.fillMaxWidth().height(56.dp),
+                ) { Text("حذف عينات صوت القراءة") }
                 Button(
                     onClick = onExportDiagnostics,
                     modifier = Modifier.fillMaxWidth().height(56.dp),

@@ -7,6 +7,7 @@ internal class LiveDiagnosticCoverage {
     private val observed = IntArray(STAGES.size)
     private val firstAgeMs = arrayOfNulls<Long>(STAGES.size)
     private val interruptions = linkedMapOf<String, Int>()
+    private val readingPlayback = linkedMapOf<String, Int>()
     private var startedAt: Long? = null
     private var mode: String? = null
     private var lastCloseCode: Int? = null
@@ -25,6 +26,10 @@ internal class LiveDiagnosticCoverage {
                 interruptions[key] = (interruptions[key] ?: 0) + 1
             }
             "COMPANION_SOCKET_CLOSED", "LIVE_SOCKET_CLOSING" -> lastCloseCode = event.optInt("code")
+            "READING_PLAYOUT_FINISHED" -> {
+                val outcome = event.optString("outcome", "unknown")
+                readingPlayback[outcome] = (readingPlayback[outcome] ?: 0) + 1
+            }
         }
         val stage = stageIndex[type] ?: return
         if (observed[stage]++ == 0) {
@@ -40,6 +45,7 @@ internal class LiveDiagnosticCoverage {
         .put("initialCaptureMode", mode ?: JSONObject.NULL)
         .put("lastSocketCloseCode", lastCloseCode ?: JSONObject.NULL)
         .put("eventsByReason", JSONObject(interruptions as Map<*, *>))
+        .put("readingPlaybackOutcomes", JSONObject(readingPlayback as Map<*, *>))
         .put("observedStages", JSONObject().apply {
             STAGES.forEachIndexed { i, name ->
                 put(name, JSONObject().put("count", observed[i])
@@ -53,6 +59,8 @@ internal class LiveDiagnosticCoverage {
             "LIVE_FRAME_SELECTED_FOR_LOCAL_VERIFICATION",
             "LIVE_TOOL_TEXT_REPORTED", "LIVE_OCR_PREWARM", "LIVE_OPTICAL_VERIFICATION", "LIVE_OPTICAL_FINISHED",
             "LIVE_READBACK_SENT", "LIVE_FIRST_AUDIO_PACKET", "LIVE_NATIVE_READING_AUDIO",
+            "LIVE_READING_FIRST_PCM_QUEUED", "READING_PLAYOUT_STARTED", "READING_PLAYOUT_FINISHED",
+            "READING_PLAYBACK_EVIDENCE_SAVED", "LIVE_READBACK_NO_AUDIO",
             "LIVE_AUDIO_PLAYBACK_STARTED", "LIVE_AUDIO_PLAYHEAD_ADVANCED", "LIVE_AUDIO_WRITE_FAILED",
             "LIVE_READBACK_REJECTED", "LIVE_TURN_SILENT",
             "PPOCR_RECOGNITION_COMPLETED", "TTS_UTTERANCE_STARTED", "TTS_UTTERANCE_DONE",

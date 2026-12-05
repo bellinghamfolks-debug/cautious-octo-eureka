@@ -18,6 +18,7 @@ object LiveVerdict {
         modelStruckAfterAnswering(events),
         readingSpokenByModelVoice(events),
         exactTextNeverSpoken(events),
+        readingAudioDidNotPlay(events),
         answerDiscarded(events),
         frameBurst(events),
         pageReadTwice(events),
@@ -58,6 +59,7 @@ object LiveVerdict {
         val played = events.count {
             it.type == "LIVE_FIRST_AUDIO_PACKET" &&
                 it.text("mode") == READING &&
+                it.flag("readingCue") != true &&
                 it.flag("played") != false
         }
         val displaced = events.count { it.type == "LIVE_TOOL_TEXT_NOT_SPOKEN" }
@@ -80,7 +82,9 @@ object LiveVerdict {
         }
         if (reported.isEmpty()) return null
         val handled = events
-            .filter { it.type in setOf("LIVE_READING_ACCEPTED", "LIVE_NATIVE_READING_AUDIO", "LIVE_READING_SKIPPED", "LIVE_READBACK_REJECTED", "LIVE_VISUAL_TURN_RETIRED") }
+            .filter { it.type in setOf("LIVE_READING_ACCEPTED", "LIVE_NATIVE_READING_AUDIO",
+                "LIVE_READING_FIRST_PCM_QUEUED", "LIVE_READING_SKIPPED", "LIVE_READBACK_REJECTED",
+                "LIVE_READBACK_NO_AUDIO", "LIVE_VISUAL_TURN_RETIRED") }
             .mapNotNull { it.text("turnId") }
             .toSet()
         val lost = reported.count { it.text("turnId") !in handled }
@@ -91,6 +95,22 @@ object LiveVerdict {
             headline = "النص الحرفي وصل من النموذج ولم يُقرأ ولم يُتخطَّ عمداً.",
             measurement = "$lost من ${reported.size} نصاً حرفياً بلا قراءة.",
             evidence = listOf("LIVE_TOOL_TEXT_REPORTED", "LIVE_READING_ACCEPTED", "LIVE_READING_SKIPPED"),
+        )
+    }
+
+    private fun readingAudioDidNotPlay(events: List<Event>): Finding? {
+        val withoutAudio = events.count { it.type == "LIVE_READBACK_NO_AUDIO" }
+        val writtenButUnplayed = events.count {
+            it.type == "READING_PLAYOUT_FINISHED" && it.text("outcome") == "not_played" &&
+                (it.number("writtenFrames") ?: 0.0) > 0 &&
+                it.text("stopReason") != "visual_target_changed"
+        }
+        if (withoutAudio + writtenButUnplayed == 0) return null
+        return Finding(
+            "LIVE_READING_AUDIO_NOT_DELIVERED", Severity.MAJOR,
+            "بعض طلبات القراءة بلا صوت أو بلا تقدّم في مؤشر التشغيل.",
+            "noProviderAudio=$withoutAudio writtenButUnplayed=$writtenButUnplayed",
+            listOf("LIVE_READBACK_NO_AUDIO", "READING_PLAYOUT_FINISHED"),
         )
     }
 

@@ -246,6 +246,8 @@ class PaddleOcrEngine(
         subjectScale: Double = 1.0,
         livePreview: Boolean = false,
         liveDetail: Boolean = false,
+        detailWindow: TextDetailWindow? = null,
+        onDetected: ((Int, TextDetailWindow?) -> Unit)? = null,
         onRecognizedLine: ((String, Float, Int) -> Unit)? = null,
     ): PaddleOcrResult = inferenceMutex.withLock {
         val active = sessions ?: throw NotPackagedException()
@@ -254,17 +256,32 @@ class PaddleOcrEngine(
             val started = SystemClock.elapsedRealtimeNanos()
             var page = bitmap
             try {
+            val activeWindow = detailWindow.takeIf { livePreview && liveDetail && bitmap.width >= 2 && bitmap.height >= 2 }
+            if (activeWindow != null) {
+                val left = (activeWindow.left * bitmap.width).toInt().coerceIn(0, bitmap.width - 2)
+                val top = (activeWindow.top * bitmap.height).toInt().coerceIn(0, bitmap.height - 2)
+                val right = (activeWindow.right * bitmap.width).toInt().coerceIn(left + 2, bitmap.width)
+                val bottom = (activeWindow.bottom * bitmap.height).toInt().coerceIn(top + 2, bitmap.height)
+                page = Bitmap.createBitmap(bitmap, left, top, right - left, bottom - top)
+            }
             val scale = when {
                 advisoryProfile -> AdaptiveReadingScale.Decision(640, 640, "advisory_bounded", null, null)
                 livePreview -> AdaptiveReadingScale.Decision(
                     if (liveDetail) 960 else 704, 960,
-                    if (liveDetail) "live_detail_fresh_frame" else "live_preview", null, null,
+                    when {
+                        activeWindow != null -> "live_dense_print_region"
+                        liveDetail -> "live_detail_fresh_frame"
+                        else -> "live_preview"
+                    }, null, null,
                 )
                 else -> resolutionFor(bitmap, quality, subjectScale)
             }
             var detection = detect(active, page, scale.detectionLongEdge, estimateBaselines = livePreview)
             currentCoroutineContext().ensureActive()
             var boxes = detection.boxes
+            if (livePreview) onDetected?.invoke(
+                boxes.size, activeWindow ?: TextDetailWindow.forDensePrint(boxes, page.width, page.height),
+            )
 
             // Deskew the page, then detect again. Straightening each crop instead pads a wide strip
             // vertically until the text is a sliver of the crop's height, which reads worse than
@@ -288,6 +305,8 @@ class PaddleOcrEngine(
                     "boxCount" to boxes.size,
                     "sourceWidth" to bitmap.width,
                     "sourceHeight" to bitmap.height,
+                    "analyzedWidth" to page.width,
+                    "analyzedHeight" to page.height,
                     "deskewDegrees" to deskew,
                     // The controller's reasoning, so a bundle shows why this resolution was used
                     // rather than only which one.
@@ -351,12 +370,16 @@ class PaddleOcrEngine(
                 val selected = if(advisoryProfile) line.take((2-cropsRead).coerceAtLeast(0)) else line
                 cropsRead += selected.size
                 val recognized = readLine(active, page, selected, scale.recognitionMaxWidth, livePreview)
-                if (recognized != null && onRecognizedLine != null && recognized.size == selected.size) {
+                if (recognized != null && onRecognizedLine != null) {
                     currentCoroutineContext().ensureActive()
-                    // Keep a visual row intact, in its own reading direction. A broken crop
-                    // elsewhere in that row must not be narrated as an isolated number or word.
-                    onRecognizedLine(recognized.joinToString(" ") { it.text.trim() },
-                        recognized.minOf { it.confidence }, boxes.size)
+                    if (recognized.size == selected.size && recognized.all { it.confidence >= .76f }) {
+                        onRecognizedLine(recognized.joinToString(" ") { it.text.trim() },
+                            recognized.minOf { it.confidence }, boxes.size)
+                    } else if (livePreview) {
+                        // Keep individually legible segments when a neighboring region is blurry.
+                        // A gap is never filled by joining the snippets into a sentence.
+                        recognized.forEach { onRecognizedLine(it.text.trim(), it.confidence, boxes.size) }
+                    }
                 }
                 recognized
             }
@@ -510,9 +533,13 @@ class PaddleOcrEngine(
         maxCropWidth: Int,
         rectifyTilt: Boolean,
     ): LineReading? {
-        val padded = box.expanded(BOX_PADDING_PIXELS, bitmap.width, bitmap.height)
+        // Cursive initials and the dots at the ends of Arabic words can lie outside DB's
+        // connected component. Reserve a little side space only for the camera reader.
+        val sideSpace = if (rectifyTilt) (box.height * .27f).toInt().coerceIn(2, 20) else 0
+        val padded = box.expanded(BOX_PADDING_PIXELS + sideSpace, bitmap.width, bitmap.height,
+            vertical = BOX_PADDING_PIXELS)
         val cropped = (if (rectifyTilt) box.baseline?.let {
-            OcrImagePreprocessor.rectifiedLine(bitmap, it, RECOGNITION_HEIGHT, maxCropWidth)
+            OcrImagePreprocessor.rectifiedLine(bitmap, it, RECOGNITION_HEIGHT, maxCropWidth, extraSideSpace = .27f)
         } else null) ?: OcrImagePreprocessor.cropLine(
             source = bitmap,
             box = padded,

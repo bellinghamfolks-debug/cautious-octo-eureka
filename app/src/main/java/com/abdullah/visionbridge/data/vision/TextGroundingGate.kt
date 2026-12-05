@@ -2,40 +2,36 @@ package com.abdullah.visionbridge.data.vision
 
 import java.text.Normalizer
 import java.util.Locale
+import com.abdullah.visionbridge.data.paddleocr.TextDetailWindow
 
 /** Optical evidence is independent of the model's self-reported confidence. */
 object TextGroundingGate {
     data class Evidence(
         val text: String, val confidence: Float, val detectedBoxes: Int,
         val recognizedLines: List<OpticalLine> = emptyList(),
+        val detailWindow: TextDetailWindow? = null,
     )
 
     data class OpticalLine(val text: String, val confidence: Float)
 
-    /** Work in optical reading order. The model may join/split lines differently, so lower
-     * confidence text can be corroborated by a contiguous token sequence in its report. */
-    fun liveReading(evidence: Evidence, reported: String, repeatable: Set<List<String>> = emptySet()): String {
+    /** The recognizer's legible lines can speak on the current frame, in either script. */
+    fun liveReading(evidence: Evidence): String {
         if (evidence.detectedBoxes < 1) return ""
-        if (evidence.recognizedLines.isEmpty()) return confirmedLines(reported, evidence)
-        val remote = literalTokens(reported)
         return evidence.recognizedLines.mapNotNull { line ->
             val lexical = literalTokens(line.text)
-            val characters = lexical.sumOf { token -> token.count(Char::isLetterOrDigit) }
-            val words = lexical.count { token -> token.any(Char::isLetter) }
-            if (!line.confidence.isFinite() || characters < 2 || line.text.contains("[؟]")) return@mapNotNull null
-            val inReport = (0..remote.size - lexical.size).any { offset ->
-                lexical.indices.all { lexical[it] == remote[offset + it] }
+            val letters = lexical.sumOf { token -> token.count(Char::isLetter) }
+            val digits = lexical.sumOf { token -> token.count(Char::isDigit) }
+            if (!line.confidence.isFinite() || (letters == 0 && digits == 0) || line.text.contains("[؟]")) {
+                return@mapNotNull null
             }
-            val numeric = lexical.any { token -> token.any(Char::isDigit) }
-            val corroborated = when {
-                words == 0 -> line.confidence >= .94f && (inReport || lexical in repeatable)
-                numeric -> line.confidence >= .97f || (line.confidence >= .86f && inReport)
-                words == 1 -> ((characters >= 5 && line.confidence >= .96f) ||
-                    (characters == 4 && line.confidence >= .985f)) ||
-                    (line.confidence >= .83f && (inReport || lexical in repeatable))
-                else -> line.confidence >= .85f || (line.confidence >= .74f && inReport)
+            val minimum = when {
+                digits > 0 -> .92f
+                letters >= 6 && lexical.count { word -> word.any(Char::isLetter) } >= 2 -> .76f
+                letters >= 4 -> .85f
+                letters >= 2 -> .91f
+                else -> .98f
             }
-            line.text.trim().takeIf { corroborated }
+            line.text.trim().takeIf { line.confidence >= minimum }
         }.joinToString("\n")
     }
     data class Decision(val accepted: Boolean, val retry: Boolean, val reason: String)
@@ -63,24 +59,6 @@ object TextGroundingGate {
             remaining[word] = available - 1
         }
         return Decision(true, false, "all_tokens_optically_supported")
-    }
-
-    /** Keep independently supported lines in visual order, with no reused words.
-     * Compare decimal marks and money signs as well as digits (5.00 is not 500). */
-    fun confirmedLines(reported: String, optical: Evidence): String {
-        if (optical.detectedBoxes < 1 || !optical.confidence.isFinite() || optical.confidence < .80f) return ""
-        val evidence = literalTokens(optical.text)
-        var cursor = 0
-        return reported.lineSequence().map(String::trim).filter { line ->
-            val words = literalTokens(line)
-            if (words.isEmpty() || words.none { word -> word.any(Char::isLetterOrDigit) } ||
-                line.uppercase(Locale.ROOT) in setOf("NO_TEXT", "NO_CHANGE") || line.contains("[؟]")) return@filter false
-            val start = (cursor..evidence.size - words.size).firstOrNull { offset ->
-                words.indices.all { words[it] == evidence[offset + it] }
-            } ?: return@filter false
-            cursor = start + words.size
-            true
-        }.joinToString("\n")
     }
 
     internal fun literalTokens(text: String): List<String> {
