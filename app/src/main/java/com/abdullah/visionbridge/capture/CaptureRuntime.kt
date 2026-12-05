@@ -41,6 +41,8 @@ class CaptureRuntime {
         copy(isRunning = true, companionActive = companion, lastResult = null, live = null,
             status = "مشاركة الشاشة فعّالة", error = null)
     }
+    fun clearDeliveryStatus() = update { copy(live = null) }
+    fun beginLiveFrame(model: String) = update { copy(live = LiveStatus(model = model, streaming = true)) }
     fun processing(active: Boolean) = update { copy(isProcessing = active) }
 
     /**

@@ -185,40 +185,46 @@ class MediaProjectionService : Service() {
         captureHandler = Handler(captureThread!!.looper)
         settingsJob = serviceScope.launch {
             container.settingsRepository.settings.collectLatest { newSettings ->
-                if (newSettings != activeSettings) {
-                    DiagnosticHub.record("SETTINGS_CHANGED", settingsMap(newSettings))
-                }
-                DiagnosticHub.setEvidenceCapture(newSettings.captureFailureEvidence)
-                val evidenceChanged =
-                    newSettings.captureFailureEvidence != activeSettings.captureFailureEvidence
-                val viewportPolicyChanged =
-                    newSettings.viewportMode != activeSettings.viewportMode ||
-                        newSettings.mode != activeSettings.mode ||
-                        newSettings.useLocalOcr != activeSettings.useLocalOcr
-                if (viewportPolicyChanged) {
-                    DiagnosticHub.record(
-                        "VIEWPORT_POLICY_CHANGED",
-                        mapOf(
-                            "oldViewportMode" to activeSettings.viewportMode.name,
-                            "newViewportMode" to newSettings.viewportMode.name,
-                            "oldAnalysisMode" to activeSettings.mode.name,
-                            "newAnalysisMode" to newSettings.mode.name,
-                        ),
-                    )
-                    activeViewport = null
-                    lastViewportProbeAtElapsedMs = 0L
-                    liveTextTargetTracker.reset()
-                    liveSceneTargetTracker.reset()
-                    lastSmartTargetTrackAtElapsedMs = 0L
-                }
-                activeSettings = newSettings
-                // The notification action carries the state in its label, and that label is the
-                // only readout a user gets who reaches the switch through the shade rather than
-                // through the accessibility button.
-                if ((evidenceChanged || viewportPolicyChanged) && foregroundStarted) startAsForeground()
+                captureHandler?.post { applyCaptureSettings(newSettings) }
             }
         }
         DiagnosticHub.record("CAPTURE_SERVICE_CREATED")
+    }
+
+    private fun applyCaptureSettings(newSettings: AppSettings) {
+        if (newSettings != activeSettings) {
+            DiagnosticHub.record("SETTINGS_CHANGED", settingsMap(newSettings))
+        }
+        DiagnosticHub.setEvidenceCapture(newSettings.captureFailureEvidence)
+        val evidenceChanged =
+            newSettings.captureFailureEvidence != activeSettings.captureFailureEvidence
+        val viewportPolicyChanged =
+            newSettings.viewportMode != activeSettings.viewportMode ||
+                newSettings.mode != activeSettings.mode ||
+                newSettings.useLocalOcr != activeSettings.useLocalOcr
+        if (viewportPolicyChanged) {
+            DiagnosticHub.record(
+                "VIEWPORT_POLICY_CHANGED",
+                mapOf(
+                    "oldViewportMode" to activeSettings.viewportMode.name,
+                    "newViewportMode" to newSettings.viewportMode.name,
+                    "oldAnalysisMode" to activeSettings.mode.name,
+                    "newAnalysisMode" to newSettings.mode.name,
+                ),
+            )
+            resetFrameState()
+        }
+        if (!companionCapture && mediaProjection != null &&
+            (viewportPolicyChanged || (activeSettings.speechEnabled && !newSettings.speechEnabled))) {
+            container.coordinator.stopSpeech()
+            container.liveTransport.stop("capture_configuration_changed")
+            container.runtime.clearDeliveryStatus()
+        }
+        activeSettings = newSettings
+        // The notification action carries the state in its label, and that label is the
+        // only readout a user gets who reaches the switch through the shade rather than
+        // through the accessibility button.
+        if ((evidenceChanged || viewportPolicyChanged) && foregroundStarted) startAsForeground()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {

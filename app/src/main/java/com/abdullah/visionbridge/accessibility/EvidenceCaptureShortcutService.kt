@@ -124,7 +124,11 @@ class EvidenceCaptureShortcutService : AccessibilityService() {
             // and the mode is persisted second so it survives a restart.
             container.runtime.setAnalysing(step.analysing)
             step.mode?.let { container.settingsRepository.setMode(it) }
-            if (!step.analysing) container.tts.stop()
+            if (!step.analysing) {
+                container.coordinator.stopSpeech()
+                container.liveTransport.stop("analysis_stopped_by_user")
+                container.runtime.clearDeliveryStatus()
+            }
 
             DiagnosticHub.record(
                 "MODE_SHORTCUT_PRESSED",

@@ -10,6 +10,7 @@ internal class LiveReadingVoice {
     var reported = ""
     var scene = ""
     var scanComplete = false
+    var heardAny = false
     var released = false
     var cue: String? = null
         private set

@@ -420,11 +420,7 @@ class GeminiLiveTransport(
                         "epoch" to epoch,
                     ),
                 )
-                runtime.liveStatus(
-                    model = model,
-                    streaming = true,
-                    exactText = false,
-                )
+                runtime.beginLiveFrame(model)
                 watchFirstAnswer(bound, epoch, model)
                 if (reading != null) verifyImage(bound, currentSocket, encoded.bytes)
                 true
@@ -1030,8 +1026,13 @@ class GeminiLiveTransport(
     }
 
     private fun finishScan(turn: AnalysisTurn, voice: LiveReadingVoice) {
-        val optical = voice.evidence ?: return
         if (!voice.scanComplete || voice.cue != null || !stillAnswerable(turn)) return
+        if (voice.reported.isBlank()) {
+            opticalJob?.cancel()
+            finishReading(false)
+            return
+        }
+        val optical = voice.evidence ?: return
         val text = TextGroundingGate.confirmedLines(voice.reported, optical)
         DiagnosticHub.record("LIVE_OPTICAL_VERIFICATION", turn.fields() + mapOf(
             "detectedBoxes" to optical.detectedBoxes, "reportedCharacters" to voice.reported.length,
@@ -1154,7 +1155,10 @@ class GeminiLiveTransport(
         return gate.commit(turn) {
             packets.forEach { audioPlayer.enqueue(activeEpoch, it.bytes, it.rate) }
             voice.released = true
-            recordFirstText(turn, "verified_native_audio")
+            if (!voice.heardAny) {
+                voice.heardAny = true
+                recordFirstText(turn, "verified_native_audio")
+            }
             DiagnosticHub.record("LIVE_NATIVE_READING_AUDIO", turn.fields() + mapOf(
                 "source" to "GEMINI_PCM", "packets" to packets.size))
         }

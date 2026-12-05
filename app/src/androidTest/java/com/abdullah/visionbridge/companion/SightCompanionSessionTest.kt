@@ -113,6 +113,32 @@ class SightCompanionSessionTest {
         } finally { session.close(); frame.recycle() }
     }
 
+    @Test fun fallbackCompletesHistoryBeforeSendingTheFirstCameraViewAndMicrophoneAudio() {
+        val wires = LinkedBlockingQueue<Wire>()
+        lateinit var input: (ByteArray) -> Unit
+        val session = SightCompanion(context, keys, {}, { error(it) },
+            socketFactory = WebSocket.Factory { req, listener -> Wire(req, listener).also(wires::add) },
+            audioFactory = { _, send, _ -> input = send; Mic() })
+        val frame = Bitmap.createBitmap(200, 140, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(android.graphics.Color.GREEN)
+        }
+        try {
+            session.start()
+            val primary = requireNotNull(wires.poll(5, TimeUnit.SECONDS))
+            primary.listener.onClosing(primary, 1008, "Unsupported model")
+            val fallback = requireNotNull(wires.poll(5, TimeUnit.SECONDS)).also { it.start() }
+            val setup = fallback.sent.first().getJSONObject("setup")
+            assertTrue(setup.getJSONObject("historyConfig").getBoolean("initialHistoryInClientContent"))
+            assertTrue(fallback.sent[1].getJSONObject("clientContent").getBoolean("turnComplete"))
+            session.frame(frame, SystemClock.elapsedRealtime())
+            val parts = fallback.sent.last().getJSONObject("clientContent")
+                .getJSONArray("turns").getJSONObject(0).getJSONArray("parts")
+            assertTrue((0 until parts.length()).any { parts.getJSONObject(it).has("inlineData") })
+            input(ByteArray(1280))
+            assertTrue(fallback.sent.last().getJSONObject("realtimeInput").has("audio"))
+        } finally { session.close(); frame.recycle() }
+    }
+
     @Test fun aConfirmedNewViewMutesOldAnswersWithoutDisconnectingTheMicrophone() {
         val wires = LinkedBlockingQueue<Wire>()
         val mic = Mic()
