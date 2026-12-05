@@ -9,7 +9,7 @@ import com.abdullah.visionbridge.data.speech.LivePcmAudioPlayer
 import com.abdullah.visionbridge.data.speech.ReadingPlayout
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -42,10 +42,13 @@ class ReadingPlaybackEvidenceOnDeviceTest {
                 val epoch = output.currentEpoch()
                 assertTrue(output.enqueueReading(epoch, pcm.copyOf(), RATE, cue))
                 // An actual playhead advances even before the end of the server turn.
-                withTimeout(5_000) { started.await() }
+                checkNotNull(withTimeoutOrNull(5_000) { started.await() }) {
+                    "AudioTrack did not start the ${pcm.size / 2}-sample clip (save=${DiagnosticHub.readingAudioEvidence.value})"
+                }
                 if (interrupt) output.interrupt("synthetic_target_changed")
                 else output.finishReading(epoch, id, generatedFully = true)
-                assertEquals(!interrupt, withTimeout(5_000) { done.await() })
+                val completed = withTimeoutOrNull(5_000) { done.await() }
+                assertEquals("AudioTrack did not finish the ${pcm.size / 2}-sample clip", !interrupt, completed)
             }
             DiagnosticHub.setReadingAudioEvidence(false)
             val short = tone(3_600)

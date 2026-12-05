@@ -3,6 +3,7 @@ package com.abdullah.visionbridge.data.speech
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.os.Build
 import android.os.SystemClock
 import com.abdullah.visionbridge.data.diagnostics.DiagnosticHub
 import com.abdullah.visionbridge.data.diagnostics.EvidenceStore
@@ -96,7 +97,7 @@ class LivePcmAudioPlayer : LiveAudioOutput {
                 if (packet.epoch != epoch.get()) return
                 if (packet.reading != null && packet.reading !in readings) return
                 try {
-                    trackForLocked(packet.sampleRateHz)
+                    trackForLocked(packet.sampleRateHz, packet.reading != null)
                         .write(packet.bytes, offset, minOf(4096, packet.bytes.size - offset), AudioTrack.WRITE_NON_BLOCKING)
                         .also {
                             if (it > 0) {
@@ -301,7 +302,7 @@ class LivePcmAudioPlayer : LiveAudioOutput {
         scope.cancel()
     }
 
-    private fun trackForLocked(rate: Int): AudioTrack {
+    private fun trackForLocked(rate: Int, reading: Boolean): AudioTrack {
         if (audioTrack != null && rate != configuredSampleRateHz) {
             // This path is only for provider rate changes. Keep the currently starting cue,
             // whose frames have not been written to the old clock.
@@ -313,9 +314,23 @@ class LivePcmAudioPlayer : LiveAudioOutput {
         val track = audioTrack ?: createTrack(rate).also {
             audioTrack = it
             configuredSampleRateHz = rate
+            if (reading) tuneReadingStart(it, rate)
         }
         if (track.playState != AudioTrack.PLAYSTATE_PLAYING) track.play()
         return track
+    }
+
+    private fun tuneReadingStart(track: AudioTrack, rate: Int) {
+        // The allocation remains large enough for jitter. A short spoken word can be smaller
+        // than that allocation, so waiting for a completely full track can leave it unheard.
+        val frames = (rate / 15).coerceIn(1, track.bufferSizeInFrames.coerceAtLeast(1))
+        val applied = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) track.setStartThresholdInFrames(frames)
+            else track.setBufferSizeInFrames(frames)
+        }.getOrNull()
+        DiagnosticHub.record("READING_AUDIO_START_BUFFER", mapOf(
+            "sampleRateHz" to rate, "requestedFrames" to frames, "appliedFrames" to applied,
+        ))
     }
 
     private fun releaseTrackLocked(reason: String) {

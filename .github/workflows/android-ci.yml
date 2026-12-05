@@ -254,8 +254,8 @@ jobs:
           packages: platform-tools
           log-accepted-android-sdk-licenses: false
 
-      - name: Install Android 36 SDK
-        run: sdkmanager "platforms;android-36" "build-tools;36.0.0"
+      - name: Install Android SDK and full emulator image
+        run: sdkmanager "platforms;android-36" "build-tools;36.0.0" "emulator" "system-images;android-30;google_apis;x86_64"
 
       - name: Grant access to KVM
         run: |
@@ -267,16 +267,37 @@ jobs:
       - name: Fetch and checksum the bundled PP-OCR models
         run: python3 scripts/fetch_ocr_models.py
 
-      - name: Run the instrumented tests on a managed device
+      - name: Run the instrumented tests with Android audio enabled
         shell: bash
         run: |
+          set -euo pipefail
+          if ! command -v pulseaudio >/dev/null || ! command -v pactl >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends pulseaudio pulseaudio-utils
+          fi
+          pulseaudio --start --exit-idle-time=-1
+          pactl load-module module-null-sink sink_name=visionbridge_playback
+          pactl set-default-sink visionbridge_playback
+          printf 'no\n' | avdmanager create avd --force --name visionbridge-ci \
+            --package "system-images;android-30;google_apis;x86_64" --device pixel_6
+          adb start-server
+          QEMU_AUDIO_DRV=pa "$ANDROID_HOME/emulator/emulator" -avd visionbridge-ci -port 5554 \
+            -no-window -no-snapshot -no-boot-anim -gpu swiftshader_indirect > emulator.log 2>&1 &
+          trap 'adb -s emulator-5554 emu kill >/dev/null 2>&1 || true' EXIT
+          timeout 180 bash -c 'until [ "$(adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" = 1 ]; do sleep 2; done' || {
+            tail -80 emulator.log
+            exit 1
+          }
+          adb -s emulator-5554 shell input keyevent 82
           source .github/gradle-retry.sh
           status=0
           gradle_with_network_retry device.log \
-            pixel6Api30DebugAndroidTest \
-            -Pvisionbridge.emulatorAbi=x86_64 \
-            -Pandroid.testoptions.manageddevices.emulator.gpu=swiftshader_indirect || status=$?
+            connectedDebugAndroidTest -Pvisionbridge.emulatorAbi=x86_64 || status=$?
           cat device.log
+          if [ "$status" -ne 0 ]; then
+            tail -60 emulator.log
+            adb -s emulator-5554 logcat -d -s AudioTrack AudioFlinger | tail -80 || true
+          fi
           exit "$status"
 
       - name: Upload the device test report
@@ -284,5 +305,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: device-test-report
-          path: app/build/reports/androidTests/managedDevice/
+          path: app/build/reports/androidTests/connected/
           if-no-files-found: ignore
