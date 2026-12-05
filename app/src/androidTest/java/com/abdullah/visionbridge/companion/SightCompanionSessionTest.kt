@@ -114,6 +114,39 @@ class SightCompanionSessionTest {
         } finally { session.close(); frame.recycle() }
     }
 
+    @Test fun findsTheDrinkFromTheRestaurantAfterTheCameraMovesAndTheSocketIsReplaced() {
+        val wires = LinkedBlockingQueue<Wire>()
+        val session = SightCompanion(context, keys, {}, { error(it) },
+            socketFactory = WebSocket.Factory { r, l -> Wire(r, l).also(wires::add) },
+            audioFactory = { _, _, _ -> Mic() })
+        val frame = Bitmap.createBitmap(220, 120, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(android.graphics.Color.BLUE)
+        }
+        fun connect() = requireNotNull(wires.poll(5, TimeUnit.SECONDS)).also { it.start() }
+        fun recall(wire: Wire) = wire.sent.last().getJSONObject("toolResponse")
+            .getJSONArray("functionResponses").getJSONObject(0).getJSONObject("response")
+        try {
+            session.start()
+            val before = connect()
+            session.frame(frame, SystemClock.elapsedRealtime())
+            before.message("""{"toolCall":{"functionCalls":[{"id":"seen","name":"note_observation",
+                "args":{"item":"بيبسي مشروب غازي","place":"المطعم","observation":"بجوار صندوق المحاسب"}}]}}""")
+            assertTrue(recall(before).getBoolean("accepted"))
+            session.noImage()
+            val after = connect()
+            after.message("""{"toolCall":{"functionCalls":[{"id":"find","name":"recall_observations",
+                "args":{"query":"المشروب","place":"مطعم"}}]}}""")
+            assertTrue(recall(after).getBoolean("historicalOnly"))
+            assertTrue(recall(after).getString("history").contains("بجوار صندوق المحاسب"))
+            after.message("""{"toolCall":{"functionCalls":[{"id":"forget","name":"preference",
+                "args":{"name":"forget","value":"all"}}]}}""")
+            val cleared = connect()
+            cleared.message("""{"toolCall":{"functionCalls":[{"id":"again","name":"recall_observations",
+                "args":{"query":"المشروب","place":"مطعم"}}]}}""")
+            assertEquals("", recall(cleared).getString("history"))
+        } finally { session.close(); frame.recycle() }
+    }
+
     @Test fun briefDarkFrameAndTemporaryUploadBacklogKeepTheLiveConversationOpen() {
         val wires = LinkedBlockingQueue<Wire>()
         val mic = Mic()

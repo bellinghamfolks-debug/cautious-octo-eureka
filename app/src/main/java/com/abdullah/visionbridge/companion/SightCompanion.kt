@@ -327,22 +327,27 @@ internal class SightCompanion(
                 val args = call.optJSONObject("args") ?: JSONObject()
                 val name = call.optString("name")
                 val forgetting = name == "preference" && args.optString("name") == "forget" && args.optString("value") == "all"
-                val recalled = if (name == "recall_observations") memory.history(now()) else null
+                val recalled = if (name == "recall_observations") {
+                    memory.recall(args.optString("query"), args.optString("place"), now()).also {
+                        DiagnosticHub.record("COMPANION_MEMORY_RECALLED", mapOf("found" to it.isNotBlank()))
+                    }
+                } else null
                 val ok = when {
                     name == "acknowledge_view" -> {
                         val matches = focusSentAt != null && focusToken == args.optString("token")
                         if (matches) { focusToken = null; focusSentAt = null; discardAudio = false }
                         matches
                     }
-                    focusToken != null && name == "note_observation" -> false
+                    (focusToken != null || discardAudio || departure.searching) && name == "note_observation" -> false
                     recalled != null -> true
                     forgetting -> { prefs.clear(); true }
                     name == "preference" -> prefs.set(args.optString("name"), args.optString("value"))
                     name == "note_observation" -> {
                         val at = sentFrame
-                        if (at != null && now()-at <= 4500 && args.optString("observation").isNotBlank()) {
-                            memory.remember("Last observed", args.optString("observation"), at); true
-                        } else false
+                        val saved = at != null && now()-at in 0..4500 && memory.observe(
+                            args.optString("item"), args.optString("place"), args.optString("observation"), at)
+                        DiagnosticHub.record("COMPANION_MEMORY_OBSERVATION", mapOf("accepted" to saved))
+                        saved
                     }
                     else -> false
                 }

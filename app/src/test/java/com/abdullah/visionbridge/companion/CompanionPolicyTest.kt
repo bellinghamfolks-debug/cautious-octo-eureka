@@ -18,6 +18,29 @@ class CompanionPolicyTest {
         assertTrue(memory.history(960002).isEmpty())
     }
 
+    @Test fun laterRestaurantQuestionFindsOnlyTheMatchingPlaceAndMostRecentLocation() {
+        val memory = CompanionContext()
+        val observedAt = 1000L
+        val minute = 60_000L
+        assertTrue(memory.observe("بيبسي، مشروب غازي", "المطعم", "على الرف بجوار المحاسب", observedAt))
+        assertTrue(memory.observe("بيبسي، مشروب غازي", "البقالة", "داخل ثلاجة البقالة", 55000L))
+        memory.remember("User said", "بطلع وأرجع", 60000L)
+        val later = 45 * minute
+        val recalled = memory.recall("المشروب", "مطعم", later)
+        assertTrue(recalled.contains("على الرف بجوار المحاسب"))
+        assertFalse(recalled.contains("ثلاجة البقالة"))
+        assertFalse(memory.history(later).contains("بطلع وأرجع"))
+        assertTrue(memory.recall("عصير البرتقال", "مطعم", later).isEmpty())
+        memory.observe("بيبسي، مشروب غازي", "مطعم", "على الطاولة بجوار الباب", later)
+        val moved = memory.recall("بِيبسي", "المطعم", later + 2000L)
+        assertTrue(moved.contains("2s ago: على الطاولة بجوار الباب"))
+        assertFalse(moved.contains("الرف"))
+        assertTrue(memory.recall("بيبسي", "مطعم", later + 4 * 60 * minute + 1L).isEmpty())
+        memory.observe("بيبسي", "مطعم", "بجوار الباب", later)
+        memory.clear()
+        assertTrue(memory.recall("بيبسي", "", later).isEmpty())
+    }
+
     @Test fun aStillViewUsesLessBandwidthAndAnOldFrameCannotBecomeCurrent() {
         val frames = CompanionFrames()
         val still = FloatArray(32)

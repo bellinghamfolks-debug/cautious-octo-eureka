@@ -2,27 +2,98 @@ package com.abdullah.visionbridge.companion
 
 import java.util.ArrayDeque
 
-/** Session-only notes. Monotonic observation times survive a network handover, never an app stop. */
+/** Session notes outlive sockets. Photos and audio never enter this store. */
 internal class CompanionContext {
     private data class Entry(val kind: String, val text: String, val at: Long)
+    private data class Sighting(val item: String, val place: String, val detail: String, val at: Long) {
+        fun searchable() = "$item $place $detail"
+        fun historical(): Entry {
+            val location = if (place.isBlank()) "" else " | place: $place"
+            val subject = if (item.isBlank()) "" else " | item: $item"
+            return Entry("Last observed", "$detail$subject$location", at)
+        }
+    }
+
     private val entries = ArrayDeque<Entry>()
+    private val sightings = ArrayDeque<Sighting>()
 
     fun remember(kind: String, text: String, at: Long) {
-        val value = text.trim().replace(Regex("\\s+"), " ").take(240)
+        val value = compact(text, 240)
         if (value.isEmpty()) return
         entries.removeAll { it.kind == kind && it.text == value }
         entries.addLast(Entry(kind, value, at))
         while (entries.size > 24) entries.removeFirst()
     }
 
-    fun history(now: Long): String {
-        entries.removeAll { now - it.at !in 0..15 * 60_000L }
-        return entries.joinToString("\n") { "${it.kind}, ${(now - it.at) / 1000}s ago: ${it.text}" }
+    fun observe(item: String, place: String, detail: String, at: Long): Boolean {
+        val sighting = Sighting(compact(item, 70), compact(place, 80), compact(detail, 200), at)
+        if (sighting.detail.isBlank()) return false
+        val itemKey = words(sighting.item)
+        val placeKey = words(sighting.place)
+        sightings.removeAll { saved ->
+            if (itemKey.isNotEmpty() && placeKey.isNotEmpty()) {
+                words(saved.item) == itemKey && words(saved.place) == placeKey
+            } else saved == sighting.copy(at = saved.at)
+        }
+        sightings.addLast(sighting)
+        while (sightings.size > 80) sightings.removeFirst()
+        return true
     }
 
-    fun clear() = entries.clear()
-}
+    fun history(now: Long): String {
+        prune(now)
+        return render((entries.toList() + sightings.toList().takeLast(8).map { it.historical() })
+            .sortedBy { it.at }.takeLast(24), now)
+    }
 
+    fun recall(query: String, place: String, now: Long): String {
+        prune(now)
+        val target = words(query)
+        val venue = words(place)
+        if (target.isEmpty() && venue.isEmpty()) return history(now)
+        val matches = sightings.mapNotNull { sighting ->
+            val atPlace = words(sighting.place + " " + sighting.detail)
+            if (venue.isNotEmpty() && venue.none { it in atPlace }) return@mapNotNull null
+            val exactItem = words(sighting.item)
+            val searchable = words(sighting.searchable())
+            if (target.isNotEmpty() && target.none { it in searchable }) return@mapNotNull null
+            val score = target.count { it in searchable } + 2 * target.count { it in exactItem } + venue.count { it in atPlace }
+            sighting to score
+        }.sortedWith(compareByDescending<Pair<Sighting, Int>> { it.second }.thenByDescending { it.first.at })
+        return render(matches.take(5).map { it.first.historical() }, now)
+    }
+
+    private fun prune(now: Long) {
+        entries.removeAll { now - it.at !in 0..15 * 60_000L }
+        sightings.removeAll { now - it.at !in 0..4 * 60 * 60_000L }
+    }
+
+    private fun render(items: List<Entry>, now: Long): String =
+        items.joinToString("\n") { "${it.kind}, ${(now - it.at) / 1000}s ago: ${it.text}" }
+
+    private fun compact(text: String, max: Int) = text.trim().replace(WHITESPACE, " ").take(max)
+
+    private fun words(text: String): Set<String> {
+        val normalized = java.text.Normalizer.normalize(text, java.text.Normalizer.Form.NFKD)
+            .lowercase(java.util.Locale.ROOT).replace(MARKS, "").replace('ى', 'ي')
+        return WORDS.findAll(normalized).map { match ->
+            val word = match.value
+            if (word.startsWith("ال") && word.length > 4) word.substring(2) else word
+        }.filter { it.length >= 2 && it !in SEARCH_STOP_WORDS }.toSet()
+    }
+
+    fun clear() {
+        entries.clear()
+        sightings.clear()
+    }
+
+    private companion object {
+        val WHITESPACE = Regex("\\s+")
+        val MARKS = Regex("[\\p{M}ـ]")
+        val WORDS = Regex("[\\p{L}\\p{N}]+")
+        val SEARCH_STOP_WORDS = setOf("the", "a", "an", "at", "near", "on", "in", "of", "في", "على", "من", "عند", "هذا", "هذي")
+    }
+}
 /** Admission uses the clock of the actual capture, never the time an upload finished. */
 internal class CompanionFrames {
     var significant = false
