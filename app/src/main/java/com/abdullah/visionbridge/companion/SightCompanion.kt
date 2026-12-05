@@ -127,10 +127,17 @@ internal class SightCompanion(
             obscuredSince = null
             viewSeen = captured
             val departed = departure.observe(decision.reason, captured)
-            if ((changed || departed) && (sentFrame != null || resume != null)) {
+            if (sentFrame != null && (changed || departed)) {
                 if (ready && inlineFocusSupported && model == CompanionProtocol.MODEL) {
                     requireFreshView()
-                } else retireView()
+                } else if (changed) {
+                    retireView()
+                } else {
+                    // While the camera is moving, silence the retired view but leave the
+                    // microphone connected. A settled replacement will retire this socket once.
+                    if (!discardAudio) audio.interrupt()
+                    discardAudio = true
+                }
             }
             val open = socket ?: return
             if (!ready || decision.reason == "awaiting_target_consensus" || open.queueSize() > 64_000L) return

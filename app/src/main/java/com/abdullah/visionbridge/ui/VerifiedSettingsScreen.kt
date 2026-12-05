@@ -219,7 +219,7 @@ fun VerifiedSettingsScreen(
                         description = if (state.settings.useLocalOcr) {
                             "الصور لا تُرسل إلى Gemini للقراءة. هذا اختيار صريح وليس مسارًا احتياطيًا."
                         } else {
-                            "يراجع التطبيق الكلمات في الصورة نفسها ثم يقرؤها بصوت Gemini المباشر. عند انقطاع الاتصال ينتظر عودة البث."
+                            "يستخرج التطبيق السطور الواضحة من الصورة على جهازك، ثم ينطقها بصوت Gemini المباشر."
                         },
                         checked = state.settings.useLocalOcr,
                         onCheckedChange = onUseLocalOcrChange,
@@ -229,7 +229,7 @@ fun VerifiedSettingsScreen(
                         AccessibleSwitchRow(
                             title = "جملة وصفية بعد النص",
                             description = if (state.settings.describeAlongsideText) {
-                                "Live يقرأ النص أولًا، ثم قد يضيف جملة واحدة فقط إذا كان الوصف مرئيًا ومؤكدًا."
+                                "يُرسل الإطار إلى Gemini لإضافة وصف موجز بعد القراءة إذا كان المشهد ظاهرًا."
                             } else {
                                 "الناتج نص فقط. لا يُطلب أي وصف للمشهد أو الإضاءة."
                             },

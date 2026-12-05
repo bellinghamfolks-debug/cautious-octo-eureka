@@ -237,6 +237,7 @@ private fun StatusCard(state: MainUiState) {
                 Text("المصدر: " + when (it.source) {
                     AnalysisSource.LOCAL_OCR -> "PP-OCRv5 على الجهاز"
                     AnalysisSource.GEMINI -> "Gemini"
+                    AnalysisSource.OPTICAL_GEMINI_LIVE -> "قراءة بصرية مع صوت Gemini المباشر"
                 })
             }
         }

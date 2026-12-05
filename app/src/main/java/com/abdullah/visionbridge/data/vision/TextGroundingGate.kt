@@ -5,7 +5,33 @@ import java.util.Locale
 
 /** Optical evidence is independent of the model's self-reported confidence. */
 object TextGroundingGate {
-    data class Evidence(val text: String, val confidence: Float, val detectedBoxes: Int)
+    data class Evidence(
+        val text: String, val confidence: Float, val detectedBoxes: Int,
+        val recognizedLines: List<OpticalLine> = emptyList(),
+    )
+
+    data class OpticalLine(val text: String, val confidence: Float)
+
+    /** Work in optical reading order. The model may join/split lines differently, so lower
+     * confidence text can be corroborated by a contiguous token sequence in its report. */
+    fun liveReading(evidence: Evidence, reported: String): String {
+        if (evidence.detectedBoxes < 1) return ""
+        if (evidence.recognizedLines.isEmpty()) return confirmedLines(reported, evidence)
+        val remote = literalTokens(reported)
+        return evidence.recognizedLines.mapNotNull { line ->
+            val lexical = literalTokens(line.text)
+            val characters = lexical.sumOf { token -> token.count(Char::isLetterOrDigit) }
+            if (!line.confidence.isFinite() || characters < 2 || line.text.contains("[؟]")) return@mapNotNull null
+            val threshold = when {
+                lexical.any { token -> token.any(Char::isDigit) } -> .97f
+                characters <= 3 -> .96f
+                else -> .90f
+            }
+            val corroborated = line.confidence >= .78f &&
+                (0..remote.size - lexical.size).any { offset -> lexical.indices.all { lexical[it] == remote[offset + it] } }
+            line.text.trim().takeIf { line.confidence >= threshold || corroborated }
+        }.joinToString("\n")
+    }
     data class Decision(val accepted: Boolean, val retry: Boolean, val reason: String)
 
     fun modelOnly(text: String, confidence: Int, legible: Boolean, inferred: Boolean): Decision {

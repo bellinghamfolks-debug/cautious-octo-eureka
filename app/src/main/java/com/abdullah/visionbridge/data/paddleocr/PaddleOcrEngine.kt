@@ -342,8 +342,8 @@ class PaddleOcrEngine(
                 val recognized = readLine(active, page, selected, scale.recognitionMaxWidth)
                 if (recognized != null && onRecognizedLine != null) {
                     currentCoroutineContext().ensureActive()
-                    val row = listOf(recognized)
-                    onRecognizedLine(PageAssembler.assemble(row), PageAssembler.meanConfidence(row), boxes.size)
+                    // A low-quality crop must not inherit the mean confidence of clearer neighbors.
+                    recognized.forEach { part -> onRecognizedLine(part.text, part.confidence, boxes.size) }
                 }
                 recognized
             }

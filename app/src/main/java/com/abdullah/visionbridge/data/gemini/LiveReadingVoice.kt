@@ -26,11 +26,10 @@ internal class LiveReadingVoice {
     private var overflow = false
 
     fun prepare(text: String, tail: String) {
-        for (line in listOf(text, tail).flatMap { it.lines() }) {
-            val words = line.trim().split(Regex("""\s+""")).filter(String::isNotEmpty)
+        for (section in listOf(text, tail)) {
             var phrase = ""
-            for (word in words) {
-                if (phrase.isNotEmpty() && phrase.length + word.length > 96) {
+            for (word in section.trim().split(Regex("""\s+""")).filter(String::isNotEmpty)) {
+                if (phrase.isNotEmpty() && phrase.length + word.length + 1 > 96) {
                     remaining.addLast(phrase)
                     phrase = ""
                 }

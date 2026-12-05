@@ -353,6 +353,8 @@ class GeminiLiveTransport(
                     }
                     return@coroutineScope false
                 }
+                val readingMode = settings.mode == AnalysisMode.TEXT_READING
+                val sendImage = !readingMode || settings.describeAlongsideText
                 val superseding: Boolean
                 val epoch: Long
                 synchronized(stateLock) {
@@ -372,15 +374,16 @@ class GeminiLiveTransport(
                     // own, so waiting for that boundary threw away the only answer that came.
                     resetTurnOutputLocked()
                     responseInFlight = true
-                    wireWaiting = true
-                    reading = if (activeMode == AnalysisMode.TEXT_READING) LiveReadingVoice() else null
+                    wireWaiting = sendImage
+                    reading = if (readingMode) LiveReadingVoice().apply { scanComplete = !sendImage } else null
                 }
 
                 val base64Started = SystemClock.elapsedRealtimeNanos()
-                val imageBase64 = Base64.encodeToString(encoded.bytes, Base64.NO_WRAP)
+                val imageBase64 = if (sendImage) Base64.encodeToString(encoded.bytes, Base64.NO_WRAP) else null
                 val base64Ms = (SystemClock.elapsedRealtimeNanos() - base64Started) / 1_000_000.0
 
-                val turnSent = currentSocket.send(LiveFrameMessages.turn(instructionFor(settings), imageBase64))
+                val turnSent = imageBase64 == null ||
+                    currentSocket.send(LiveFrameMessages.turn(instructionFor(settings), imageBase64))
                 if (!turnSent) {
                     DiagnosticHub.record(
                         "LIVE_FRAME_RETRY",
@@ -404,7 +407,7 @@ class GeminiLiveTransport(
                 val firstOfSession = !firstFrameSentThisSession
                 firstFrameSentThisSession = true
                 DiagnosticHub.record(
-                    "LIVE_FRAME_SENT",
+                    if (sendImage) "LIVE_FRAME_SENT" else "LIVE_FRAME_SELECTED_FOR_LOCAL_VERIFICATION",
                     bound.fields() + mapOf(
                         "model" to model,
                         "ticket" to ticket,
@@ -426,7 +429,7 @@ class GeminiLiveTransport(
                     ),
                 )
                 runtime.beginLiveFrame(model)
-                watchFirstAnswer(bound, epoch, model)
+                if (sendImage) watchFirstAnswer(bound, epoch, model)
                 if (reading != null) verifyImage(bound, currentSocket, encoded.bytes)
                 true
             }
@@ -518,7 +521,9 @@ class GeminiLiveTransport(
         if (oldSocket != null && draining == null) {
             draining = oldSocket
             drainJob = watchdogScope.launch {
-                delay(LiveTurnPolicy.FIRST_ANSWER_DEADLINE_MS)
+                // The old socket remains the only owner of its response. If it cannot
+                // acknowledge retirement promptly, reopen before the next view is submitted.
+                delay(if (activeMode == AnalysisMode.SCENE_DESCRIPTION) 650L else 1500L)
                 synchronized(messageLock) {
                     if (draining === oldSocket && socket === oldSocket) {
                         dropResumption()
@@ -1042,13 +1047,8 @@ class GeminiLiveTransport(
 
     private fun finishScan(turn: AnalysisTurn, voice: LiveReadingVoice) {
         if (!voice.scanComplete || voice.cue != null || !stillAnswerable(turn)) return
-        if (voice.reported.isBlank()) {
-            opticalJob?.cancel()
-            finishReading(false)
-            return
-        }
         val optical = voice.evidence ?: return
-        val text = TextGroundingGate.confirmedLines(voice.reported, optical)
+        val text = TextGroundingGate.liveReading(optical, voice.reported)
         val previous = voice.verifiedText
         val newLines = when {
             previous.isEmpty() -> text
@@ -1062,7 +1062,7 @@ class GeminiLiveTransport(
             DiagnosticHub.record("LIVE_OPTICAL_VERIFICATION", turn.fields() + mapOf(
                 "detectedBoxes" to optical.detectedBoxes, "verifiedCharacters" to verified.length,
                 "evidenceComplete" to voice.evidenceComplete))
-            if (!runtime.result(AnalysisResult(text = verified, source = AnalysisSource.GEMINI,
+            if (!runtime.result(AnalysisResult(text = verified, source = AnalysisSource.OPTICAL_GEMINI_LIVE,
                     language = languageOf(verified), sceneTail = scene, turn = turn))) {
                 finishReading(false)
                 return
@@ -1234,7 +1234,7 @@ class GeminiLiveTransport(
             .put("mediaResolution", MEDIA_RESOLUTION)
             .put("temperature", 0)
             .put("maxOutputTokens", MAX_OUTPUT_TOKENS)
-        if (model !in languageUnsupported) {
+        if (mode != AnalysisMode.TEXT_READING && model !in languageUnsupported) {
             generationConfig.put("speechConfig", JSONObject().put("languageCode", SPOKEN_LANGUAGE))
         }
         val reading = LiveTurnPolicy.declaresReadingTool(mode)
@@ -1363,7 +1363,7 @@ class GeminiLiveTransport(
             .joinToString("") { "%02x".format(it) }
 
     companion object {
-        const val PROMPT_VERSION = "live-progressive-native-v4"
+        const val PROMPT_VERSION = "live-optical-native-v5"
 
         /** The only modality this account's Live models answer; see [LiveTurnPolicy.playsModelAudio]. */
         private const val RESPONSE_MODALITY = "AUDIO"

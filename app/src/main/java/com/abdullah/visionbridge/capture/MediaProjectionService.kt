@@ -86,7 +86,7 @@ class MediaProjectionService : Service() {
     private val liveTextTargetTracker = VisualTargetTracker(
         maximumDissimilarity = LIVE_TEXT_TARGET_DISSIMILARITY,
         maximumChromaDifference = LIVE_TEXT_TARGET_CHROMA,
-        framesToConfirm = SMART_TARGET_CONFIRM_FRAMES,
+        framesToConfirm = 3,
         computationBudgetNanos = 50_000_000,
     )
     private val liveSceneTargetTracker = VisualTargetTracker(
@@ -752,7 +752,7 @@ class MediaProjectionService : Service() {
                 null
             }
 
-            if (cloudDeparture.searching || (scene && smartDecision?.reason == "awaiting_target_consensus")) {
+            if (cloudDeparture.searching || smartDecision?.reason == "awaiting_target_consensus") {
                 view.recycle()
                 return
             }
@@ -1498,7 +1498,6 @@ class MediaProjectionService : Service() {
         private const val LIVE_SCENE_TARGET_DISSIMILARITY = 0.28
         private const val LIVE_TEXT_TARGET_CHROMA = 32.0
         private const val LIVE_SCENE_TARGET_CHROMA = 24.0
-        private const val SMART_TARGET_CONFIRM_FRAMES = 2
         private const val SMART_TARGET_BASE_SIZE = 64
         private const val SMART_TARGET_PYRAMID_DEPTH = 2
         private const val SMART_TARGET_TRACK_INTERVAL_MS = 260L

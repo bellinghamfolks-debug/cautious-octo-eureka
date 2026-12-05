@@ -76,7 +76,7 @@ class LiveVoiceSessionTest {
         }, socketFactory = WebSocket.Factory { request, listener ->
             Wire(request, listener).also { wires.put(it) }
         })
-        var settings = AppSettings()
+        var settings = AppSettings(describeAlongsideText = true)
         val frame = Bitmap.createBitmap(320, 260, Bitmap.Config.ARGB_8888).apply { eraseColor(0xff768584.toInt()) }
         val crop = checkNotNull(SharedCameraViewport().select(frame, settings)).crop(frame)
         var id = 0
@@ -141,6 +141,34 @@ class LiveVoiceSessionTest {
             assertEquals("وصف", runtime.state.value.lastResult?.text)
             assertTrue(wires.isEmpty())
         } finally { live.stop(); if (crop !== frame) crop.recycle(); frame.recycle() }
+    }
+
+    @Test fun ordinaryReadingUsesNativeVoiceWithoutWaitingForAnImageReport() = runBlocking {
+        val wires = LinkedBlockingQueue<Wire>()
+        val output = Output()
+        val runtime = CaptureRuntime()
+        val settings = AppSettings(describeAlongsideText = false)
+        val live = GeminiLiveTransport(runtime, keys, output, opticalEvidence = { _, _ ->
+            TextGroundingGate.Evidence("", 0f, 3, listOf(
+                TextGroundingGate.OpticalLine("ضمان أصلي", .74f),
+                TextGroundingGate.OpticalLine("Premium cream", .98f),
+                TextGroundingGate.OpticalLine("السعر 50", .94f),
+            ))
+        }, socketFactory = WebSocket.Factory { r, l -> Wire(r, l).also(wires::add) })
+        val frame = Bitmap.createBitmap(320, 260, Bitmap.Config.ARGB_8888)
+        try {
+            val setup = launch(Dispatchers.Default) { live.preconnect(settings) }
+            val wire = checkNotNull(wires.poll(4, TimeUnit.SECONDS))
+            wire.ready(); setup.join()
+            val ticket = checkNotNull(live.reserveFrame(settings))
+            assertTrue(live.submitFrame(frame, DiagnosticTrace("direct", "direct", System.currentTimeMillis(),
+                SystemClock.elapsedRealtimeNanos()), settings, ticket))
+            withTimeout(4000) { while (wire.sent.none { it.toString().contains("READBACK") }) delay(10) }
+            assertTrue(wire.sent.none { it.toString().contains("inlineData") })
+            assertEquals("Premium cream", runtime.state.value.lastResult?.text)
+            wire.message(words("Premium cream")); wire.message(pcm); wire.message(done)
+            assertEquals(1, output.packets.size)
+        } finally { live.stop(); frame.recycle() }
     }
 
     @Test fun spokenNumeralsAreExactAcrossScripts() {

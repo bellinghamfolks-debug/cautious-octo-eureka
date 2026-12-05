@@ -30,15 +30,14 @@ class AppContainer(context: Context) {
     val liveTransport by lazy {
         GeminiLiveTransport(runtime, apiKeyStore, liveAudio, opticalEvidence = { image, onLine ->
             localOcrEngine.ensureLoaded().getOrThrow()
-            val reliable = StringBuilder()
+            val lines = mutableListOf<TextGroundingGate.OpticalLine>()
             val observed = localOcrEngine.read(image, quality = LocalReadingQuality.FAST) { line, confidence, boxes ->
-                if (confidence.isFinite() && confidence >= .80f && line.isNotBlank()) {
-                    if (reliable.isNotEmpty()) reliable.append('\n')
-                    reliable.append(line)
-                    onLine(TextGroundingGate.Evidence(reliable.toString(), .80f, boxes))
+                if (confidence.isFinite() && confidence >= .78f && line.isNotBlank()) {
+                    lines += TextGroundingGate.OpticalLine(line, confidence)
+                    onLine(TextGroundingGate.Evidence("", 0f, boxes, lines.toList()))
                 }
             }
-            TextGroundingGate.Evidence(reliable.toString(), .80f, observed.detectedBoxCount)
+            TextGroundingGate.Evidence("", 0f, observed.detectedBoxCount, lines.toList())
         })
     }
     val coordinator = FrameBoundCoordinator(FrameTurnTransport(CellularNetworkManager(appContext)),
