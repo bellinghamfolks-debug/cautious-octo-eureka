@@ -69,7 +69,7 @@ class LiveVoiceSessionTest {
         val runtime = CaptureRuntime()
         val evidence = CompletableDeferred<TextGroundingGate.Evidence>()
         val firstLine = CompletableDeferred<TextGroundingGate.Evidence>()
-        val live = GeminiLiveTransport(runtime, keys, audio, opticalEvidence = { image, publish ->
+        val live = GeminiLiveTransport(runtime, keys, audio, opticalEvidence = { image, _, publish ->
             assertTrue(image.width > 0 && image.height > 0)
             publish(firstLine.await())
             evidence.await()
@@ -149,7 +149,7 @@ class LiveVoiceSessionTest {
         val runtime = CaptureRuntime()
         val settings = AppSettings(describeAlongsideText = false)
         var captures = 0
-        val live = GeminiLiveTransport(runtime, keys, output, opticalEvidence = { _, _ ->
+        val live = GeminiLiveTransport(runtime, keys, output, opticalEvidence = { _, _, _ ->
             val rows = mutableListOf(
                 TextGroundingGate.OpticalLine("ضمان أصلي", .74f),
                 TextGroundingGate.OpticalLine("Premium cream", .98f),

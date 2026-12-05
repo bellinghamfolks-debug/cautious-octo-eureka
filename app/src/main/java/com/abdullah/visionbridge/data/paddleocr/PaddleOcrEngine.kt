@@ -102,16 +102,18 @@ class PaddleOcrEngine(
                 val options = OrtSession.SessionOptions().apply {
                     // Leave a core for capture, speech and the UI, exactly as the previous engine
                     // did: starving them is what makes an assistive app feel broken.
-                    setIntraOpNumThreads(if(advisoryProfile) 1 else inferenceThreadCount())
-                    if(advisoryProfile) addConfigEntry("session.intra_op.allow_spinning", "0")
+                    addConfigEntry("session.intra_op.allow_spinning", "0")
                     setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
                     // XNNPACK ships inside the onnxruntime-android AAR but is not used unless it is
                     // registered. It is ARM-optimised for exactly these convolutions, and the time
                     // it saves is what pays for letting the user raise the detector's resolution.
                     // Registration is best-effort: a device where it will not initialise must fall
                     // back to the default CPU path rather than lose on-device reading entirely.
-                    xnnpackEnabled = runCatching { addXnnpack(if(advisoryProfile)
-                        mapOf("intra_op_num_threads" to "2") else emptyMap()) }.isSuccess
+                    xnnpackEnabled = runCatching {
+                        val threads = if (advisoryProfile) 2 else inferenceThreadCount()
+                        addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
+                    }.isSuccess
+                    setIntraOpNumThreads(if (xnnpackEnabled || advisoryProfile) 1 else inferenceThreadCount())
                 }
 
                 // Sessions are tracked as they open so that a failure part-way through — a
@@ -243,6 +245,7 @@ class PaddleOcrEngine(
         quality: LocalReadingQuality = LocalReadingQuality.AUTO,
         subjectScale: Double = 1.0,
         livePreview: Boolean = false,
+        liveDetail: Boolean = false,
         onRecognizedLine: ((String, Float, Int) -> Unit)? = null,
     ): PaddleOcrResult = inferenceMutex.withLock {
         val active = sessions ?: throw NotPackagedException()
@@ -253,10 +256,13 @@ class PaddleOcrEngine(
             try {
             val scale = when {
                 advisoryProfile -> AdaptiveReadingScale.Decision(640, 640, "advisory_bounded", null, null)
-                livePreview -> AdaptiveReadingScale.Decision(704, 960, "live_preview", null, null)
+                livePreview -> AdaptiveReadingScale.Decision(
+                    if (liveDetail) 960 else 704, 960,
+                    if (liveDetail) "live_detail_fresh_frame" else "live_preview", null, null,
+                )
                 else -> resolutionFor(bitmap, quality, subjectScale)
             }
-            var detection = detect(active, page, scale.detectionLongEdge)
+            var detection = detect(active, page, scale.detectionLongEdge, estimateBaselines = livePreview)
             currentCoroutineContext().ensureActive()
             var boxes = detection.boxes
 
@@ -320,7 +326,8 @@ class PaddleOcrEngine(
             // recognizer shown a single letter has nothing to condition on.
             // Skew is measured from a line's own boxes before they are merged, because merging
             // collapses the very arrangement the angle is read from.
-            val grouped = TextLineOrdering.groupIntoLines(boxes).map(TextLineOrdering::mergeAdjacent)
+            val visualRows = TextLineOrdering.groupIntoLines(boxes).map(TextLineOrdering::mergeAdjacent)
+            val grouped = if (livePreview) visualRows.flatMap(TextLineOrdering::separateColumns) else visualRows
             DiagnosticHub.record(
                 "PPOCR_BOXES_MERGED",
                 mapOf(
@@ -343,7 +350,7 @@ class PaddleOcrEngine(
                 }
                 val selected = if(advisoryProfile) line.take((2-cropsRead).coerceAtLeast(0)) else line
                 cropsRead += selected.size
-                val recognized = readLine(active, page, selected, scale.recognitionMaxWidth)
+                val recognized = readLine(active, page, selected, scale.recognitionMaxWidth, livePreview)
                 if (recognized != null && onRecognizedLine != null && recognized.size == selected.size) {
                     currentCoroutineContext().ensureActive()
                     // Keep a visual row intact, in its own reading direction. A broken crop
@@ -448,6 +455,7 @@ class PaddleOcrEngine(
         active: Sessions,
         bitmap: Bitmap,
         detectionLongEdge: Int,
+        estimateBaselines: Boolean = false,
     ): DbPostProcessor.Detection {
         val input = OcrImagePreprocessor.prepareForDetection(bitmap, detectionLongEdge)
         val tensor = input.tensor
@@ -468,6 +476,7 @@ class PaddleOcrEngine(
                 scaleY = input.scaleY * (tensor.height.toFloat() / mapHeight),
                 sourceWidth = bitmap.width,
                 sourceHeight = bitmap.height,
+                estimateBaselines = estimateBaselines,
             )
         }
     }
@@ -478,13 +487,14 @@ class PaddleOcrEngine(
         bitmap: Bitmap,
         line: List<TextBox>,
         maxCropWidth: Int,
+        rectifyTilt: Boolean,
     ): List<LineReading>? {
         // Box and reading stay paired. Recognition drops boxes it cannot read, so ordering the boxes
         // separately and matching them back up by position would shift every word after the first
         // failure onto the wrong box.
         val read = line.mapNotNull { box ->
             currentCoroutineContext().ensureActive()
-            readBox(active, bitmap, box, maxCropWidth)?.let { box to it }
+            readBox(active, bitmap, box, maxCropWidth, rectifyTilt)?.let { box to it }
         }
         if (read.isEmpty()) return null
 
@@ -498,9 +508,12 @@ class PaddleOcrEngine(
         bitmap: Bitmap,
         box: TextBox,
         maxCropWidth: Int,
+        rectifyTilt: Boolean,
     ): LineReading? {
         val padded = box.expanded(BOX_PADDING_PIXELS, bitmap.width, bitmap.height)
-        val cropped = OcrImagePreprocessor.cropLine(
+        val cropped = (if (rectifyTilt) box.baseline?.let {
+            OcrImagePreprocessor.rectifiedLine(bitmap, it, RECOGNITION_HEIGHT, maxCropWidth)
+        } else null) ?: OcrImagePreprocessor.cropLine(
             source = bitmap,
             box = padded,
             targetHeight = RECOGNITION_HEIGHT,
@@ -634,26 +647,14 @@ class PaddleOcrEngine(
     ): T {
         OnnxTensor.createTensor(environment, FloatBuffer.wrap(data), shape).use { input ->
             session.run(mapOf(session.inputNames.first() to input)).use { results ->
-                val value = results[0]
-                val outputShape = (value.info as ai.onnxruntime.TensorInfo).shape
-                val flattened = flatten(value.value)
+                val value = results[0] as OnnxTensor
+                val outputShape = value.info.shape
+                val buffer = checkNotNull(value.floatBuffer)
+                val flattened = FloatArray(buffer.remaining())
+                buffer.get(flattened)
                 return consume(flattened, outputShape)
             }
         }
-    }
-
-    /** ONNX Runtime returns nested arrays; the pipeline wants one flat buffer. */
-    private fun flatten(value: Any?): FloatArray {
-        val output = ArrayList<Float>()
-        fun walk(node: Any?) {
-            when (node) {
-                is FloatArray -> node.forEach(output::add)
-                is Array<*> -> node.forEach(::walk)
-                is Float -> output.add(node)
-            }
-        }
-        walk(value)
-        return output.toFloatArray()
     }
 
     private fun inferenceThreadCount(): Int =

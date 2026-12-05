@@ -774,6 +774,22 @@ class MediaProjectionService : Service() {
                     ),
                 ),
             )
+            val ticket = container.liveTransport.reserveFrame(settings)
+            if (ticket == null) {
+                DiagnosticHub.record(
+                    "FRAME_SKIPPED",
+                    trace.fields(
+                        mapOf(
+                            "reason" to "live_turn_or_video_interval",
+                            "cloudLiveDirect" to true,
+                            "transport" to "GEMINI_3_8_WEBSOCKET",
+                        ),
+                    ),
+                )
+                view.recycle()
+                return
+            }
+
             DiagnosticHub.frame(
                 bitmap = view,
                 frameId = frameId,
@@ -791,22 +807,6 @@ class MediaProjectionService : Service() {
                     ),
                 ),
             )
-
-            val ticket = container.liveTransport.reserveFrame(settings)
-            if (ticket == null) {
-                DiagnosticHub.record(
-                    "FRAME_SKIPPED",
-                    trace.fields(
-                        mapOf(
-                            "reason" to "live_turn_or_video_interval",
-                            "cloudLiveDirect" to true,
-                            "transport" to "GEMINI_3_8_WEBSOCKET",
-                        ),
-                    ),
-                )
-                view.recycle()
-                return
-            }
 
             DiagnosticHub.record(
                 "FRAME_SELECTED_FOR_ANALYSIS",
@@ -1266,7 +1266,8 @@ class MediaProjectionService : Service() {
         val started = SystemClock.elapsedRealtimeNanos()
         var selected: Bitmap? = null
         try {
-            val region = cameraViewport.select(source, activeSettings)
+            val region = cameraViewport.select(source, activeSettings,
+                excludePhoneControls = !privateSession && activeSettings.mode == AnalysisMode.TEXT_READING)
             if (region == null) {
                 val now = SystemClock.elapsedRealtime()
                 val missing = glassesMissingSince ?: now.also { glassesMissingSince = it }

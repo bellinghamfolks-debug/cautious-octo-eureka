@@ -52,6 +52,19 @@ class VerifiedNativeReadingTest {
         assertNull(voice.next())
     }
 
+    @Test fun thePerfumeNameReadsInVisualOrderWithSeparateLedgerKeys() {
+        val evidence = Gate.Evidence("", 0f, 3, listOf(
+            Gate.OpticalLine("TOM FORD", .988f),
+            Gate.OpticalLine("NOIR", .997f),
+            Gate.OpticalLine("EXTREME", .991f),
+        ))
+        val voice = LiveReadingVoice()
+        voice.prepare(Gate.liveReading(evidence, ""), "")
+        assertEquals("TOM FORD\nNOIR\nEXTREME", voice.next())
+        assertEquals(listOf(listOf("tom", "ford"), listOf("noir"), listOf("extreme")), voice.lineKeys)
+        assertNull(voice.next())
+    }
+
     @Test fun overflowCannotReleaseIncompleteSpeech() {
         val voice = LiveReadingVoice()
         voice.prepare("Test", ""); voice.next()

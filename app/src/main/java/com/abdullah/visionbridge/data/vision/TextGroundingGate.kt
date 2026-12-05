@@ -30,7 +30,8 @@ object TextGroundingGate {
             val corroborated = when {
                 words == 0 -> line.confidence >= .94f && (inReport || lexical in repeatable)
                 numeric -> line.confidence >= .97f || (line.confidence >= .86f && inReport)
-                words == 1 -> (characters >= 5 && line.confidence >= .96f) ||
+                words == 1 -> ((characters >= 5 && line.confidence >= .96f) ||
+                    (characters == 4 && line.confidence >= .985f)) ||
                     (line.confidence >= .83f && (inReport || lexical in repeatable))
                 else -> line.confidence >= .85f || (line.confidence >= .74f && inReport)
             }

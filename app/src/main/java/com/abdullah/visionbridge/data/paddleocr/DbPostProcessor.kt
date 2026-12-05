@@ -1,8 +1,12 @@
 package com.abdullah.visionbridge.data.paddleocr
 
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /**
  * Turns PP-OCR's differentiable-binarization probability map into text boxes.
@@ -126,6 +130,7 @@ object DbPostProcessor {
         scaleY: Float,
         sourceWidth: Int,
         sourceHeight: Int,
+        estimateBaselines: Boolean = false,
     ): Detection {
         if (mapWidth <= 0 || mapHeight <= 0) return Detection(emptyList(), Census.EMPTY)
         require(probability.size >= mapWidth * mapHeight) {
@@ -135,6 +140,7 @@ object DbPostProcessor {
         val visited = BooleanArray(mapWidth * mapHeight)
         val boxes = mutableListOf<TextBox>()
         val stack = ArrayDeque<Int>()
+        val component = if (estimateBaselines) IntArray(mapWidth * mapHeight) else null
 
         var regionsFound = 0
         var tooSmall = 0
@@ -186,6 +192,7 @@ object DbPostProcessor {
                 minX = min(minX, x); maxX = max(maxX, x)
                 minY = min(minY, y); maxY = max(maxY, y)
                 sum += probability[index]
+                component?.set(count, index)
                 count++
 
                 if (x > 0) push(stack, visited, probability, index - 1)
@@ -230,7 +237,8 @@ object DbPostProcessor {
                 continue
             }
 
-            boxes += TextBox(left, top, right, bottom, score)
+            val baseline = component?.let { estimateBaseline(it, count, mapWidth, scaleX, scaleY) }
+            boxes += TextBox(left, top, right, bottom, score, baseline)
         }
 
         val heights = boxes.map { it.bottom - it.top }.sorted()
@@ -249,6 +257,54 @@ object DbPostProcessor {
                 acceptedHeightP90 = heights.percentile(0.90),
             ),
         )
+    }
+
+    private fun estimateBaseline(
+        pixels: IntArray, count: Int, mapWidth: Int, scaleX: Float, scaleY: Float,
+    ): TextBaseline? {
+        if (count < 20) return null
+        var sx = 0.0
+        var sy = 0.0
+        var xx = 0.0
+        var yy = 0.0
+        var xy = 0.0
+        for (i in 0 until count) {
+            val x = (pixels[i] % mapWidth).toDouble()
+            val y = (pixels[i] / mapWidth).toDouble()
+            sx += x
+            sy += y
+            xx += x * x
+            yy += y * y
+            xy += x * y
+        }
+        val angle = atan2(2 * (xy - sx * sy / count), (xx - sx * sx / count) - (yy - sy * sy / count)) / 2
+        if (abs(angle) !in .10..1.0) return null
+        val c = cos(angle)
+        val s = sin(angle)
+        var minU = Double.POSITIVE_INFINITY
+        var minV = Double.POSITIVE_INFINITY
+        var maxU = Double.NEGATIVE_INFINITY
+        var maxV = Double.NEGATIVE_INFINITY
+        for (i in 0 until count) {
+            val x = pixels[i] % mapWidth + .5
+            val y = pixels[i] / mapWidth + .5
+            val u = x * c + y * s
+            val v = y * c - x * s
+            minU = min(minU, u)
+            minV = min(minV, v)
+            maxU = max(maxU, u)
+            maxV = max(maxV, v)
+        }
+        val height = maxV - minV + 1
+        if (maxU - minU < height * 2.2) return null
+        val pad = height * UNCLIP_RATIO + 1.0
+        fun x(u: Double, v: Double) = ((c * u - s * v) * scaleX).toFloat()
+        fun y(u: Double, v: Double) = ((s * u + c * v) * scaleY).toFloat()
+        val l = minU - pad
+        val r = maxU + pad
+        val t = minV - pad
+        val b = maxV + pad
+        return TextBaseline(x(l, t), y(l, t), x(r, t), y(r, t), x(l, b), y(l, b))
     }
 
     private fun List<Int>.percentile(fraction: Double): Int {

@@ -2,6 +2,7 @@ package com.abdullah.visionbridge.capture
 
 import android.graphics.Bitmap
 import com.abdullah.visionbridge.capture.vision.EsightShareLayout
+import com.abdullah.visionbridge.capture.vision.PhoneCameraControls
 import com.abdullah.visionbridge.capture.vision.Viewport
 import com.abdullah.visionbridge.capture.vision.ViewportSessionResolver
 import com.abdullah.visionbridge.domain.model.AppSettings
@@ -23,7 +24,7 @@ internal class SharedCameraViewport {
         }
     }
 
-    fun select(source: Bitmap, settings: AppSettings): Region? {
+    fun select(source: Bitmap, settings: AppSettings, excludePhoneControls: Boolean = false): Region? {
         val plane = BitmapFrames.aspectPlane(source, 320)
         val glasses = EsightShareLayout.detect(plane, source.width, source.height)
         if (glasses != null) {
@@ -32,6 +33,9 @@ internal class SharedCameraViewport {
         }
         if (glassesSeen) return null
         val region = resolver.resolve(plane, source.width, source.height, settings.viewportMode, settings.mode)
+        if (excludePhoneControls) {
+            PhoneCameraControls.textBounds(plane, region.rect)?.let { return Region(it, "PHONE_CAMERA_CONTROLS_EXCLUDED") }
+        }
         return Region(region.rect, region.strategy)
     }
 

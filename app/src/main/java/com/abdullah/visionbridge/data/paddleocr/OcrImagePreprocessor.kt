@@ -1,6 +1,10 @@
 package com.abdullah.visionbridge.data.paddleocr
 
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Matrix
+import android.graphics.Paint
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -101,13 +105,23 @@ object OcrImagePreprocessor {
         if (width < 2 || height < 2) return null
 
         val crop = Bitmap.createBitmap(source, left, top, width, height)
-        return try {
-            val scaledWidth = ((width.toFloat() / height) * targetHeight)
-                .roundToInt()
-                .coerceIn(1, maxWidth)
-            Bitmap.createScaledBitmap(crop, scaledWidth, targetHeight, true)
-        } finally {
-            crop.recycle()
+        val scaledWidth = ((width.toFloat() / height) * targetHeight).roundToInt().coerceIn(1, maxWidth)
+        val scaled = Bitmap.createScaledBitmap(crop, scaledWidth, targetHeight, true)
+        if (scaled !== crop && crop !== source) crop.recycle()
+        return if (scaled === source) source.copy(Bitmap.Config.ARGB_8888, false) else scaled
+    }
+
+    fun rectifiedLine(source: Bitmap, line: TextBaseline, height: Int, maxWidth: Int): Bitmap? {
+        val along = hypot(line.x1 - line.x0, line.y1 - line.y0)
+        val across = hypot(line.x2 - line.x0, line.y2 - line.y0)
+        if (across < 2f) return null
+        val width = (height * along / across).roundToInt().coerceIn(2, maxWidth)
+        val matrix = Matrix()
+        val corners = floatArrayOf(line.x0, line.y0, line.x1, line.y1, line.x2, line.y2)
+        val target = floatArrayOf(0f, 0f, width.toFloat(), 0f, 0f, height.toFloat())
+        if (!matrix.setPolyToPoly(corners, 0, target, 0, 3)) return null
+        return Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also {
+            Canvas(it).drawBitmap(source, matrix, Paint(Paint.FILTER_BITMAP_FLAG))
         }
     }
 
