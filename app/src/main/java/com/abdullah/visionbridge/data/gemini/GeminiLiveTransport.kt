@@ -153,6 +153,10 @@ class GeminiLiveTransport(
 
     private var transcript = StringBuilder()
     private var reading: LiveReadingVoice? = null
+    // One new attempt can recover text after the phone focuses. Bound it to the same
+    // visual generation, and avoid replaying the one word that was already audible.
+    private var sparseReading: String? = null
+    private var sparseReadingRetried = false
     private var opticalJob: Job? = null
     private var pacingJob: Job? = null
     @Volatile private var wireWaiting = false
@@ -517,6 +521,8 @@ class GeminiLiveTransport(
             lastReservedAtElapsedMs = 0L
             resetTurnOutputLocked()
         }
+        sparseReading = null
+        sparseReadingRetried = false
         if (interruptSpeech) audioPlayer.interrupt("visual_target_changed")
         if (oldSocket != null && draining == null) {
             draining = oldSocket
@@ -546,6 +552,8 @@ class GeminiLiveTransport(
             lastAnswerHadText = false
             resetTurnOutputLocked()
         }
+        sparseReading = null
+        sparseReadingRetried = false
         lastSentAtElapsedMs = 0L
         sessionStartedAtElapsedMs = 0L
         firstFrameSentThisSession = false
@@ -1048,7 +1056,14 @@ class GeminiLiveTransport(
     private fun finishScan(turn: AnalysisTurn, voice: LiveReadingVoice) {
         if (!voice.scanComplete || voice.cue != null || !stillAnswerable(turn)) return
         val optical = voice.evidence ?: return
-        val text = TextGroundingGate.liveReading(optical, voice.reported)
+        val opticalText = TextGroundingGate.liveReading(optical, voice.reported)
+        val sparse = sparseReading
+        val corroborated = if (sparse != null && voice.verifiedText.isEmpty()) {
+            val prior = TextGroundingGate.literalTokens(sparse)
+            val current = TextGroundingGate.literalTokens(opticalText)
+            current.any { it !in prior }
+        } else true
+        val text = if (corroborated) opticalText else ""
         val previous = voice.verifiedText
         val newLines = when {
             previous.isEmpty() -> text
@@ -1112,10 +1127,21 @@ class GeminiLiveTransport(
     }
 
     private fun finishReading(delivered: Boolean) {
+        val completed = reading
+        val sparse = sparseReading
+        var doneForView = delivered
+        if (sparse != null && !sparseReadingRetried) {
+            sparseReadingRetried = true
+            doneForView = true
+        } else if (delivered && !sparseReadingRetried && completed != null &&
+            completed.reported.isBlank() && TextGroundingGate.literalTokens(completed.verifiedText).size in 1..2) {
+            sparseReading = completed.verifiedText
+            doneForView = false
+        }
         reading = null
         wireWaiting = false
+        lastAnswerHadText = doneForView
         responseInFlight = false
-        lastAnswerHadText = delivered
     }
 
     private fun publishTranscript(delta: String) {
