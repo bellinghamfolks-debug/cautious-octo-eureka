@@ -219,7 +219,7 @@ fun VerifiedSettingsScreen(
                         description = if (state.settings.useLocalOcr) {
                             "الصور لا تُرسل إلى Gemini للقراءة. هذا اختيار صريح وليس مسارًا احتياطيًا."
                         } else {
-                            "تُحلل الصورة الحالية عبر Gemini وتُراجع الكلمات على الجهاز. إذا لم تتأكد القراءة سيُطلب إطار أوضح."
+                            "يراجع التطبيق الكلمات في الصورة نفسها ثم يقرؤها بصوت Gemini المباشر. عند انقطاع الاتصال ينتظر عودة البث."
                         },
                         checked = state.settings.useLocalOcr,
                         onCheckedChange = onUseLocalOcrChange,
@@ -312,7 +312,7 @@ fun VerifiedSettingsScreen(
                 SectionTitle("النطق")
                 AccessibleSwitchRow(
                     title = "نطق النتائج تلقائيًا",
-                    description = "ينطق نتائج Live أو PP-OCR بالناطق المحلي الأنثوي المفضّل عند توفره.",
+                    description = "تسمع القراءة السحابية ووصف المشهد بصوت Gemini المباشر. تستخدم القراءة المحلية صوت أندرويد.",
                     checked = state.settings.speechEnabled,
                     onCheckedChange = onSpeechChange,
                 )
