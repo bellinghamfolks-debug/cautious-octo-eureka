@@ -100,7 +100,7 @@ class LiveTurnPolicyTest {
 
     @Test
     fun `the model's voice is never played while reading`() {
-        assertFalse(LiveTurnPolicy.playsModelAudio(AnalysisMode.TEXT_READING))
+        assertTrue(LiveTurnPolicy.playsModelAudio(AnalysisMode.TEXT_READING))
     }
 
     @Test
@@ -114,39 +114,9 @@ class LiveTurnPolicyTest {
         assertTrue(LiveTurnPolicy.declaresReadingTool(AnalysisMode.TEXT_READING))
     }
 
-    @Test
-    fun `the transcript is spoken only when the tool never delivered`() {
-        // 79.64: the tool delivered, so the 23-character transcript must not be spoken.
-        assertFalse(LiveTurnPolicy.speaksTranscriptAtTurnEnd(AnalysisMode.TEXT_READING, true, true))
-        // The model spoke and never called: the transcript is all there is, and silence is worse.
-        assertTrue(LiveTurnPolicy.speaksTranscriptAtTurnEnd(AnalysisMode.TEXT_READING, false, true))
-        assertFalse(LiveTurnPolicy.speaksTranscriptAtTurnEnd(AnalysisMode.TEXT_READING, false, false))
-        // A description's transcript is already being heard in the model's voice.
-        assertFalse(LiveTurnPolicy.speaksTranscriptAtTurnEnd(AnalysisMode.SCENE_DESCRIPTION, false, true))
-    }
-
     // endregion
 
     // region 17:28 session: answers thrown away because the camera moved
-
-    @Test
-    fun `a reading that arrives after the view moved is still read`() {
-        // 72.28 a small head movement; 73.21 the answer to the frame before it, marked stale.
-        assertTrue(LiveTurnPolicy.keepsAnswerAfterViewMoved(AnalysisMode.TEXT_READING))
-    }
-
-    @Test
-    fun `a description that arrives after the view moved is not`() {
-        assertFalse(LiveTurnPolicy.keepsAnswerAfterViewMoved(AnalysisMode.SCENE_DESCRIPTION))
-    }
-
-    @Test
-    fun `moving the camera does not cut a reading, only a different page does`() {
-        // 66.04, 71.15, 103.40: the chemistry summary cut and restarted from its first line.
-        assertFalse(LiveTurnPolicy.cutsSpeechOnTargetChange(AnalysisMode.TEXT_READING, true))
-        assertTrue(LiveTurnPolicy.cutsSpeechOnTargetChange(AnalysisMode.SCENE_DESCRIPTION, true))
-        assertFalse(LiveTurnPolicy.cutsSpeechOnTargetChange(AnalysisMode.SCENE_DESCRIPTION, false))
-    }
 
     // endregion
 

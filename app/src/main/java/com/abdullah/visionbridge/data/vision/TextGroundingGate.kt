@@ -33,6 +33,32 @@ object TextGroundingGate {
         return Decision(true, false, "all_tokens_optically_supported")
     }
 
+    /** Keep independently supported lines in visual order, with no reused words.
+     * Compare decimal marks and money signs as well as digits (5.00 is not 500). */
+    fun confirmedLines(reported: String, optical: Evidence): String {
+        if (optical.detectedBoxes < 1 || !optical.confidence.isFinite() || optical.confidence < .80f) return ""
+        val evidence = literalTokens(optical.text)
+        var cursor = 0
+        return reported.lineSequence().map(String::trim).filter { line ->
+            val words = literalTokens(line)
+            if (words.isEmpty() || words.none { word -> word.any(Char::isLetterOrDigit) } ||
+                line.uppercase(Locale.ROOT) in setOf("NO_TEXT", "NO_CHANGE") || line.contains("[؟]")) return@filter false
+            val start = (cursor..evidence.size - words.size).firstOrNull { offset ->
+                words.indices.all { words[it] == evidence[offset + it] }
+            } ?: return@filter false
+            cursor = start + words.size
+            true
+        }.joinToString("\n")
+    }
+
+    internal fun literalTokens(text: String): List<String> {
+        val normalized = Normalizer.normalize(text, Normalizer.Form.NFKC).lowercase(Locale.ROOT)
+            .replace(Regex("[\\p{M}ـ]"), "").replace('٫', '.').replace('٬', ',').replace('٪', '%')
+            .map { if (it.isDigit()) ('0'.code + Character.digit(it, 10)).toChar() else it }.joinToString("")
+        return Regex("""[+-]?[0-9]+(?:[.,][0-9]+)*|[\p{L}]+|(?<=[0-9])[/:-](?=[0-9])|[%\p{Sc}]""")
+            .findAll(normalized).map { it.value }.toList()
+    }
+
     fun canonical(text: String): String = tokens(text).joinToString("\u001f")
 
     private fun tokens(text: String): List<String> {

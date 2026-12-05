@@ -128,60 +128,12 @@ object LiveTurnPolicy {
 
     // region who speaks
 
-    /**
-     * Whether the model's own voice reaches the user in [mode].
-     *
-     * Describing: yes — native speech is what makes a description live, and its sentence is the
-     * model's own, so nothing is lost by hearing it.
-     *
-     * Reading: never. At 79.59 s the model's voice read a 23-character summary; at 79.64 s the
-     * function call delivered the page itself, 747 characters over 35 lines; and because the voice
-     * had started first, the page was published but never spoken. The rule that let the first voice
-     * win contradicted the instruction that asked the model to speak a short line first. In reading
-     * the exact text is the product, so the app speaks it and the model's audio is not played.
-     */
-    fun playsModelAudio(mode: AnalysisMode): Boolean = mode == AnalysisMode.SCENE_DESCRIPTION
+    /** Both cloud modes play provider PCM. Reading releases verified phrases only. */
+    fun playsModelAudio(mode: AnalysisMode): Boolean =
+        mode == AnalysisMode.SCENE_DESCRIPTION || mode == AnalysisMode.TEXT_READING
 
     /** Whether the session is set up with the reading tool. */
     fun declaresReadingTool(mode: AnalysisMode): Boolean = mode == AnalysisMode.TEXT_READING
-
-    /**
-     * Whether the transcript of the model's speech should be read out when the turn ends.
-     *
-     * Only in reading, only when the function never delivered text, and only when there is a
-     * transcript to read. It is the one fallback that stops a reading turn from ending in silence,
-     * and it is spoken by the app for the same reason the tool's text is.
-     */
-    fun speaksTranscriptAtTurnEnd(
-        mode: AnalysisMode,
-        toolTextArrived: Boolean,
-        transcriptNonBlank: Boolean,
-    ): Boolean = mode == AnalysisMode.TEXT_READING && !toolTextArrived && transcriptNonBlank
-
-    /**
-     * Whether an answer still counts after the view moved on while it was being generated.
-     *
-     * In a reading, yes. A page says what it said when the frame was taken, and in the 17:28
-     * session a small head movement arrived during nearly every long answer: the answer was
-     * thrown away as stale, the next frame was deferred waiting for it, and the user waited two
-     * to six seconds for a page that had already arrived. Whether the view really changed is
-     * decided by the next answer — a different page replaces this one, the same page is skipped.
-     *
-     * In a description, no: a room is only true about the moment it was seen.
-     */
-    fun keepsAnswerAfterViewMoved(mode: AnalysisMode): Boolean = mode == AnalysisMode.TEXT_READING
-
-    /**
-     * Whether a target change should cut the speech that is playing.
-     *
-     * Not in a reading. The tracker sees the camera, not the page: in the 17:28 session it
-     * declared an immediate change every few seconds while the user held one chemistry summary,
-     * and the page was cut and restarted from its first line four times without a line of it
-     * finishing. What replaces a reading is a different page, and that is known only when the next
-     * answer arrives — [com.abdullah.visionbridge.data.speech.LiveReadingSpeaker] cuts it then.
-     */
-    fun cutsSpeechOnTargetChange(mode: AnalysisMode, immediateAndAllowed: Boolean): Boolean =
-        immediateAndAllowed && mode != AnalysisMode.TEXT_READING
 
     // endregion
 

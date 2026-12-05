@@ -328,7 +328,12 @@ object SessionVerdict {
         val ordered = events.filter { it.epochMs > 0 }.sortedBy { it.epochMs }
         var worstGapMs = 0L
         var worstAt = 0L
+        var paused = false
         for (index in 1 until ordered.size) {
+            val before = ordered[index - 1].type
+            if (before in setOf("USER_STOP_CAPTURE", "PROJECTION_RELEASED", "SESSION_END")) paused = true
+            if (before in setOf("SESSION_START", "SCREEN_CAPTURE_PERMISSION_GRANTED", "PROJECTION_STARTED", "FRAME_ACQUIRED")) paused = false
+            if (paused) continue
             val gap = ordered[index].epochMs - ordered[index - 1].epochMs
             if (gap > worstGapMs) {
                 worstGapMs = gap

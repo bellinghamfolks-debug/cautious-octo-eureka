@@ -1,0 +1,209 @@
+package com.abdullah.visionbridge.companion
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.os.SystemClock
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import com.abdullah.visionbridge.capture.BitmapFrames
+import com.abdullah.visionbridge.capture.SharedCameraViewport
+import com.abdullah.visionbridge.domain.model.AppSettings
+import com.abdullah.visionbridge.capture.vision.EsightShareLayout
+import com.abdullah.visionbridge.domain.repository.ApiKeyStore
+import okhttp3.*
+import okio.ByteString
+import okio.ByteString.Companion.encodeUtf8
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+
+@RunWith(AndroidJUnit4::class)
+class SightCompanionSessionTest {
+    private val context: Context get() = InstrumentationRegistry.getInstrumentation().targetContext
+
+    private class Mic : DuplexAudio {
+        var interruptions = 0
+        var packets = 0
+        var closed = false
+        override fun start() { closed = false }
+        override fun close() { closed = true }
+        override fun interrupt() { interruptions++ }
+        override fun offer(bytes: ByteArray): Boolean { packets++; return true }
+    }
+
+    private class Wire(private val req: Request, val listener: WebSocketListener) : WebSocket {
+        val sent = mutableListOf<JSONObject>()
+        var cancelled = false
+        override fun request() = req
+        override fun queueSize() = 0L
+        override fun send(text: String): Boolean { sent.add(JSONObject(text)); return true }
+        override fun send(bytes: ByteString) = send(bytes.utf8())
+        override fun close(code: Int, reason: String?) = true
+        override fun cancel() { cancelled = true }
+        fun start() {
+            listener.onOpen(this, Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                .code(101).message("Switching Protocols").build())
+            message("""{"setupComplete":{}}""")
+        }
+        fun message(json: String) { listener.onMessage(this, json.encodeUtf8()) }
+    }
+
+    private val keys = object : ApiKeyStore {
+        override suspend fun get() = "synthetic-test-value"
+        override suspend fun hasKey() = true
+        override suspend fun clear() = Unit
+        override suspend fun save(apiKey: String) = Unit
+    }
+
+    @Test fun fullDuplexHandoverMemoryInterruptionAndStop() {
+        val wires = LinkedBlockingQueue<Wire>()
+        val mic = Mic()
+        lateinit var input: (ByteArray) -> Unit
+        fun wire() = requireNotNull(wires.poll(5, TimeUnit.SECONDS))
+        val session = SightCompanion(context, keys, {}, { error(it) },
+            socketFactory = WebSocket.Factory { r,l -> Wire(r,l).also(wires::add) },
+            audioFactory = { _, send, _ -> input = send; mic })
+        val frame = Bitmap.createBitmap(220, 120, Bitmap.Config.ARGB_8888).apply { eraseColor(0xffbd8032.toInt()) }
+        val audio = """{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAAAAA=="}}]}}}"""
+        try {
+            session.start()
+            val first = wire().also { it.start() }
+            assertEquals("synthetic-test-value", first.request().header("x-goog-api-key"))
+            val config = first.sent.first().getJSONObject("setup")
+            assertTrue(config.getJSONObject("proactivity").getBoolean("proactiveVideo"))
+            val vad = config.getJSONObject("realtimeInputConfig").getJSONObject("automaticActivityDetection")
+            assertTrue(vad.getInt("silenceDurationMs") >= 2000)
+            assertFalse(first.request().url.toString().contains("synthetic"))
+            session.frame(frame, SystemClock.elapsedRealtime())
+            input(ByteArray(1280))
+            assertTrue(first.sent.any { it.optJSONObject("realtimeInput")?.has("video") == true })
+            assertTrue(first.sent.any { it.optJSONObject("realtimeInput")?.has("audio") == true })
+            first.message(audio)
+            assertEquals(1, mic.packets)
+            val before = mic.interruptions
+            first.message("""{"serverContent":{"interrupted":true}}""")
+            assertTrue(mic.interruptions > before)
+            first.message("""{"toolCall":{"functionCalls":[{"id":"n1","name":"note_observation","args":{"observation":"remote by sofa"}}]}}""")
+            first.message("""{"toolCall":{"functionCalls":[{"id":"r1","name":"recall_observations","args":{}}]}}""")
+            assertTrue(first.sent.last().getJSONObject("toolResponse").toString().contains("remote by sofa"))
+            first.message("""{"sessionResumptionUpdate":{"resumable":true,"newHandle":"test-handle"}}""")
+            first.message("""{"goAway":{"timeLeft":"2s"}}""")
+            val resumed = wire().also { it.start() }
+            assertEquals("test-handle", resumed.sent.first().getJSONObject("setup").getJSONObject("sessionResumption").getString("handle"))
+            first.message(audio)
+            assertEquals("late audio from retired socket", 1, mic.packets)
+            resumed.message(audio)
+            assertEquals("a resumed reply must wait for the refreshed glasses frame", 1, mic.packets)
+            session.frame(frame, SystemClock.elapsedRealtime())
+            session.noImage()
+            val fresh = wire().also { it.start() }
+            assertFalse(fresh.sent.first().getJSONObject("setup").getJSONObject("sessionResumption").has("handle"))
+            assertTrue(fresh.sent.any { it.toString().contains("remote by sofa") })
+            resumed.message(audio)
+            assertEquals(1, mic.packets)
+            fresh.message(audio)
+            assertEquals(2, mic.packets)
+            session.close()
+            fresh.message(audio)
+            assertTrue(mic.closed && fresh.cancelled)
+            assertEquals(2, mic.packets)
+        } finally { session.close(); frame.recycle() }
+    }
+
+    @Test fun aConfirmedNewViewMutesOldAnswersWithoutDisconnectingTheMicrophone() {
+        val wires = LinkedBlockingQueue<Wire>()
+        val mic = Mic()
+        lateinit var input: (ByteArray) -> Unit
+        val session = SightCompanion(context, keys, {}, { error(it) },
+            socketFactory = WebSocket.Factory { r, l -> Wire(r, l).also(wires::add) },
+            audioFactory = { _, send, _ -> input = send; mic })
+        val first = Bitmap.createBitmap(220, 120, Bitmap.Config.ARGB_8888).apply { eraseColor(android.graphics.Color.RED) }
+        val second = Bitmap.createBitmap(220, 120, Bitmap.Config.ARGB_8888).apply { eraseColor(android.graphics.Color.BLUE) }
+        val audio = """{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAAAAA=="}}]}}}"""
+        fun acknowledge(wire: Wire, token: String) {
+            wire.message("""{"toolCall":{"functionCalls":[{"id":"focus","name":"acknowledge_view","args":{"token":"$token"}}]}}""")
+        }
+        try {
+            session.start()
+            val wire = requireNotNull(wires.poll(5, TimeUnit.SECONDS)).also { it.start() }
+            session.frame(first, SystemClock.elapsedRealtime())
+            wire.message(audio)
+            assertEquals(1, mic.packets)
+            val initialInterruptions = mic.interruptions
+            SystemClock.sleep(1050) // The provider accepts at most one image per second.
+            session.frame(second, SystemClock.elapsedRealtime())
+            session.frame(second, SystemClock.elapsedRealtime())
+            val parts = wire.sent.mapNotNull {
+                it.optJSONObject("clientContent")?.optJSONArray("turns")?.optJSONObject(0)?.optJSONArray("parts")
+            }.single { it.length() == 2 }
+            assertEquals("image/jpeg", parts.getJSONObject(1).getJSONObject("inlineData").getString("mimeType"))
+            val token = requireNotNull(Regex("token ([0-9a-f-]{36})").find(parts.getJSONObject(0).getString("text"))).groupValues[1]
+            assertTrue(mic.interruptions > initialInterruptions)
+            input(ByteArray(1280))
+            assertTrue(wire.sent.last().getJSONObject("realtimeInput").has("audio"))
+            wire.message(audio)
+            acknowledge(wire, "obsolete")
+            wire.message(audio)
+            assertEquals(1, mic.packets)
+            acknowledge(wire, token)
+            wire.message(audio)
+            assertEquals(2, mic.packets)
+            assertFalse(wire.cancelled)
+            assertTrue(wires.isEmpty())
+        } finally {
+            session.close()
+            first.recycle()
+            second.recycle()
+        }
+    }
+
+    @Test fun visualPreferencesRememberHowToDescribeThingsAndCanBeErased() {
+        val store = context.getSharedPreferences("synthetic_companion_preferences", Context.MODE_PRIVATE)
+        val prefs = CompanionPreferences(store)
+        try {
+            assertTrue(prefs.set("visual_cues", "high_contrast"))
+            assertFalse(prefs.set("visual_cues", "unstructured personal information"))
+            assertTrue(CompanionPreferences(store).summary().contains("visual_cues=high_contrast"))
+            prefs.clear()
+            assertTrue(CompanionPreferences(store).summary().isEmpty())
+        } finally { prefs.clear() }
+    }
+
+    @Test fun cameraOccupiesTheFullOutputWhileOverlappingControlsAreMasked() {
+        val source = Bitmap.createBitmap(1356,610,Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(source)
+        val paint = android.graphics.Paint()
+        fun rect(x: Int, y: Int, r: Int, b: Int, color: Int) {
+            paint.color = color
+            canvas.drawRect(x.toFloat(),y.toFloat(),r.toFloat(),b.toFloat(),paint)
+        }
+        val scene=0xff5588aa.toInt()
+        rect(69,76,1034,534,scene)
+        val yellow=0xffffff44.toInt()
+        rect(1140,140,1240,190,yellow); rect(1230,260,1290,475,yellow)
+        rect(1140,515,1240,555,yellow); rect(1100,268,1140,307,yellow)
+        rect(107,40,171,99,0xffff2211.toInt())
+        rect(137,24,281,31,0xff55aa22.toInt()); rect(137,95,281,103,0xff55aa22.toInt())
+        val layout=requireNotNull(EsightShareLayout.detect(BitmapFrames.aspectPlane(source,320),1356,610))
+        val viewport = SharedCameraViewport()
+        val out = requireNotNull(viewport.select(source, AppSettings())).crop(source)
+        val camera = Bitmap.createBitmap(380, 240, Bitmap.Config.ARGB_8888).apply { eraseColor(scene) }
+        assertNull(viewport.select(camera, AppSettings()))
+        viewport.reset()
+        val selected = requireNotNull(viewport.select(camera, AppSettings())).crop(camera)
+        assertEquals(scene, selected.getPixel(selected.width / 2, selected.height / 2))
+        if (selected !== camera) selected.recycle()
+        camera.recycle()
+        try {
+            assertTrue(layout.closeVisible && layout.closeFocused)
+            assertEquals(965,out.width); assertEquals(458,out.height)
+            assertEquals(scene,out.getPixel(0,200)); assertEquals(scene,out.getPixel(964,457))
+            assertEquals(android.graphics.Color.BLACK,out.getPixel(140-69,88-76))
+            assertEquals(android.graphics.Color.BLACK,out.getPixel(240-69,98-76))
+            assertEquals(scene,out.getPixel(240-69,87-76))
+        } finally { out.recycle(); source.recycle() }
+    }
+}

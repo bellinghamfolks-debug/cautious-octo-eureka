@@ -184,11 +184,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .onFailure { message.value = it.message ?: "تعذر حذف التشخيص بالكامل؛ يمكنك إعادة المحاولة" }
     }
 
-    fun prepareCapture(onReady: () -> Unit) = viewModelScope.launch {
+    fun prepareCapture(companion: Boolean = false, onReady: () -> Unit) = viewModelScope.launch {
         val settings = container.settingsRepository.settings.first()
         val hasKey = container.apiKeyStore.hasKey()
         keyState.value = hasKey
-        val problem = com.abdullah.visionbridge.domain.model.AnalysisReadiness.error(settings, hasKey)
+        val problem = if (companion && !hasKey) {
+            "أضف مفتاح Gemini من الإعدادات لتشغيل الرفيق المبصر."
+        } else com.abdullah.visionbridge.domain.model.AnalysisReadiness.error(settings, hasKey)
         if (problem != null) {
             message.value = problem
             container.runtime.error(problem)
