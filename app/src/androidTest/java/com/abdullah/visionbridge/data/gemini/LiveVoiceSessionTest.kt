@@ -163,7 +163,9 @@ class LiveVoiceSessionTest {
             val ticket = checkNotNull(live.reserveFrame(settings))
             assertTrue(live.submitFrame(frame, DiagnosticTrace("direct", "direct", System.currentTimeMillis(),
                 SystemClock.elapsedRealtimeNanos()), settings, ticket))
-            withTimeout(4000) { while (wire.sent.none { it.toString().contains("READBACK") }) delay(10) }
+            withTimeout(4000) {
+                while (wire.sent.none { it.has("clientContent") && it.toString().contains("READBACK") }) delay(10)
+            }
             assertTrue(wire.sent.none { it.toString().contains("inlineData") })
             assertEquals("Premium cream", runtime.state.value.lastResult?.text)
             wire.message(words("Premium cream")); wire.message(pcm); wire.message(done)
