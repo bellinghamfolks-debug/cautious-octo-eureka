@@ -1,6 +1,7 @@
 package com.abdullah.visionbridge.companion
 
 import com.abdullah.visionbridge.data.speech.SpeechLevel
+import com.abdullah.visionbridge.data.diagnostics.DiagnosticHub
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
@@ -119,6 +120,10 @@ internal class CompanionAudio(
         track.play()
         record.startRecording()
         check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING)
+        DiagnosticHub.record("COMPANION_AUDIO_CONFIGURED", mapOf(
+            "echoCancellation" to (echo?.enabled == true),
+            "inputRateHz" to record.sampleRate, "outputRateHz" to track.sampleRate,
+            "routeType" to if (Build.VERSION.SDK_INT >= 31) manager.communicationDevice?.type else null))
         thread(name = "sight-companion-mic", isDaemon = true) {
             val buffer = ByteArray(1280) // 40 ms at 16 kHz. Never replay microphone history after a network outage.
             try {
@@ -145,6 +150,7 @@ internal class CompanionAudio(
     }
 
     private fun play(track: AudioTrack, id: Long) {
+        var reportedGeneration = -1L
         while (running && sessionId == id) {
             val (epoch, bytes) = synchronized(lock) {
                 while (running && sessionId == id && queue.isEmpty()) lock.wait()
@@ -160,7 +166,15 @@ internal class CompanionAudio(
                     track.write(bytes, offset, bytes.size - offset, AudioTrack.WRITE_NON_BLOCKING)
                 } ?: break
                 if (n < 0) { reportFailure(id); return }
-                if (n == 0) Thread.sleep(8) else offset += n
+                if (n == 0) Thread.sleep(8)
+                else {
+                    offset += n
+                    if (reportedGeneration != epoch) {
+                        reportedGeneration = epoch
+                        DiagnosticHub.record("COMPANION_AUDIO_OUTPUT_WRITTEN", mapOf(
+                            "routeType" to track.routedDevice?.type, "generation" to epoch))
+                    }
+                }
             }
         }
     }

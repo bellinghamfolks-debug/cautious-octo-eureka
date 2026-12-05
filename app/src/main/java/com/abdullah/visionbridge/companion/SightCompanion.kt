@@ -69,6 +69,8 @@ internal class SightCompanion(
     private var obscuredSince: Long? = null
     private var congestedSince: Long? = null
     private var healthySince: Long? = null
+    private var microphoneReported = false
+    private var outputReported = false
 
     fun start() {
         scope.launch {
@@ -218,6 +220,9 @@ internal class SightCompanion(
         congestedSince = null
         if (!open.send(CompanionProtocol.media("audio", "audio/pcm;rate=16000", base64(bytes)))) {
             networkLost(open, cause = "microphone_send_failed")
+        } else if (!microphoneReported) {
+            microphoneReported = true
+            DiagnosticHub.record("COMPANION_MICROPHONE_SENT", mapOf("packetBytes" to bytes.size, "sampleRateHz" to 16000))
         }
     }
 
@@ -347,6 +352,7 @@ internal class SightCompanion(
         }
         val server = root.optJSONObject("serverContent") ?: return
         if (server.optBoolean("interrupted")) {
+            DiagnosticHub.record("COMPANION_TURN_INTERRUPTED", mapOf("reason" to "provider_detected_activity"))
             audio.interrupt(); outputText.clear(); discardAudio = false
         }
         append(inputText, server.optJSONObject("inputTranscription")?.optString("text"))
@@ -357,7 +363,15 @@ internal class SightCompanion(
                 if (focusToken != null || discardAudio || !inline.optString("mimeType").startsWith("audio/pcm")) continue
                 val bytes = runCatching { Base64.decode(inline.getString("data"), Base64.DEFAULT) }.getOrNull() ?: continue
                 pendingSpeech.clear()
-                if (!audio.offer(bytes)) { audio.interrupt(); discardAudio = true }
+                if (!outputReported) {
+                    outputReported = true
+                    DiagnosticHub.record("COMPANION_MODEL_AUDIO_RECEIVED", mapOf("packetBytes" to bytes.size))
+                }
+                if (!audio.offer(bytes)) {
+                    DiagnosticHub.record("COMPANION_AUDIO_REJECTED", mapOf("reason" to "output_queue_unavailable"))
+                    audio.interrupt()
+                    discardAudio = true
+                }
             }
         }
         if (server.optBoolean("turnComplete")) { rememberTurn(); discardAudio = false }
@@ -418,6 +432,8 @@ internal class SightCompanion(
         ready = false
         healthySince = null
         congestedSince = null
+        microphoneReported = false
+        outputReported = false
         val old = socket
         socket = null
         old?.cancel()

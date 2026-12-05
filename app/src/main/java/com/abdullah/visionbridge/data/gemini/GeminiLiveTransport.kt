@@ -1106,6 +1106,8 @@ class GeminiLiveTransport(
             invalidateSocket("readback_send_failed")
             return
         }
+        DiagnosticHub.record("LIVE_READBACK_SENT", turn.fields() + mapOf(
+            "characters" to cue.length, "retry" to voice.retried))
         watchFirstAnswer(turn, activeEpoch, activeModel)
     }
 

@@ -125,6 +125,8 @@ class MediaProjectionService : Service() {
     private var glassesMissingSince: Long? = null
     private var glassesViewRetired = false
     private var diagnosticSessionOpen = false
+    private val reportedCaptureGaps = mutableMapOf<String, Long>()
+    private var reportedCompanionSource = false
     private var unavailableFeedSince = 0L
     private var lastUnavailableFeedNoticeAt = 0L
     private var appliedCaptureWidth = 0
@@ -221,6 +223,9 @@ class MediaProjectionService : Service() {
             container.runtime.clearDeliveryStatus()
         }
         activeSettings = newSettings
+        if (viewportPolicyChanged && !companionCapture && mediaProjection != null) {
+            prewarmReadingVerification(newSettings)
+        }
         // The notification action carries the state in its label, and that label is the
         // only readout a user gets who reaches the switch through the shade rather than
         // through the accessibility button.
@@ -269,6 +274,7 @@ class MediaProjectionService : Service() {
                                     diagnosticSessionOpen = false
                                     runBlocking(Dispatchers.IO) { DiagnosticHub.endSession("companion_handover") }
                                 }
+                                openCaptureDiagnostics()
                                 startCompanionSession()
                             }
                         }
@@ -356,10 +362,7 @@ class MediaProjectionService : Service() {
             glassesMissingSince = null
             glassesViewRetired = false
             cameraViewport.reset()
-            if (!companionCapture) {
-                runBlocking(Dispatchers.IO) { DiagnosticHub.startSession(settingsMap(activeSettings)) }
-                diagnosticSessionOpen = true
-            }
+            openCaptureDiagnostics()
 
             val projection = projectionManager.getMediaProjection(resultCode, resultData)
                 ?: error("تعذر إنشاء جلسة MediaProjection")
@@ -388,6 +391,7 @@ class MediaProjectionService : Service() {
             else {
                 container.runtime.started()
                 serviceScope.launch { container.liveTransport.preconnect(activeSettings) }
+                prewarmReadingVerification(activeSettings)
             }
             DiagnosticHub.record(
                 "PROJECTION_STARTED",
@@ -404,6 +408,37 @@ class MediaProjectionService : Service() {
             releaseProjection(stopProjection = true, reason = "projection_start_failed")
             stopSelf()
         }
+    }
+
+    private fun openCaptureDiagnostics() {
+        reportedCaptureGaps.clear()
+        reportedCompanionSource = false
+        runBlocking(Dispatchers.IO) {
+            val mode = if (companionCapture) "SIGHT_COMPANION" else activeSettings.mode.name
+            DiagnosticHub.startSession(settingsMap(activeSettings) + ("captureMode" to mode))
+            DiagnosticHub.record("CAPTURE_MODE_OPENED", mapOf("captureMode" to mode,
+                "speechEnabled" to activeSettings.speechEnabled, "useLocalOcr" to activeSettings.useLocalOcr))
+        }
+        diagnosticSessionOpen = true
+    }
+
+    private fun prewarmReadingVerification(settings: AppSettings) {
+        if (settings.mode != AnalysisMode.TEXT_READING || !LiveTransportRouting.carriedByLive(settings)) return
+        serviceScope.launch {
+            val start = SystemClock.elapsedRealtime()
+            val ready = container.localOcrEngine.ensureLoaded().isSuccess
+            DiagnosticHub.record("LIVE_OCR_PREWARM", mapOf("ready" to ready,
+                "elapsedMs" to SystemClock.elapsedRealtime() - start))
+        }
+    }
+
+    private fun reportCaptureGap(reason: String) {
+        val now = SystemClock.elapsedRealtime()
+        val previous = reportedCaptureGaps[reason]
+        if (previous != null && now - previous < 5000L) return
+        reportedCaptureGaps[reason] = now
+        DiagnosticHub.record("CAPTURE_INPUT_GAP", mapOf("reason" to reason,
+            "captureMode" to if (companionCapture) "SIGHT_COMPANION" else activeSettings.mode.name))
     }
 
     private fun startCompanionSession() {
@@ -447,12 +482,16 @@ class MediaProjectionService : Service() {
             DiagnosticHub.failure("ACQUIRE_LATEST_IMAGE", error)
             return
         } ?: return
-        if (reader !== imageReader || !sharedContentVisible) { image.close(); return }
+        if (reader !== imageReader || !sharedContentVisible) {
+            image.close()
+            reportCaptureGap(if (reader !== imageReader) "retired_surface" else "shared_window_hidden")
+            return
+        }
         val acquiredAtEpochMs = System.currentTimeMillis()
         val acquiredAtElapsedNanos = SystemClock.elapsedRealtimeNanos()
         val captured = frameClock.capturedAt(image.timestamp, System.nanoTime(), acquiredAtElapsedNanos,
             acquiredAtEpochMs * 1_000_000L)
-        if (captured == null) { image.close(); return }
+        if (captured == null) { image.close(); reportCaptureGap("producer_timestamp_rejected"); return }
         val ageMs = acquiredAtElapsedNanos / 1_000_000L - captured
         val frameId = String.format(Locale.US, "F%09d", frameSequence.incrementAndGet())
         val trace = DiagnosticTrace(
@@ -468,10 +507,22 @@ class MediaProjectionService : Service() {
                 val elapsed = SystemClock.elapsedRealtime()
                 if (elapsed - companionSampleAt < 210L) return
                 companionSampleAt = elapsed
-                val source = runCatching { ImageFrameConverter.toBitmap(it) }.getOrNull() ?: return
+                val source = runCatching { ImageFrameConverter.toBitmap(it) }.getOrNull() ?: run {
+                    reportCaptureGap("bitmap_conversion_failed")
+                    return
+                }
                 val view = cropToViewport(source, trace, privateSession = true)
-                if (view == null) session.obscuredView()
-                else try { session.frame(view, captured) } finally { view.recycle() }
+                if (view == null) {
+                    reportCaptureGap("camera_view_unavailable")
+                    session.obscuredView()
+                } else try {
+                    if (!reportedCompanionSource) {
+                        reportedCompanionSource = true
+                        DiagnosticHub.record("COMPANION_CAPTURE_INPUT", mapOf("width" to view.width,
+                            "height" to view.height, "ageMs" to ageMs))
+                    }
+                    session.frame(view, captured)
+                } finally { view.recycle() }
             }
             return
         }

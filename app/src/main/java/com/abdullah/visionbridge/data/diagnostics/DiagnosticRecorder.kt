@@ -287,6 +287,8 @@ class DiagnosticRecorder(context: Context) {
                         put("includesSpeechTiming", true)
                         put("includesAutomaticFindings", true)
                         put("includesPerTraceAnalysis", true)
+                        put("includesModeCoverage", true)
+                        put("companionDiagnosticsContainAudioOrTranscripts", false)
                         put("includesSessionVerdict", true)
                         // The truth about images, whichever way it falls. A bundle that carries
                         // screen frames must never look like one that does not.
@@ -655,6 +657,7 @@ class DiagnosticRecorder(context: Context) {
 
         sessionFiles().forEach { session ->
             val counts = linkedMapOf<String, Int>()
+            val liveCoverage = LiveDiagnosticCoverage()
             var eventCount = 0
             var findingCount = 0
             var fingerprintCount = 0
@@ -662,6 +665,7 @@ class DiagnosticRecorder(context: Context) {
             var lastEpoch: Long? = null
             forEachEvent(session) { event ->
                 eventCount++
+                liveCoverage.record(event)
                 val type = event.optString("type", "UNKNOWN")
                 counts[type] = (counts[type] ?: 0) + 1
                 globalCounts[type] = (globalCounts[type] ?: 0) + 1
@@ -687,6 +691,7 @@ class DiagnosticRecorder(context: Context) {
                     put("lastEpochMs", lastEpoch ?: JSONObject.NULL)
                     put("bytes", directoryBytes(session))
                     put("eventTypeCounts", JSONObject(counts as Map<*, *>))
+                    put("captureCoverage", liveCoverage.summary())
                 },
             )
         }
@@ -1177,7 +1182,9 @@ class DiagnosticRecorder(context: Context) {
             - 00_session_verdict.json: نفس التشخيص بصيغة يقرأها البرنامج.
             - sessions/*/device.json: معلومات الجهاز والإصدار والإعدادات.
             - sessions/*/events.jsonl: الخط الزمني الخام الكامل والمرتب.
-            - diagnostic_summary.json: ملخص جميع الجلسات والأحداث.
+            - diagnostic_summary.json: بدايات الالتقاط والإرسال والاستجابة والتحقق والنطق وأحداث الرفيق لكل جلسة.
+              عدّاد صفر يعني أن السجل لم يرصد تلك المرحلة. تقدم مؤشر الصوت يتأكد من معالجة أندرويد للصوت ولا يقيس علوه عند الأذن.
+              سجلات الرفيق تحفظ توقيتات وحالة الاتصال والصوت فقط. لا تحفظ صوت المحادثة أو نصها.
             - automatic_findings.json: الأعطال المكتشفة تلقائياً.
             - trace_analysis.json: تحليل كل لقطة من الالتقاط حتى النص المعروض.
             - export_manifest.json: وصف الحزمة وسياسة الخصوصية.

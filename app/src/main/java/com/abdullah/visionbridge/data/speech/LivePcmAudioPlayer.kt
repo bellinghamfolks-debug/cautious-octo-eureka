@@ -84,6 +84,7 @@ class LivePcmAudioPlayer : LiveAudioOutput {
                 if (firstPlayedEpoch.getAndSet(packet.epoch) != packet.epoch) {
                     DiagnosticHub.record("LIVE_AUDIO_PLAYBACK_STARTED", mapOf("epoch" to packet.epoch,
                         "sampleRateHz" to packet.sampleRateHz, "usage" to "MEDIA"))
+                    observePlayhead(packet.epoch)
                 }
             } else if (count == 0 && now - lastProgress < 1500L) {
                 delay(6)
@@ -96,6 +97,24 @@ class LivePcmAudioPlayer : LiveAudioOutput {
                 if (recovered) return
                 recovered = true
                 lastProgress = now
+            }
+        }
+    }
+
+    private fun observePlayhead(packetEpoch: Long) {
+        scope.launch {
+            repeat(15) {
+                delay(50)
+                synchronized(trackLock) {
+                    if (packetEpoch != epoch.get()) return@launch
+                    val track = audioTrack ?: return@launch
+                    val head = track.playbackHeadPosition.toLong() and 0xffffffffL
+                    if (head > 0) {
+                        DiagnosticHub.record("LIVE_AUDIO_PLAYHEAD_ADVANCED", mapOf("epoch" to packetEpoch,
+                            "playedFrames" to head, "routeType" to track.routedDevice?.type))
+                        return@launch
+                    }
+                }
             }
         }
     }
