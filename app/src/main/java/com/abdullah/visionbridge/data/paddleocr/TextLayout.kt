@@ -55,6 +55,37 @@ object TextLayout {
     const val MIN_GUTTER_LINE_HEIGHTS = 1.2f
     private const val MAX_DEPTH = 12
 
+    /**
+     * [units] in left-to-right block order; [rightSideStart], when the page divides into two
+     * side-by-side halves of at least [SIDE_MIN_LINES] lines each — two pages of an open book, two
+     * columns — is where the right half's units begin. Which half is read first depends on the
+     * script, which only recognition can tell: an Arabic book starts on the right.
+     */
+    data class Layout(val units: List<List<TextBox>>, val rightSideStart: Int?)
+
+    const val SIDE_MIN_LINES = 5
+
+    fun readingLayout(boxes: List<TextBox>, frame: PageFrame): Layout {
+        val units = readingUnits(boxes, frame)
+        val aligned = boxes.filterNot { isTurned(it, frame) }
+        if (aligned.size < 2 * SIDE_MIN_LINES) return Layout(units, null)
+        val heights = aligned.map { it.height }.sorted()
+        val lineHeight = heights[heights.size / 2].coerceAtLeast(1)
+        val gutter = gaps(aligned.map { it.left to it.right }, aligned.minOf { it.left }, aligned.maxOf { it.right })
+            .filter { (a, b) -> b - a >= lineHeight * MIN_GUTTER_LINE_HEIGHTS }
+            .maxByOrNull { (a, b) -> b - a } ?: return Layout(units, null)
+        val cut = (gutter.first + gutter.second) / 2
+        val leftLines = TextLineOrdering.groupIntoLines(aligned.filter { it.right <= cut }).size
+        val rightLines = TextLineOrdering.groupIntoLines(aligned.filter { it.left >= cut }).size
+        if (leftLines < SIDE_MIN_LINES || rightLines < SIDE_MIN_LINES) return Layout(units, null)
+        val start = units.indexOfFirst { unit -> unit.minOf { it.left } >= cut }
+        // Units are left blocks then right blocks; a turned word placed among them breaks that.
+        if (start <= 0 || units.drop(start).any { unit -> unit.maxOf { it.right } <= cut && !unit.all { isTurned(it, frame) } }) {
+            return Layout(units, null)
+        }
+        return Layout(units, start)
+    }
+
     fun readingUnits(boxes: List<TextBox>, frame: PageFrame): List<List<TextBox>> {
         if (boxes.isEmpty()) return emptyList()
         // A word turned away from the page — a tin held at an angle beside a printed label — is

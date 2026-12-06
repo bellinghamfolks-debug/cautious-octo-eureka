@@ -8,6 +8,8 @@ object TextGroundingGate {
     data class Evidence(
         val text: String, val confidence: Float, val detectedBoxes: Int,
         val recognizedLines: List<OpticalLine> = emptyList(),
+        /** Whole lines of print the reader found but could not read legibly. */
+        val unreadableLines: Int = 0,
     )
 
     data class OpticalLine(val text: String, val confidence: Float)

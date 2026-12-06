@@ -41,7 +41,7 @@ class AppContainer(context: Context) {
                     onLine(evidence(boxes))
                 }
             }
-            evidence(result.detectedBoxCount)
+            evidence(result.detectedBoxCount).copy(unreadableLines = result.unreadableLines)
         })
     }
     val coordinator = FrameBoundCoordinator(FrameTurnTransport(CellularNetworkManager(appContext)),

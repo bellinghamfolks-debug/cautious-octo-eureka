@@ -331,6 +331,8 @@ fun VerifiedSettingsScreen(
                     },
                 )
 
+                UnrestrictedRunningSection()
+
                 SectionTitle("التشخيص")
                 OutlinedButton(
                     onClick = { confirmClearHistory = true },

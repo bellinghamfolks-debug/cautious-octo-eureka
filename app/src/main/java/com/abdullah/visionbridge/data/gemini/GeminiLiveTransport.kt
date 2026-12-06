@@ -1162,6 +1162,14 @@ class GeminiLiveTransport(
         }
     }
 
+    /** "سطر واحد", "سطرين", "3 أسطر", "11 سطرًا". */
+    private fun arabicCount(lines: Int): String = when {
+        lines == 1 -> "سطر واحد"
+        lines == 2 -> "سطرين"
+        lines in 3..10 -> "$lines أسطر"
+        else -> "$lines سطرًا"
+    }
+
     private fun captureAge(turn: AnalysisTurn): Long =
         (SystemClock.elapsedRealtimeNanos() - turn.capturedAtNanos) / 1_000_000
 
@@ -1207,6 +1215,21 @@ class GeminiLiveTransport(
         if (voice.evidenceComplete) {
             if (verified.isBlank()) DiagnosticHub.record("LIVE_READING_SKIPPED", turn.fields() +
                 mapOf("reason" to "no_matching_print", "detectedBoxes" to optical.detectedBoxes))
+            // A page of print — a book, a leaflet — ends with a word saying so, once, so the
+            // listener knows to turn it; with the number of lines that could not be read rather
+            // than a silent gap. A label or a product name is too short to be announced.
+            if (speechEnabled && lastReadingExhausted && !page.endAnnounced && page.seenLines >= PAGE_END_MIN_LINES) {
+                page.endAnnounced = true
+                val unreadable = optical.unreadableLines
+                val ending = if (unreadable > 0) "انتهى النص. تعذّرت قراءة ${arabicCount(unreadable)}." else "انتهى النص."
+                DiagnosticHub.record("LIVE_READING_PAGE_END", turn.fields() + mapOf(
+                    "pageLines" to page.seenLines, "unreadableLines" to unreadable))
+                voice.prepare("", ending)
+                if (voice.next() != null) {
+                    scheduleReadback(turn, voice)
+                    return
+                }
+            }
             finishReading(verified.isNotBlank())
         }
     }
@@ -1576,7 +1599,16 @@ class GeminiLiveTransport(
          * refrigerator label after ten of twenty-eight crops and the values were never read. A
          * changed target cancels the scan at once, so the budget never holds back new print.
          */
-        private const val OPTICAL_BUDGET_MS = 12_000L
+        /**
+         * How long one image may be read. It used to be 12 s, and on the phone in the build-79
+         * bundle that was 6 of a chemistry page's 36 lines: the rest were never reached. A page is
+         * now read to its last line while the camera stays on it; turning to another target cancels
+         * the read at once, so a long budget never holds stale print.
+         */
+        private const val OPTICAL_BUDGET_MS = 120_000L
+
+        /** Pages with at least this many lines announce their end. */
+        private const val PAGE_END_MIN_LINES = 8
 
         /** The next phrase is requested while this much audio is still to play, hiding its latency. */
         private const val READBACK_LEAD_MS = 1_500L

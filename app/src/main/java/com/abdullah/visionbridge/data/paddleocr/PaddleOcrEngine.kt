@@ -105,17 +105,32 @@ class PaddleOcrEngine(
             runCatching {
                 val started = SystemClock.elapsedRealtimeNanos()
                 val environment = OrtEnvironment.getEnvironment()
-                val profile = if (advisoryProfile) OrtRuntimeProfile(xnnpack = true, threads = 2)
-                    else chooseRuntimeProfile(environment)
-                val options = sessionOptions(profile)
-                activeProfile = profile
+                val measured = if (advisoryProfile) {
+                    OrtRuntimeProfile(xnnpack = true, threads = 2).let { OrtRuntimeChoice(it, it) }
+                } else chooseRuntime(environment)
+                // A GPU that timed well but will not open the real models falls back to the CPU.
+                val choice = runCatching {
+                    sessionOptions(measured.detector).close()
+                    sessionOptions(measured.recognizer).close()
+                    measured
+                }.getOrElse {
+                    val fallback = OrtRuntimeProfile(OrtRuntimeProfile.Accelerator.XNNPACK, inferenceThreadCount())
+                    DiagnosticHub.record("PPOCR_RUNTIME_FALLBACK", mapOf("wanted" to measured.key, "reason" to (it::class.simpleName ?: "failed")))
+                    OrtRuntimeChoice(fallback, fallback)
+                }
+                val detectorOptions = sessionOptions(choice.detector)
+                val recognizerOptions = sessionOptions(choice.recognizer)
+                xnnpackEnabled = choice.detector.xnnpack
+                activeChoice = choice
+                cleanReads = 0
 
                 // Sessions are tracked as they open so that a failure part-way through — a
                 // corrupt asset, a model without its dictionary — does not strand the ones already
                 // holding native memory.
                 val opened = mutableListOf<OrtSession>()
                 fun session(name: String): OrtSession =
-                    environment.createSession(BundledOcrModels.read(context, name), options)
+                    environment.createSession(BundledOcrModels.read(context, name),
+                        if (name == BundledOcrModels.DETECTION) detectorOptions else recognizerOptions)
                         .also(opened::add)
 
                 val loaded = try {
@@ -162,8 +177,8 @@ class PaddleOcrEngine(
                         "latinDictionarySize" to loaded.latinDictionary.size,
                         "arabicHeadIsMultilingual" to loaded.arabicHeadIsMultilingual,
                         "latinHeadCarriesArabic" to containsArabicLetters(loaded.latinDictionary),
-                        "threads" to profile.threads,
-                        "runtimeProfile" to profile.key,
+                        "threads" to choice.detector.threads,
+                        "runtimeProfile" to choice.key,
                         "advisoryProfile" to advisoryProfile,
                         "xnnpack" to xnnpackEnabled,
                     ),
@@ -222,6 +237,9 @@ class PaddleOcrEngine(
                 lastTextHeight = null
                 withContext(Dispatchers.IO) {
                     current.close()
+                    // A clean release is not a crash: the GPU start counter starts over.
+                    context.getSharedPreferences(RUNTIME_PREFERENCES, Context.MODE_PRIVATE).edit()
+                        .putInt(RUNTIME_GPU_UNCLEAN_KEY, 0).apply()
                     DiagnosticHub.record("PPOCR_RELEASED", mapOf("reason" to reason))
                 }
             }
@@ -310,7 +328,7 @@ class PaddleOcrEngine(
                     "quality" to quality.name,
                     "detectionLongEdge" to scale.detectionLongEdge,
                     "xnnpack" to xnnpackEnabled,
-                    "runtimeProfile" to activeProfile?.key,
+                    "runtimeProfile" to activeChoice?.key,
                 ) + detection.census.fields() + CpuPlacement.snapshot(),
             )
             if (boxes.isEmpty()) {
@@ -331,8 +349,9 @@ class PaddleOcrEngine(
             // recognizer shown a single letter has nothing to condition on.
             // Skew is measured from a line's own boxes before they are merged, because merging
             // collapses the very arrangement the angle is read from.
-            val grouped = if (livePreview) TextLayout.readingUnits(boxes, frame)
-                else TextLineOrdering.groupIntoLines(boxes).map(TextLineOrdering::mergeAdjacent)
+            val layout = if (livePreview) TextLayout.readingLayout(boxes, frame) else null
+            val grouped = layout?.let { sidesInReadingOrder(active, page, it, frame) }
+                ?: TextLineOrdering.groupIntoLines(boxes).map(TextLineOrdering::mergeAdjacent)
             DiagnosticHub.record(
                 "PPOCR_BOXES_MERGED",
                 mapOf(
@@ -350,7 +369,8 @@ class PaddleOcrEngine(
                     planned += unit
                     cropsRead += unit.size
                 }
-                val lines = readLive(active, page, planned, scale.recognitionMaxWidth, frame) { recognized, unit ->
+                val unreadable = IntArray(1)
+                val lines = readLive(active, page, planned, LIVE_RECOGNITION_MAX_WIDTH, frame, unreadable) { recognized, unit ->
                     if (onRecognizedLine == null) return@readLive
                     if (recognized.size == unit.size && recognized.all { it.confidence >= .76f }) {
                         onRecognizedLine(recognized.joinToString(" ") { it.text.trim() },
@@ -372,9 +392,10 @@ class PaddleOcrEngine(
                         "characters" to text.length,
                         "meanConfidence" to PageAssembler.meanConfidence(lines),
                         "batched" to true,
+                        "unreadableLines" to unreadable[0],
                     ),
                 )
-                return@terminable PaddleOcrResult(text, PageAssembler.meanConfidence(lines), lines.size, boxes.size)
+                return@terminable PaddleOcrResult(text, PageAssembler.meanConfidence(lines), lines.size, boxes.size, unreadable[0])
             }
             val lines = grouped.mapNotNull { line ->
                 // Cancellation is cooperative. Everything below this point is plain function calls
@@ -425,7 +446,7 @@ class PaddleOcrEngine(
                 // The caller still owns the original bitmap.
                 if (page !== bitmap) page.recycle()
             }
-        } }
+        } }.also { readCompleted() }
     }
 
     @Volatile
@@ -568,6 +589,21 @@ class PaddleOcrEngine(
     }
 
     /**
+     * Two side-by-side halves are read in the order their script reads: the first line of each is
+     * recognized, and when they are Arabic the right half goes first. Otherwise the layout's own
+     * order (left first) stands.
+     */
+    private fun sidesInReadingOrder(active: Sessions, page: Bitmap, layout: TextLayout.Layout, frame: PageFrame): List<List<TextBox>> {
+        val start = layout.rightSideStart ?: return layout.units
+        val probes = layout.units[0] + layout.units[start]
+        val text = readBoxes(active, page, probes, LIVE_RECOGNITION_MAX_WIDTH, frame).filterNotNull().joinToString(" ") { it.text }
+        val rightFirst = BilingualLineSelector.isRightToLeft(text)
+        DiagnosticHub.record("PPOCR_SIDES_ORDERED", mapOf("rightFirst" to rightFirst, "leftUnits" to start,
+            "rightUnits" to layout.units.size - start))
+        return if (rightFirst) layout.units.drop(start) + layout.units.take(start) else layout.units
+    }
+
+    /**
      * The live reader's recognition: every unit in reading order, the first alone so speech can
      * start from it, then consecutive whole units batched up to [RECOGNITION_BATCH] crops of
      * similar width. A unit is handed to [emit] as soon as it and every unit before it are read.
@@ -578,10 +614,13 @@ class PaddleOcrEngine(
         units: List<List<TextBox>>,
         maxCropWidth: Int,
         frame: PageFrame,
+        unreadable: IntArray,
         emit: (List<LineReading>, List<TextBox>) -> Unit,
     ): List<List<LineReading>> {
         val results = arrayOfNulls<List<LineReading?>>(units.size)
         val lines = mutableListOf<List<LineReading>>()
+        val heights = units.flatten().map { it.height }.sorted()
+        val lineHeight = heights.getOrElse(heights.size / 2) { 1 }.coerceAtLeast(1)
         var next = 0
         var unit = 0
         fun paddedWidth(box: TextBox): Float = (box.width.toFloat() / box.height.coerceAtLeast(1) * RECOGNITION_HEIGHT)
@@ -613,11 +652,16 @@ class PaddleOcrEngine(
             }
             while (next < units.size) {
                 val read = results[next] ?: break
-                orderLine(units[next], read)?.let { recognized ->
+                val recognized = orderLine(units[next], read)
+                if (recognized != null) {
                     currentCoroutineContext().ensureActive()
                     emit(recognized, units[next])
                     lines += recognized
                 }
+                // A line of print, not a speck: wider than six of the page's line heights, with
+                // nothing in it read legibly. Counted so the listener can be told, never guessed at.
+                val lineShaped = units[next].sumOf { it.width } >= lineHeight * UNREADABLE_LINE_WIDTH
+                if (lineShaped && recognized.orEmpty().none { it.confidence >= LEGIBLE_CONFIDENCE }) unreadable[0]++
                 next++
             }
         }
@@ -792,7 +836,9 @@ class PaddleOcrEngine(
         dictionary: List<String>,
         script: OcrScript,
     ): List<LineReading?> {
-        val batch = OcrImagePreprocessor.stack(tensors)
+        // Widths rounded up to a multiple of 64, so a GPU sees a handful of input shapes rather than
+        // one per line; the extra columns are padding the recognizer already reads as blank.
+        val batch = OcrImagePreprocessor.stack(tensors, quantum = WIDTH_QUANTUM)
         return runTensor(
             active.environment,
             session,
@@ -851,7 +897,15 @@ class PaddleOcrEngine(
         (Runtime.getRuntime().availableProcessors() - 1).coerceIn(2, 6)
 
     @Volatile
-    private var activeProfile: OrtRuntimeProfile? = null
+    private var activeChoice: OrtRuntimeChoice? = null
+
+    /** Zero-based indices of the performance cores, when the kernel says which they are. */
+    private val fastCoreIds: List<Int>? by lazy {
+        OrtRuntimeProfile.fastCores(OrtRuntimeProfile.readMaxFrequencies(Runtime.getRuntime().availableProcessors()))
+    }
+
+    /** Reads completed since load, to clear the GPU crash counter once a session has proven itself. */
+    private var cleanReads = 0
 
     /**
      * Session options for [profile]. Spinning stays off: the threads sleep between frames instead
@@ -860,66 +914,134 @@ class PaddleOcrEngine(
      * XNNPACK registration is best-effort: a device where it will not initialise falls back to the
      * default CPU path with the same thread count rather than losing on-device reading. With
      * XNNPACK, the layers it does not take still run on ONNX Runtime's CPU path, which gets the
-     * same threads instead of one: those layers are a third of the detector's nodes.
+     * same threads instead of one: those layers are a third of the detector's nodes. WebGPU is not
+     * best-effort: a device that cannot start it throws here, and the caller decides.
      */
     private fun sessionOptions(profile: OrtRuntimeProfile): OrtSession.SessionOptions =
         OrtSession.SessionOptions().apply {
             addConfigEntry("session.intra_op.allow_spinning", "0")
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            xnnpackEnabled = profile.xnnpack && runCatching {
-                addXnnpack(mapOf("intra_op_num_threads" to profile.threads.toString()))
-            }.isSuccess
-            setIntraOpNumThreads(if (xnnpackEnabled && advisoryProfile) 1 else profile.threads)
+            var xnnpack = false
+            when (profile.accelerator) {
+                OrtRuntimeProfile.Accelerator.XNNPACK -> xnnpack = runCatching {
+                    addXnnpack(mapOf("intra_op_num_threads" to profile.threads.toString()))
+                }.isSuccess
+                OrtRuntimeProfile.Accelerator.WEBGPU -> addWebGPU(emptyMap())
+                OrtRuntimeProfile.Accelerator.CPU -> Unit
+            }
+            val cores = fastCoreIds
+            if (profile.pinned && cores != null && profile.threads > 1) {
+                addConfigEntry("session.intra_op_thread_affinities", OrtRuntimeProfile.affinities(profile.threads, cores))
+            }
+            setIntraOpNumThreads(if (xnnpack && advisoryProfile) 1 else profile.threads)
         }
 
     /**
-     * The measured fastest runtime set-up for this device, timed once per device build and app
-     * version and remembered. Timing runs the detector on a 416-pixel square, which is enough to
-     * rank the set-ups at a fraction of a live frame's cost.
+     * The measured fastest runtime set-up for this device, for the detector and for the
+     * recognizers separately, timed once per device build and benchmark revision and remembered.
+     *
+     * The GPU is guarded twice, because a driver fault is a native crash no exception handler sees.
+     * Each candidate is written down before it is tried and crossed off after: a candidate still
+     * written down at the next start crashed the process, and the GPU is not tried again on this
+     * device. A GPU set-up in use counts its starts until it has completed [GPU_PROVEN_READS] reads;
+     * [GPU_UNCLEAN_LIMIT] starts that never got there take it out of use.
      */
-    private fun chooseRuntimeProfile(environment: OrtEnvironment): OrtRuntimeProfile {
+    private fun chooseRuntime(environment: OrtEnvironment): OrtRuntimeChoice {
         val cores = Runtime.getRuntime().availableProcessors()
-        val legacy = OrtRuntimeProfile(xnnpack = true, threads = inferenceThreadCount())
+        val legacy = OrtRuntimeProfile(OrtRuntimeProfile.Accelerator.XNNPACK, inferenceThreadCount())
         val preferences = context.getSharedPreferences(RUNTIME_PREFERENCES, Context.MODE_PRIVATE)
-        val deviceKey = "${android.os.Build.FINGERPRINT}|${com.abdullah.visionbridge.BuildConfig.VERSION_CODE}|$cores"
-        if (preferences.getString(RUNTIME_DEVICE_KEY, null) == deviceKey) {
-            OrtRuntimeProfile.parse(preferences.getString(RUNTIME_PROFILE_KEY, null))?.let { return it }
+        val deviceKey = "${android.os.Build.FINGERPRINT}|$BENCHMARK_REVISION|$cores"
+        preferences.getString(RUNTIME_RUNNING_KEY, null)?.let { crashed ->
+            DiagnosticHub.record("PPOCR_RUNTIME_CANDIDATE_CRASHED", mapOf("candidate" to crashed))
+            val edit = preferences.edit().remove(RUNTIME_RUNNING_KEY)
+            if (crashed.startsWith(OrtRuntimeProfile.Accelerator.WEBGPU.id)) edit.putBoolean(RUNTIME_GPU_BLOCKED_KEY, true)
+            edit.commit()
         }
-        val fastCores = OrtRuntimeProfile.fastCoreCount(OrtRuntimeProfile.readMaxFrequencies(cores))
-        val candidates = OrtRuntimeProfile.candidates(cores, fastCores, legacy.threads)
-        val model = BundledOcrModels.read(context, BundledOcrModels.DETECTION)
+        var gpuBlocked = preferences.getBoolean(RUNTIME_GPU_BLOCKED_KEY, false)
+        if (preferences.getString(RUNTIME_DEVICE_KEY, null) == deviceKey) {
+            OrtRuntimeChoice.parse(preferences.getString(RUNTIME_PROFILE_KEY, null))?.let { stored ->
+                val usesGpu = stored.detector.accelerator == OrtRuntimeProfile.Accelerator.WEBGPU ||
+                    stored.recognizer.accelerator == OrtRuntimeProfile.Accelerator.WEBGPU
+                if (!usesGpu) return stored
+                val unclean = preferences.getInt(RUNTIME_GPU_UNCLEAN_KEY, 0)
+                if (!gpuBlocked && unclean < GPU_UNCLEAN_LIMIT) {
+                    preferences.edit().putInt(RUNTIME_GPU_UNCLEAN_KEY, unclean + 1).commit()
+                    return stored
+                }
+                DiagnosticHub.record("PPOCR_RUNTIME_GPU_RETIRED", mapOf("uncleanStarts" to unclean))
+                preferences.edit().putBoolean(RUNTIME_GPU_BLOCKED_KEY, true).putInt(RUNTIME_GPU_UNCLEAN_KEY, 0).commit()
+                gpuBlocked = true
+            }
+        }
+        val fast = fastCoreIds
+        val candidates = OrtRuntimeProfile.candidates(cores, fast?.size, legacy.threads,
+            pinnable = fast != null, gpu = !gpuBlocked)
+        val detector = BundledOcrModels.read(context, BundledOcrModels.DETECTION)
+        val recognizer = BundledOcrModels.read(context, BundledOcrModels.ARABIC_RECOGNITION)
         val side = BENCHMARK_SIDE
-        val input = FloatArray(3 * side * side) { index -> ((index * 2_654_435_761L) % 1000).toFloat() / 1000f - .5f }
-        val shape = longArrayOf(1, 3, side.toLong(), side.toLong())
-        val timings = linkedMapOf<OrtRuntimeProfile, Double>()
-        val started = SystemClock.elapsedRealtimeNanos()
-        for (candidate in candidates) {
-            timings[candidate] = runCatching {
-                sessionOptions(candidate).use { options ->
-                    environment.createSession(model, options).use { session ->
+        val detectorInput = FloatArray(3 * side * side) { index -> ((index * 2_654_435_761L) % 1000).toFloat() / 1000f - .5f }
+        val detectorShape = longArrayOf(1, 3, side.toLong(), side.toLong())
+        val lineWidth = BENCHMARK_LINE_WIDTH
+        val lines = BENCHMARK_LINES
+        val recognizerInput = FloatArray(lines * 3 * RECOGNITION_HEIGHT * lineWidth) { index -> ((index * 2_246_822_519L) % 1000).toFloat() / 1000f - .5f }
+        val recognizerShape = longArrayOf(lines.toLong(), 3, RECOGNITION_HEIGHT.toLong(), lineWidth.toLong())
+        fun time(model: ByteArray, candidate: OrtRuntimeProfile, input: FloatArray, shape: LongArray): Double =
+            sessionOptions(candidate).use { options ->
+                environment.createSession(model, options).use { session ->
+                    runTensor(environment, session, input, shape) { _, _ -> }
+                    (0 until BENCHMARK_RUNS).minOf {
+                        val runStarted = SystemClock.elapsedRealtimeNanos()
                         runTensor(environment, session, input, shape) { _, _ -> }
-                        (0 until BENCHMARK_RUNS).minOf {
-                            val runStarted = SystemClock.elapsedRealtimeNanos()
-                            runTensor(environment, session, input, shape) { _, _ -> }
-                            (SystemClock.elapsedRealtimeNanos() - runStarted) / 1_000_000.0
-                        }
+                        (SystemClock.elapsedRealtimeNanos() - runStarted) / 1_000_000.0
                     }
                 }
-            }.getOrDefault(Double.NaN)
+            }
+        val detectorTimings = linkedMapOf<OrtRuntimeProfile, Double>()
+        val recognizerTimings = linkedMapOf<OrtRuntimeProfile, Double>()
+        val failures = mutableMapOf<String, String>()
+        val started = SystemClock.elapsedRealtimeNanos()
+        for (candidate in candidates) {
+            preferences.edit().putString(RUNTIME_RUNNING_KEY, candidate.key).commit()
+            detectorTimings[candidate] = runCatching { time(detector, candidate, detectorInput, detectorShape) }
+                .onFailure { failures[candidate.key] = it::class.simpleName ?: "failed" }.getOrDefault(Double.NaN)
+            recognizerTimings[candidate] = if (detectorTimings[candidate]?.isFinite() != true) Double.NaN
+                else runCatching { time(recognizer, candidate, recognizerInput, recognizerShape) }
+                    .onFailure { failures[candidate.key] = it::class.simpleName ?: "failed" }.getOrDefault(Double.NaN)
+            preferences.edit().remove(RUNTIME_RUNNING_KEY).commit()
         }
-        val chosen = OrtRuntimeProfile.fastest(timings) ?: legacy
-        preferences.edit().putString(RUNTIME_DEVICE_KEY, deviceKey).putString(RUNTIME_PROFILE_KEY, chosen.key).apply()
+        val chosen = OrtRuntimeChoice(
+            detector = OrtRuntimeProfile.fastest(detectorTimings) ?: legacy,
+            recognizer = OrtRuntimeProfile.fastest(recognizerTimings) ?: legacy,
+        )
+        preferences.edit().putString(RUNTIME_DEVICE_KEY, deviceKey).putString(RUNTIME_PROFILE_KEY, chosen.key)
+            .putInt(RUNTIME_GPU_UNCLEAN_KEY, 0).commit()
+        fun describe(timings: Map<OrtRuntimeProfile, Double>) =
+            timings.entries.joinToString(", ") { (profile, ms) -> "${profile.key}=${"%.1f".format(ms)}" }
         DiagnosticHub.record("PPOCR_RUNTIME_BENCHMARK", mapOf(
             "cores" to cores,
-            "fastCores" to fastCores,
+            "fastCores" to fast?.joinToString(","),
             "benchmarkSide" to side,
-            "timingsMs" to timings.entries.joinToString(", ") { (profile, ms) -> "${profile.key}=${"%.1f".format(ms)}" },
+            "timingsMs" to describe(detectorTimings),
+            "recognizerTimingsMs" to describe(recognizerTimings),
+            "failures" to failures.entries.joinToString(", ") { "${it.key}=${it.value}" },
+            "gpuOffered" to !gpuBlocked,
             "chosen" to chosen.key,
             "legacy" to legacy.key,
-            "speedupOverLegacy" to timings[legacy]?.let { legacyMs -> timings[chosen]?.let { legacyMs / it } },
+            "speedupOverLegacy" to detectorTimings[legacy]?.let { legacyMs -> detectorTimings[chosen.detector]?.let { legacyMs / it } },
+            "recognizerSpeedupOverLegacy" to recognizerTimings[legacy]?.let { legacyMs -> recognizerTimings[chosen.recognizer]?.let { legacyMs / it } },
             "durationMs" to (SystemClock.elapsedRealtimeNanos() - started) / 1_000_000.0,
         ) + CpuPlacement.snapshot())
         return chosen
+    }
+
+    /** Counts a finished read; once a GPU set-up has proven itself, its start counter is cleared. */
+    private fun readCompleted() {
+        val choice = activeChoice ?: return
+        if (choice.detector.accelerator != OrtRuntimeProfile.Accelerator.WEBGPU &&
+            choice.recognizer.accelerator != OrtRuntimeProfile.Accelerator.WEBGPU) return
+        if (++cleanReads == GPU_PROVEN_READS) {
+            context.getSharedPreferences(RUNTIME_PREFERENCES, Context.MODE_PRIVATE).edit().putInt(RUNTIME_GPU_UNCLEAN_KEY, 0).apply()
+        }
     }
 
     companion object {
@@ -932,6 +1054,16 @@ class PaddleOcrEngine(
 
         /** Most crops recognized in one batch after a page's first line. */
         const val RECOGNITION_BATCH = 6
+        private const val WIDTH_QUANTUM = 64
+
+        /**
+         * Widest line crop the live reader recognizes. A book line is 25 to 40 characters, which at
+         * the recognizer's 48-pixel height is 1200 to 1900 pixels; capped at 960 it was squeezed
+         * sideways by up to half before the recognizer saw it.
+         */
+        const val LIVE_RECOGNITION_MAX_WIDTH = 1440
+        private const val UNREADABLE_LINE_WIDTH = 6
+        private const val LEGIBLE_CONFIDENCE = 0.74f
 
         /** A batch's widest crop may be at most this many times its narrowest, after padding. */
         const val MAX_BATCH_WIDTH_RATIO = 2.5f
@@ -940,6 +1072,15 @@ class PaddleOcrEngine(
         private const val RUNTIME_PROFILE_KEY = "profile"
         private const val BENCHMARK_SIDE = 416
         private const val BENCHMARK_RUNS = 2
+        private const val BENCHMARK_LINES = 4
+        private const val BENCHMARK_LINE_WIDTH = 480
+        /** Raised when the candidates change, so every device measures again. */
+        private const val BENCHMARK_REVISION = 2
+        private const val RUNTIME_RUNNING_KEY = "running"
+        private const val RUNTIME_GPU_BLOCKED_KEY = "gpu_blocked"
+        private const val RUNTIME_GPU_UNCLEAN_KEY = "gpu_unclean_starts"
+        private const val GPU_UNCLEAN_LIMIT = 3
+        private const val GPU_PROVEN_READS = 20
 
         /**
          * Most crops one frame may be recognised into.
@@ -970,4 +1111,8 @@ class PaddleOcrEngine(
     }
 }
 
-data class PaddleOcrResult(val text: String, val confidence: Float, val lineCount: Int, val detectedBoxCount: Int = lineCount)
+data class PaddleOcrResult(
+    val text: String, val confidence: Float, val lineCount: Int, val detectedBoxCount: Int = lineCount,
+    /** Line-shaped units nothing legible was read from; the live reader reports them, never fills them. */
+    val unreadableLines: Int = 0,
+)

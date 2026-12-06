@@ -71,4 +71,15 @@ class Build79VoiceTest {
         assertEquals(8, voice.next()!!.lines().size)
     }
 
+
+    @Test fun theEndOfTextIsAnnouncedOncePerPage() {
+        val page = LiveReadingPage()
+        page.observe(listOf("الفصل الأول"), 0)
+        page.endAnnounced = true
+        page.observe(listOf("الفصل الأول"), 500)
+        assertTrue(page.endAnnounced)
+        page.markHeard(listOf(TextGroundingGate.literalTokens("الفصل الأول")))
+        assertEquals(LiveReadingPage.Decision.NEW_PAGE, page.observe(listOf("الفصل الثاني"), 1_000))
+        assertFalse(page.endAnnounced)
+    }
 }

@@ -142,11 +142,12 @@ object OcrImagePreprocessor {
     /** Several recognition tensors of one height, right-padded with zeros to a common width. */
     class Batch(val data: FloatArray, val count: Int, val width: Int, val height: Int, val widths: IntArray)
 
-    fun stack(tensors: List<Tensor>, minWidth: Int = RECOGNITION_MIN_WIDTH): Batch {
+    fun stack(tensors: List<Tensor>, minWidth: Int = RECOGNITION_MIN_WIDTH, quantum: Int = 1): Batch {
         require(tensors.isNotEmpty()) { "an empty batch" }
         val height = tensors.first().height
         require(tensors.all { it.height == height }) { "a batch needs one height" }
-        val width = maxOf(minWidth, tensors.maxOf { it.width })
+        val widest = maxOf(minWidth, tensors.maxOf { it.width })
+        val width = (widest + quantum - 1) / quantum * quantum
         val plane = width * height
         val data = FloatArray(tensors.size * 3 * plane)
         tensors.forEachIndexed { index, tensor ->

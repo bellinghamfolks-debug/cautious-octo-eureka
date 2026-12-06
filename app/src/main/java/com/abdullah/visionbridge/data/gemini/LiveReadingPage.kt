@@ -41,6 +41,12 @@ internal class LiveReadingPage {
 
     val isEmpty: Boolean get() = heard.isEmpty() && seen.isEmpty()
 
+    /** Distinct lines seen on this page so far. */
+    val seenLines: Int get() = seen.size
+
+    /** Whether the end of this page has been announced; a new page starts over. */
+    var endAnnounced = false
+
     enum class Decision { SAME_PAGE, NEW_PAGE }
 
     /** The tracker reported a new target; the next legible print settles what it was. */
@@ -76,6 +82,7 @@ internal class LiveReadingPage {
             }
             heard.clear()
             seen.clear()
+            endAnnounced = false
         }
         if (pendingChange) printSinceChange = true
         pendingChange = false
@@ -121,6 +128,7 @@ internal class LiveReadingPage {
         priorHeard.clear()
         priorSeen.clear()
         revivable = false
+        endAnnounced = false
         pendingChange = false
         printSinceChange = false
     }
