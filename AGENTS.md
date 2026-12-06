@@ -40,6 +40,16 @@ The four PP-OCR models are not committed. `scripts/fetch_ocr_models.py` fetches 
 so the first build of a fresh clone needs network access. Never commit the fetched assets, and never
 relax the checksum check — it is what stops a mirror serving a model that reads plausible nonsense.
 
+`scripts/derive_npu_models.py` (run by the fetch script) derives AI-processor (NNAPI) variants of
+the detector and both recognizers: HardSigmoid, HardSwish and the 2x2 ConvTranspose are rewritten
+into exactly equivalent operators NNAPI accepts, and each result is checked against its own pinned
+checksum, produced with onnx 1.23.2 (CI installs exactly that). Without onnx the variants are
+skipped and the app runs on CPU/GPU. The app fixes their shapes when it opens them: the detector at
+the frame's own size (padding a frame changes the detection), the recognizers at padded widths.
+Never enable NNAPI FP16 — it changed the detector's text mask on field frames. Any runtime set-up,
+accelerated or not, is used only after it reproduces the CPU reference on drawn text
+(`BenchmarkInputs`).
+
 Pure logic is covered by `testDebugUnitTest`, which runs on a workstation. Anything that depends on
 ONNX Runtime actually executing — model loading, arm64, XNNPACK, memory, end-to-end accuracy — is
 covered by `app/src/androidTest/.../PaddleOcrOnDeviceTest.kt`, which needs a real device. The

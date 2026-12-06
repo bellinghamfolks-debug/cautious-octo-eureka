@@ -40,6 +40,10 @@ jobs:
           log-accepted-android-sdk-licenses: false
       - name: Install Android SDK
         run: sdkmanager "platforms;android-36" "build-tools;36.0.0"
+      # The AI-processor model variants are derived from the verified models at build time and
+      # checked against their own pinned checksums; the checksums were produced with this version.
+      - name: Install the model derivation tool
+        run: python3 -m pip install --user --quiet --break-system-packages onnx==1.23.2
       - name: Validate measurement harness
         run: python3 -m unittest discover -s scripts/tests -v
       - name: Required project gate
@@ -86,6 +90,10 @@ jobs:
           log-accepted-android-sdk-licenses: false
       - name: Install Android SDK
         run: sdkmanager "platforms;android-36" "build-tools;36.0.0"
+      # The AI-processor model variants are derived from the verified models at build time and
+      # checked against their own pinned checksums; the checksums were produced with this version.
+      - name: Install the model derivation tool
+        run: python3 -m pip install --user --quiet --break-system-packages onnx==1.23.2
       # Without this the runner signs with its own freshly generated debug keystore, so every
       # candidate carries a different certificate and Android refuses to install one over the
       # last. The secret is optional so a fork still builds; when it is missing the build says
@@ -256,6 +264,10 @@ jobs:
 
       - name: Install Android SDK and full emulator image
         run: sdkmanager "platforms;android-36" "build-tools;36.0.0" "emulator" "system-images;android-30;google_apis;x86_64"
+      # The AI-processor model variants are derived from the verified models at build time and
+      # checked against their own pinned checksums; the checksums were produced with this version.
+      - name: Install the model derivation tool
+        run: python3 -m pip install --user --quiet --break-system-packages onnx==1.23.2
 
       - name: Grant access to KVM
         run: |

@@ -29,6 +29,21 @@ object BundledOcrModels {
 
     val ALL = listOf(DETECTION, ARABIC_RECOGNITION, ENGLISH_RECOGNITION, ORIENTATION)
 
+    /**
+     * The AI-processor variants, derived at build time from the three models above by
+     * `scripts/derive_npu_models.py` and pinned by checksum. Optional: a build without the onnx
+     * package has none, and the reader then runs on the CPU or GPU.
+     */
+    const val DETECTION_NPU = "ppocr-det-npu.onnx"
+    const val ARABIC_RECOGNITION_NPU = "ppocr-rec-ar-npu.onnx"
+    const val ENGLISH_RECOGNITION_NPU = "ppocr-rec-en-npu.onnx"
+    val NPU = listOf(DETECTION_NPU, ARABIC_RECOGNITION_NPU, ENGLISH_RECOGNITION_NPU)
+
+    fun npuPresent(context: Context): Boolean = runCatching {
+        val packaged = context.assets.list(ASSET_DIRECTORY)?.toSet().orEmpty()
+        NPU.all { it in packaged }
+    }.getOrDefault(false)
+
     /** Reads one packaged model into memory. ONNX Runtime takes the bytes directly. */
     fun read(context: Context, name: String): ByteArray =
         context.assets.open("$ASSET_DIRECTORY/$name").use { it.readBytes() }

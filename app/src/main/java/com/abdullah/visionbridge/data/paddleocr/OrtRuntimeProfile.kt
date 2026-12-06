@@ -16,14 +16,22 @@ import java.io.File
  *    to the performance cores ([pinned]) keeps them there when the system allows it.
  *  - **The GPU.** The onnxruntime-android library ships the WebGPU execution provider (Dawn over
  *    Vulkan), which runs the whole convolution stack on the GPU and accepts the variable input
- *    sizes a camera frame and a line of text produce. NNAPI, the other accelerator in the library,
- *    needs fixed input shapes and could take almost none of these models.
+ *    sizes a camera frame and a line of text produce.
+ *  - **The AI processor (APU).** NNAPI needs fixed shapes and has no HardSigmoid, HardSwish or
+ *    ConvTranspose. Build-time variants of the models rewrite those exactly
+ *    (`scripts/derive_npu_models.py`), and the app fixes the shapes when it opens them: the
+ *    detector at the frame's own size — padding a frame changed the detection, because the model's
+ *    attention layers average over the whole image — and the recognizers at a few padded widths,
+ *    which read 140 of 140 field crops identically. Full precision only: FP16 moved thousands of
+ *    pixels of the detector's text mask on the field frames.
  *
  * Which wins depends on the chip and on what else is running, so the app times each one once and
  * keeps the fastest — separately for the detector and for the recognizers, whose workloads differ.
  */
 data class OrtRuntimeProfile(val accelerator: Accelerator, val threads: Int, val pinned: Boolean = false) {
-    enum class Accelerator(val id: String) { CPU("cpu"), XNNPACK("xnnpack"), WEBGPU("webgpu") }
+    enum class Accelerator(val id: String, val offloaded: Boolean = false) {
+        CPU("cpu"), XNNPACK("xnnpack"), WEBGPU("webgpu", offloaded = true), NNAPI("nnapi", offloaded = true)
+    }
 
     val key: String get() = "${accelerator.id}:$threads" + if (pinned) ":pinned" else ""
 
@@ -80,6 +88,7 @@ data class OrtRuntimeProfile(val accelerator: Accelerator, val threads: Int, val
             legacyThreads: Int,
             pinnable: Boolean = false,
             gpu: Boolean = false,
+            npu: Boolean = false,
         ): List<OrtRuntimeProfile> {
             val fast = (fastCores ?: (cores - 1)).coerceIn(2, 4)
             return buildList {
@@ -88,6 +97,7 @@ data class OrtRuntimeProfile(val accelerator: Accelerator, val threads: Int, val
                 add(OrtRuntimeProfile(Accelerator.CPU, fast))
                 if (pinnable && fastCores != null && fastCores < cores) add(OrtRuntimeProfile(Accelerator.CPU, fast, pinned = true))
                 if (gpu) add(OrtRuntimeProfile(Accelerator.WEBGPU, fast))
+                if (npu) add(OrtRuntimeProfile(Accelerator.NNAPI, fast))
             }.distinct()
         }
 

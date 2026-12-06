@@ -11,6 +11,7 @@ val fetchOcrModels by tasks.registering(Exec::class) {
     workingDir = rootDir
     commandLine("python3", "scripts/fetch_ocr_models.py")
     inputs.file(rootProject.file("scripts/fetch_ocr_models.py"))
+    inputs.file(rootProject.file("scripts/derive_npu_models.py"))
     outputs.dir(layout.projectDirectory.dir("src/main/assets/ppocr"))
 }
 
@@ -40,7 +41,7 @@ android {
         applicationId = "com.abdullah.visionbridge"
         minSdk = 26
         targetSdk = 36
-        versionCode = 81
+        versionCode = 82
         versionName = "3.18.7"
 
         ndk {
@@ -62,7 +63,7 @@ android {
         create("validation") {
             initWith(getByName("debug"))
             applicationIdSuffix = ".stable"
-            versionNameSuffix = "-stable-signing-test12"
+            versionNameSuffix = "-stable-signing-test13"
             // Prefer the stable key. The debug keystore is generated per machine, and on a CI
             // runner that means a new key for every build: Android then refuses to install one
             // candidate over the previous one, and the only way forward is to uninstall and lose

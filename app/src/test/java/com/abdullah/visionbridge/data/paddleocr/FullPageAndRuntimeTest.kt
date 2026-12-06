@@ -30,7 +30,7 @@ class FullPageAndRuntimeTest {
         assertEquals(OrtRuntimeChoice(OrtRuntimeProfile(Accelerator.CPU, 4), OrtRuntimeProfile(Accelerator.CPU, 4)),
             OrtRuntimeChoice.parse("cpu:4"))
         assertNull(OrtRuntimeChoice.parse("cpu:4:fast"))
-        assertNull(OrtRuntimeChoice.parse("nnapi:4|cpu:4"))
+        assertNull(OrtRuntimeChoice.parse("tpu:4|cpu:4"))
     }
 
     @Test fun candidatesOfferTheGpuAndPinningOnlyWhenTheyCanHelp() {
@@ -46,5 +46,24 @@ class FullPageAndRuntimeTest {
         assertEquals(listOf(4, 5, 6, 7), OrtRuntimeProfile.fastCores(khz))
         // Three threads after the calling one, each allowed on processors 5 to 8 (one-based).
         assertEquals("5,6,7,8;5,6,7,8;5,6,7,8", OrtRuntimeProfile.affinities(4, listOf(4, 5, 6, 7)))
+    }
+
+    @Test fun theAiProcessorIsACandidateOnlyWhenItsModelsArePackaged() {
+        assertTrue(OrtRuntimeProfile(Accelerator.NNAPI, 4) in OrtRuntimeProfile.candidates(8, 4, 6, npu = true))
+        assertTrue(OrtRuntimeProfile.candidates(8, 4, 6, npu = false).none { it.accelerator == Accelerator.NNAPI })
+        assertEquals(OrtRuntimeProfile(Accelerator.NNAPI, 4), OrtRuntimeProfile.parse("nnapi:4"))
+        assertTrue(Accelerator.NNAPI.offloaded && Accelerator.WEBGPU.offloaded && !Accelerator.CPU.offloaded)
+    }
+
+    @Test fun aCandidateThatReadsDifferentlyIsRejected() {
+        val reference = FloatArray(4000) { if (it % 7 == 0) .9f else .01f }
+        assertTrue(BenchmarkInputs.sameMask(reference, reference.copyOf()))
+        // Two hundred pixels of text lost out of four thousand: a different detection.
+        val lost = reference.copyOf().also { values -> for (i in 0 until 1400 step 7) values[i] = .01f }
+        assertTrue(!BenchmarkInputs.sameMask(reference, lost))
+        // Steps of three classes; one step picking another character is a different reading.
+        val steps = floatArrayOf(.1f, .8f, .1f, .7f, .2f, .1f)
+        assertTrue(BenchmarkInputs.sameCharacters(steps, floatArrayOf(.2f, .7f, .1f, .6f, .3f, .1f), 3))
+        assertTrue(!BenchmarkInputs.sameCharacters(steps, floatArrayOf(.1f, .8f, .1f, .2f, .7f, .1f), 3))
     }
 }
