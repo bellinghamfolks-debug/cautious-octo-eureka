@@ -1,0 +1,32 @@
+name: Publish VisionBridge 3.18.7 build 82 candidate
+on:
+  push:
+    branches: [codex/visionbridge-sight-companion]
+    paths: [.github/workflows/publish-visionbridge-3.18.7-build82.yml]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify and publish the signed APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api repos/${{ github.repository }}/actions/artifacts/15972595958/zip > candidate.zip
+          echo '4da15f757582f24087a6412f710312270642fa728d5a8bab1d3f1f8803fd848e  candidate.zip' | sha256sum --check -
+          unzip -q candidate.zip -d candidate
+          cat candidate/candidate-info.txt
+          grep -Fx 'commit=48bb23d' candidate/candidate-info.txt >/dev/null || grep -F 'commit=48bb23d' candidate/candidate-info.txt
+          grep -Fx 'signingCertificateSha256=5d3b5d7f4843534bfd537b9d4c0e3234e7a67cfb79ef1c8b4ae40c0c50369dfb' candidate/candidate-info.txt
+          grep -Fx 'stableSigningKey=yes' candidate/candidate-info.txt
+          mv candidate/VisionBridge-3.18.7-stable-signing-test13-arm64.apk VisionBridge-3.18.7-build82.apk
+          sha256sum VisionBridge-3.18.7-build82.apk
+          commit=$(sed -n 's/^commit=//p' candidate/candidate-info.txt)
+          gh release create v3.18.7-build82 VisionBridge-3.18.7-build82.apk --repo ${{ github.repository }} \
+            --target "$commit" --prerelease --latest=false \
+            --title 'VisionBridge 3.18.7 Build 82 — AI processor, GPU, full-page reading (test candidate)' \
+            --notes 'Signed ARM64 test candidate (stable key, installs over earlier builds). Detector and recognizers on the AI processor through NNAPI with exact model rewrites, GPU and pinned performance cores, each accepted only after reproducing the CPU reference on drawn text. Full-page reading, end-of-text announcement, unrestricted-running settings, keep-screen-on overlay. Lint, 547 unit tests, assemble and 36 emulator tests passed. Not yet verified on a physical phone.'
