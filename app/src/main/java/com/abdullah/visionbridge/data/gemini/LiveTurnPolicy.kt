@@ -133,6 +133,34 @@ object LiveTurnPolicy {
 
     // endregion
 
+    // region how much the session remembers
+
+    /**
+     * When the server trims a session's history, and what it trims it to.
+     *
+     * Small, because neither mode reads its answers out of memory any more. Reading is handed the
+     * words the user last heard as text (see [CloudReading]); describing is handed its previous
+     * description of the view as text (see SceneInstruction). Old images and old speech in the
+     * context only cost money and invite the model to recite them: in the build-85 bundle a receipt
+     * read at 161 s was "continued" over a bare room at 197 s.
+     *
+     * A Live session's history may be processed again on each turn, so the window bounds the cost
+     * of every turn as well. Build 85 trimmed at 32k tokens down to 12k; this keeps about a quarter
+     * of that. The trigger still holds a whole turn: one image is about 1.1k tokens and three
+     * minutes of a page read aloud about 4.5k.
+     */
+    fun compressionTriggerTokens(mode: AnalysisMode): Int = when (mode) {
+        AnalysisMode.TEXT_READING -> 10_000
+        AnalysisMode.SCENE_DESCRIPTION -> 8_000
+    }
+
+    fun compressionTargetTokens(mode: AnalysisMode): Int = when (mode) {
+        AnalysisMode.TEXT_READING -> 3_000
+        AnalysisMode.SCENE_DESCRIPTION -> 3_000
+    }
+
+    // endregion
+
     // region who speaks
 
     /** Both cloud modes play the model's own voice; in reading it reads the print aloud itself. */

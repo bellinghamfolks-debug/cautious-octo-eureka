@@ -150,3 +150,16 @@ class NumberCheckTest {
         assertNull(NumberCheck.warning(emptyList()))
     }
 }
+
+class SessionMemoryTest {
+    @Test fun bothCloudModesKeepASmallHistoryThatStillHoldsATurn() {
+        for (mode in com.abdullah.visionbridge.domain.model.AnalysisMode.values()) {
+            val trigger = LiveTurnPolicy.compressionTriggerTokens(mode)
+            val target = LiveTurnPolicy.compressionTargetTokens(mode)
+            assertTrue(trigger <= 10_000)
+            assertTrue(target < trigger)
+            // An image (about 1.1k tokens) and three minutes of speech (about 4.5k) fit in one turn.
+            assertTrue(trigger >= 1_100 + 4_500)
+        }
+    }
+}

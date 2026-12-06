@@ -1685,8 +1685,8 @@ class GeminiLiveTransport(
             .put(
                 "contextWindowCompression",
                 JSONObject()
-                    .put("triggerTokens", COMPRESSION_TRIGGER_TOKENS)
-                    .put("slidingWindow", JSONObject().put("targetTokens", COMPRESSION_TARGET_TOKENS)),
+                    .put("triggerTokens", LiveTurnPolicy.compressionTriggerTokens(mode))
+                    .put("slidingWindow", JSONObject().put("targetTokens", LiveTurnPolicy.compressionTargetTokens(mode))),
             )
             // Must be present or the server never sends a resumption update at all.
             .put("sessionResumption", resumption)
@@ -1768,8 +1768,6 @@ class GeminiLiveTransport(
          * ceiling truncates the page — build 48 lost every scene response to exactly that.
          */
         private const val MAX_OUTPUT_TOKENS = 8192
-        private const val COMPRESSION_TRIGGER_TOKENS = 32_000
-        private const val COMPRESSION_TARGET_TOKENS = 12_000
 
         private const val LIVE_ENDPOINT =
             "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"

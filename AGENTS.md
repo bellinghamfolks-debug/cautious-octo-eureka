@@ -76,6 +76,8 @@ assert on-device behaviour from unit tests alone.
   read again. A slow pan with the page still in frame never cuts a reading, and the model's
   `interrupted > turnComplete` pair after a superseded turn is consumed whole. A reply that loops
   ("200 200 200 200") stops being played. Continuation is never offered after an empty view.
+  Session history is kept small (`LiveTurnPolicy.compressionTriggerTokens`): neither cloud mode reads
+  from memory, history may be billed again every turn, and old pages in it invite recitation.
 - `data/gemini/NumberCheck.kt`: the phone reads the same pixels in the background only to check the
   numbers the model reported through `report_visible_text`. It warns, with the system voice, after
   the reading, and only when it is sure (confident line, print ≥ 18 px). It never speaks the page.
