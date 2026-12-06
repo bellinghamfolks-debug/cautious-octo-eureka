@@ -66,6 +66,7 @@ class MediaProjectionService : Service() {
     private val frameSequence = AtomicLong(0L)
     private val frameChangeDetector = FrameChangeDetector()
     private val cameraViewport = SharedCameraViewport()
+    private val sceneSharpness = SharpFrameGate()
 
     /**
      * One tracker per mode, because a scene and a page tolerate very different amounts of residual
@@ -486,7 +487,7 @@ class MediaProjectionService : Service() {
                     }
                 }
             }
-        }, terminal = { reason ->
+        }, readText = { image -> container.exactLines(image) }, terminal = { reason ->
             Handler(mainLooper).post {
                 if (companionSession === session) {
                     releaseProjection(true, "companion_unavailable")
@@ -784,6 +785,16 @@ class MediaProjectionService : Service() {
             if (cloudDeparture.searching || smartDecision?.reason == "awaiting_target_consensus") {
                 view.recycle()
                 return
+            }
+
+            if (scene) {
+                if (smartDecision?.targetChanged == true) sceneSharpness.reset()
+                val sharpness = SharpFrameGate.sharpness(view)
+                if (!sceneSharpness.admit(sharpness, SystemClock.elapsedRealtime())) {
+                    recordDroppedFrame(view, trace, "blurred_waiting_for_sharper", mapOf("sharpness" to sharpness))
+                    view.recycle()
+                    return
+                }
             }
 
             DiagnosticHub.record(
@@ -1271,6 +1282,9 @@ class MediaProjectionService : Service() {
      */
     @Suppress("DEPRECATION")
     private fun holdScreenOn() {
+        // The keep-screen-on window serves every mode: the companion stopped with the screen just
+        // as reading did, because it had been left out of the hold below along with the wake lock.
+        keepScreenWindow()
         if (companionCapture || screenHold?.isHeld == true) return
         val power = getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager ?: return
         screenHold = runCatching {
@@ -1295,6 +1309,9 @@ class MediaProjectionService : Service() {
                 .onSuccess { screenStateReceiver = receiver }
         }
         DiagnosticHub.record("SCREEN_HOLD_ACQUIRED", mapOf("held" to (screenHold?.isHeld == true)))
+    }
+
+    private fun keepScreenWindow() {
         ScreenKeeper.hold(this) { method ->
             if (method == ScreenKeeper.Method.UNAVAILABLE && !screenKeeperAdviceGiven) {
                 screenKeeperAdviceGiven = true

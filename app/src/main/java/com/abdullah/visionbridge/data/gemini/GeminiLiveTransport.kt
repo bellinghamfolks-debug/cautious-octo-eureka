@@ -21,6 +21,7 @@ import com.abdullah.visionbridge.domain.model.SceneDescriptionStyle
 import com.abdullah.visionbridge.domain.repository.ApiKeyStore
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -162,6 +163,14 @@ class GeminiLiveTransport(
     private val page = LiveReadingPage()
     private val queuedCues = linkedMapOf<String, List<List<String>>>()
     private var opticalJob: Job? = null
+
+    /** The last description of the current view, so the next one says only what is new. */
+    private data class SceneMemory(val generation: Long, val text: String, val atMs: Long)
+    @Volatile private var lastScene: SceneMemory? = null
+    /** Print the on-device reader found in the current view, for describing it exactly. */
+    @Volatile private var sceneLines: Pair<Long, List<String>>? = null
+    private var sceneTextJob: Deferred<List<String>>? = null
+    private var sceneTextStartedAt = 0L
     /** The last page read finished inside its time budget, so nothing on it is left unread. */
     @Volatile private var lastReadingExhausted = true
     private var pacingJob: Job? = null
@@ -290,6 +299,7 @@ class GeminiLiveTransport(
         return@withLock coroutineScope {
             val connection = async(Dispatchers.IO) { ensureConnected(apiKey, settings.mode) }
             val encodedTask = async(Dispatchers.Default) { encoder.encode(bitmap, settings) }
+            val sceneText = if (settings.mode == AnalysisMode.SCENE_DESCRIPTION) sceneTextFor(bitmap, expectedGeneration) else null
             val connected = connection.await()
             val encoded = encodedTask.await()
 
@@ -331,6 +341,10 @@ class GeminiLiveTransport(
                 promptVersion = PROMPT_VERSION,
                 sessionId = transportSessionId,
             )
+            // Prepared before any lock: it may wait briefly for the device's read of the print.
+            val instruction = if (settings.mode == AnalysisMode.SCENE_DESCRIPTION) {
+                sceneInstruction(settings, expectedGeneration, sceneText)
+            } else instructionFor(settings)
             val submittedAt = SystemClock.elapsedRealtimeNanos()
             val bound = capture.copy(submittedAtNanos = submittedAt, imageHash = encoded.imageHash)
 
@@ -389,7 +403,7 @@ class GeminiLiveTransport(
                 val base64Ms = (SystemClock.elapsedRealtimeNanos() - base64Started) / 1_000_000.0
 
                 val turnSent = imageBase64 == null ||
-                    currentSocket.send(LiveFrameMessages.turn(instructionFor(settings), imageBase64))
+                    currentSocket.send(LiveFrameMessages.turn(instruction, imageBase64))
                 if (!turnSent) {
                     DiagnosticHub.record(
                         "LIVE_FRAME_RETRY",
@@ -442,6 +456,58 @@ class GeminiLiveTransport(
                 true
             }
         }
+    }
+
+    /**
+     * Reads the print in a description frame on the device, in parallel with encoding and sending.
+     * One read at a time, at most every [SCENE_TEXT_INTERVAL_MS] for the same view, on a copy of the
+     * frame because the caller recycles it. Its lines also serve the next frames of the same view.
+     */
+    private fun sceneTextFor(bitmap: Bitmap, generation: Long): Deferred<List<String>>? {
+        val now = SystemClock.elapsedRealtime()
+        val running = sceneTextJob
+        if (running?.isActive == true) return null
+        if (sceneLines?.first == generation && now - sceneTextStartedAt < SCENE_TEXT_INTERVAL_MS) return null
+        val copy = runCatching { bitmap.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull() ?: return null
+        sceneTextStartedAt = now
+        return watchdogScope.async(Dispatchers.Default) {
+            try {
+                val evidence = opticalEvidence(copy) {}
+                TextGroundingGate.liveReading(evidence).lines().map(String::trim).filter(String::isNotEmpty)
+                    .also { lines -> sceneLines = generation to lines }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                emptyList()
+            } finally {
+                copy.recycle()
+            }
+        }.also { sceneTextJob = it }
+    }
+
+    /** The description request for [generation]: new or changed only, with the view's exact print. */
+    private suspend fun sceneInstruction(settings: AppSettings, generation: Long, reading: Deferred<List<String>>?): String {
+        val fresh = reading?.let { withTimeoutOrNull(SCENE_TEXT_WAIT_MS) { it.await() } }
+        val lines = fresh ?: sceneLines?.takeIf { it.first == generation }?.second.orEmpty()
+        val now = SystemClock.elapsedRealtime()
+        val previous = lastScene?.takeIf { it.generation == generation && now - it.atMs < SCENE_MEMORY_MS }?.text
+        DiagnosticHub.record("LIVE_SCENE_CONTEXT", mapOf(
+            "visualGeneration" to generation, "onlyWhatIsNew" to (previous != null),
+            "groundedLines" to lines.size, "groundedFromThisFrame" to (fresh != null)))
+        return SceneInstruction.build(settings.sceneDescriptionStyle, previous, lines)
+    }
+
+    /** Keeps what was said about this view; "same scene" adds nothing, a new view starts over. */
+    private fun rememberScene(turn: AnalysisTurn, said: String) {
+        val text = said.trim()
+        if (text.isEmpty()) return
+        val current = lastScene?.takeIf { it.generation == turn.visualGeneration }
+        val merged = when {
+            current == null -> text
+            text.contains("نفس المشهد") && text.length < 30 -> current.text
+            else -> "${current.text} $text".takeLast(SceneInstruction.MAX_PREVIOUS_CHARACTERS)
+        }
+        lastScene = SceneMemory(turn.visualGeneration, merged, SystemClock.elapsedRealtime())
     }
 
     private fun dropIfSuperseded(ticket: Long, trace: DiagnosticTrace, stage: String): Boolean {
@@ -1366,6 +1432,7 @@ class GeminiLiveTransport(
         }
         val voice = reading
         if (voice == null) {
+            if (activeMode == AnalysisMode.SCENE_DESCRIPTION) rememberScene(turn, transcript.toString())
             responseInFlight = false
         } else if (voice.cue == null) {
             voice.scanComplete = true
@@ -1501,15 +1568,7 @@ class GeminiLiveTransport(
                     "call it with an empty lines array.$scene"
             }
         }
-        AnalysisMode.SCENE_DESCRIPTION -> when (settings.sceneDescriptionStyle) {
-            SceneDescriptionStyle.BRIEF ->
-                "Describe the current visible scene in Arabic immediately, one short useful sentence. " +
-                    "Put hazards, obstacles or important direction changes first. Do not guess."
-            SceneDescriptionStyle.COMPREHENSIVE ->
-                "Describe the current visible scene in Arabic. Start immediately with the most " +
-                    "important visible fact, then objects, relative positions, paths and obstacles. " +
-                    "Use up to three short sentences. If one detail is unclear, describe the visible details. Do not guess identity or exact distance."
-        }
+        AnalysisMode.SCENE_DESCRIPTION -> SceneInstruction.build(settings.sceneDescriptionStyle, null, emptyList())
     }
 
     // endregion
@@ -1606,6 +1665,12 @@ class GeminiLiveTransport(
          * the read at once, so a long budget never holds stale print.
          */
         private const val OPTICAL_BUDGET_MS = 120_000L
+
+        /** A description waits at most this long for the device's read of its print. */
+        private const val SCENE_TEXT_WAIT_MS = 700L
+        private const val SCENE_TEXT_INTERVAL_MS = 4_000L
+        /** A remembered description older than this is not "the same view" any more. */
+        private const val SCENE_MEMORY_MS = 60_000L
 
         /** Pages with at least this many lines announce their end. */
         private const val PAGE_END_MIN_LINES = 8

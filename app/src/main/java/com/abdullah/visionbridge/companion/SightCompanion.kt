@@ -27,6 +27,8 @@ internal class SightCompanion(
     private val terminal: (String) -> Unit,
     private val socketFactory: WebSocket.Factory? = null,
     audioFactory: (Context, (ByteArray) -> Unit, () -> Unit) -> DuplexAudio = ::CompanionAudio,
+    /** The device's exact reader, for read_text_exactly. */
+    private val readText: (suspend (Bitmap) -> List<String>)? = null,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
@@ -34,6 +36,12 @@ internal class SightCompanion(
         .pingInterval(15, TimeUnit.SECONDS).build()
     private val prefs = CompanionPreferences(context.getSharedPreferences("sight_companion_preferences", Context.MODE_PRIVATE))
     private val memory = CompanionContext()
+    /** Sightings between sessions, sealed under a Keystore key, only when the user asked for it. */
+    private val storedSightings = com.abdullah.visionbridge.data.security.KeystoreSealedText(
+        context, "vision_bridge_companion_sightings_v1", "sight_companion_sightings")
+    private val haptics = CompanionHaptics(context) { SystemClock.elapsedRealtime() }
+    private val approach = ApproachDetector()
+    private val tone = runCatching { android.media.ToneGenerator(android.media.AudioManager.STREAM_VOICE_CALL, 85) }.getOrNull()
     private val departure = FocusDeparture()
     private val frames = CompanionFrames()
     private val tracker = VisualTargetTracker(.28, 24.0, 2, 22_000_000)
@@ -71,6 +79,9 @@ internal class SightCompanion(
     private var healthySince: Long? = null
     private var microphoneReported = false
     private var outputReported = false
+    /** A copy of the last frame sent, for read_text_exactly; replaced at most once a second. */
+    private var readableFrame: Bitmap? = null
+    private var readableFrameAt = 0L
 
     fun start() {
         scope.launch {
@@ -79,6 +90,7 @@ internal class SightCompanion(
                     if (closed) return@launch
                     audio.start()
                     DiagnosticHub.record("COMPANION_AUDIO_READY")
+                    restoreSightings()
                     memoryWindowAt = now()
                     inform("جارٍ اتصال الرفيق المبصر")
                     schedule(0)
@@ -122,6 +134,10 @@ internal class SightCompanion(
         if (luma.count { it < 9 } > luma.size * .97) { obscuredView(); return }
         val decision = tracker.evaluate(tracked)
         val changed = decision.targetChanged && decision.reason != "initial_frame"
+        if (prefs.approachAlert() && approach.observe(decision.scale, !decision.targetChanged, now())) {
+            tone?.startTone(android.media.ToneGenerator.TONE_PROP_BEEP2, 160)
+            DiagnosticHub.record("COMPANION_APPROACH_TONE")
+        }
         val owner = synchronized(this) {
             if (closed || now() - captured !in 0..CompanionFrames.MAX_FRAME_AGE_MS) return
             obscuredSince = null
@@ -167,6 +183,13 @@ internal class SightCompanion(
             if (focusUpdate) focusSentAt = now()
             if (observe) lastProbe = now()
             sentFrame = captured
+            if (readText != null) {
+                runCatching { bitmap.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()?.let { copy ->
+                    readableFrame?.recycle()
+                    readableFrame = copy
+                    readableFrameAt = captured
+                }
+            }
             if (visionState != true) {
                 visionState = true
                 waitingNotice = false
@@ -187,6 +210,7 @@ internal class SightCompanion(
         if (closed || viewSeen == null) return
         viewSeen = null
         DiagnosticHub.record("COMPANION_VIEW_MISSING")
+        haptics.signal(CompanionHaptics.Signal.WAITING_FOR_IMAGE)
         tracker.reset()
         departure.reset()
         if (sentFrame != null || resume != null) retireView()
@@ -304,6 +328,7 @@ internal class SightCompanion(
             healthySince = now()
             handshake?.cancel()
             DiagnosticHub.record("COMPANION_SETUP_COMPLETE", mapOf("model" to model, "resumed" to (resume != null)))
+            haptics.signal(CompanionHaptics.Signal.LISTENING)
             val history = if (resume == null) memory.history(now()) else ""
             val initialHistory = model == CompanionProtocol.FALLBACK && resume == null
             if (initialHistory || history.isNotBlank()) {
@@ -332,6 +357,10 @@ internal class SightCompanion(
                         DiagnosticHub.record("COMPANION_MEMORY_RECALLED", mapOf("found" to it.isNotBlank()))
                     }
                 } else null
+                if (name == "read_text_exactly") {
+                    readExactly(open, call.optString("id"))
+                    continue
+                }
                 val ok = when {
                     name == "acknowledge_view" -> {
                         val matches = focusSentAt != null && focusToken == args.optString("token")
@@ -340,13 +369,16 @@ internal class SightCompanion(
                     }
                     (focusToken != null || discardAudio || departure.searching) && name == "note_observation" -> false
                     recalled != null -> true
-                    forgetting -> { prefs.clear(); true }
-                    name == "preference" -> prefs.set(args.optString("name"), args.optString("value"))
+                    forgetting -> { prefs.clear(); storedSightings.clear(); true }
+                    name == "preference" -> prefs.set(args.optString("name"), args.optString("value")).also { set ->
+                        if (set && args.optString("name") == "memory") restoreSightings(fromSwitch = true)
+                    }
                     name == "note_observation" -> {
                         val at = sentFrame
                         val saved = at != null && now()-at in 0..4500 && memory.observe(
                             args.optString("item"), args.optString("place"), args.optString("observation"), at)
                         DiagnosticHub.record("COMPANION_MEMORY_OBSERVATION", mapOf("accepted" to saved))
+                        if (saved) persistSightings()
                         saved
                     }
                     else -> false
@@ -387,6 +419,51 @@ internal class SightCompanion(
             }
         }
         if (server.optBoolean("turnComplete")) { rememberTurn(); discardAudio = false }
+    }
+
+    /**
+     * Answers read_text_exactly with the device reader's lines of the last frame sent. The read runs
+     * on a copy, off the socket thread; an answer for a socket that has since closed is dropped.
+     */
+    private fun readExactly(open: WebSocket, id: String) {
+        val reader = readText
+        val frame = readableFrame?.takeIf { !it.isRecycled }?.let { runCatching { it.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull() }
+        val capturedAt = readableFrameAt
+        if (reader == null || frame == null) {
+            DiagnosticHub.record("COMPANION_EXACT_READ", mapOf("available" to false))
+            open.send(CompanionProtocol.textResult(id, emptyList(), -1))
+            return
+        }
+        scope.launch {
+            val started = now()
+            val lines = try { reader(frame) } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { emptyList() }
+                finally { frame.recycle() }
+            synchronized(this@SightCompanion) {
+                if (closed || socket !== open) return@launch
+                DiagnosticHub.record("COMPANION_EXACT_READ", mapOf("available" to true, "lines" to lines.size,
+                    "readMs" to now() - started))
+                open.send(CompanionProtocol.textResult(id, lines, now() - capturedAt))
+            }
+        }
+    }
+
+    /** Loads stored sightings when the user keeps them; turning the memory off deletes them. */
+    private fun restoreSightings(fromSwitch: Boolean = false) {
+        if (!prefs.remembersAcrossSessions()) {
+            memory.retentionMs = CompanionContext.SESSION_RETENTION_MS
+            storedSightings.clear()
+            return
+        }
+        memory.retentionMs = CompanionContext.WEEK_RETENTION_MS
+        if (fromSwitch) { persistSightings(); return }
+        storedSightings.read()?.let { memory.import(it, now(), System.currentTimeMillis()) }
+        DiagnosticHub.record("COMPANION_MEMORY_RESTORED")
+    }
+
+    private fun persistSightings() {
+        if (!prefs.remembersAcrossSessions()) return
+        val sealed = memory.export(now(), System.currentTimeMillis())
+        scope.launch { runCatching { storedSightings.write(sealed) } }
     }
 
     private fun append(buffer: StringBuilder, delta: String?) {
@@ -437,6 +514,7 @@ internal class SightCompanion(
         disconnect()
         attempt++
         inform("انقطع اتصال الرفيق المبصر. جارٍ إعادة الاتصال")
+        haptics.signal(CompanionHaptics.Signal.CONNECTION_LOST)
         schedule(wait)
     }
 
@@ -466,7 +544,9 @@ internal class SightCompanion(
     }
 
     private fun inform(text: String) { if (lastStatus != text) { lastStatus = text; status(text) } }
-    @Synchronized private fun fail(message: String) { if (!closed) { close(); terminal(message) } }
+    @Synchronized private fun fail(message: String) {
+        if (!closed) { haptics.signal(CompanionHaptics.Signal.STOPPED); close(); terminal(message) }
+    }
 
     @Synchronized fun close() {
         if (closed) return
@@ -475,6 +555,8 @@ internal class SightCompanion(
         disconnect()
         audio.close()
         resume = null; memory.clear(); pendingSpeech.clear()
+        readableFrame?.recycle(); readableFrame = null
+        runCatching { tone?.release() }
         inputText.clear(); outputText.clear()
         client.dispatcher.executorService.shutdown()
         client.connectionPool.evictAll()

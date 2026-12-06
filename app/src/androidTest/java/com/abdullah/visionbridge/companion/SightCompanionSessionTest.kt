@@ -295,4 +295,34 @@ class SightCompanionSessionTest {
             assertEquals(scene,out.getPixel(240-69,87-76))
         } finally { out.recycle(); source.recycle() }
     }
+
+    /** The companion asks the device for the print and quotes exactly what the device read. */
+    @Test fun readTextExactlyAnswersWithTheDeviceReadersLines() {
+        val wires = LinkedBlockingQueue<Wire>()
+        val session = SightCompanion(context, keys, {}, { error(it) },
+            socketFactory = WebSocket.Factory { r, l -> Wire(r, l).also(wires::add) },
+            audioFactory = { _, _, _ -> Mic() },
+            readText = { image -> assertTrue(image.width > 0); listOf("NIVEA", "Creme 150 ml") })
+        val frame = Bitmap.createBitmap(220, 120, Bitmap.Config.ARGB_8888).apply { eraseColor(android.graphics.Color.BLUE) }
+        try {
+            session.start()
+            val wire = requireNotNull(wires.poll(5, TimeUnit.SECONDS)).also { it.start() }
+            val setup = wire.sent.first().getJSONObject("setup").toString()
+            assertTrue(setup.contains("read_text_exactly"))
+            session.frame(frame, SystemClock.elapsedRealtime())
+            wire.message("""{"toolCall":{"functionCalls":[{"id":"t1","name":"read_text_exactly","args":{}}]}}""")
+            val deadline = SystemClock.elapsedRealtime() + 5_000
+            var response: JSONObject? = null
+            while (response == null && SystemClock.elapsedRealtime() < deadline) {
+                response = runCatching { wire.sent.toList() }.getOrDefault(emptyList()).lastOrNull { it.has("toolResponse") }
+                    ?.getJSONObject("toolResponse")?.getJSONArray("functionResponses")?.getJSONObject(0)
+                if (response == null) Thread.sleep(20)
+            }
+            val answer = requireNotNull(response).getJSONObject("response")
+            assertEquals("read_text_exactly", response.getString("name"))
+            assertEquals("NIVEA", answer.getJSONArray("lines").getString(0))
+            assertEquals("Creme 150 ml", answer.getJSONArray("lines").getString(1))
+            assertTrue(answer.getBoolean("exact"))
+        } finally { session.close(); frame.recycle() }
+    }
 }

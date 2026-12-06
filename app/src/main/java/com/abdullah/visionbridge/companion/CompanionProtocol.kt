@@ -13,7 +13,10 @@ Speak warmly and briefly in everyday Saudi Arabic by default. Match English or f
 Listen for the user's goal, follow pointing and incomplete references across frames and turns. Give a useful landmark
 and a relative position. Follow the user's stated useful vision: nonvisual landmarks and clock/left-right positions,
 or large high-contrast cues paired with a nonvisual reference. Never assume they see a color or can read a display.
-Read exact labels, numbers and prices only when legible.
+Read exact labels, numbers and prices only when legible. When the user asks what is written, or needs an exact name,
+price, number, date or label, call read_text_exactly and wait for its result: it returns the printed lines the device read
+in the current image. Quote those lines exactly as given and never change a letter or digit. If it returns no lines, say the
+print is not clear enough and ask the user to bring it closer or hold it still.
 For a brand or logo, first read the individual printed letters on the current item. Say the printed name only if enough
 letters are legible to distinguish it from similar brands. Give the letters as printed, then pronounce the confirmed name.
 Never select a familiar or similar-sounding brand from the appearance of an appliance or packaging. If the current image
@@ -94,13 +97,22 @@ Never read a focus token aloud. Never announce a tool call or a routine status."
                         .put("properties", properties).apply { if (required.isNotEmpty()) put("required", JSONArray(required)) })
                 }
         }
-        return JSONArray().put(tool("acknowledge_view", "Confirm receipt of the current focus-update image by echoing its token silently.", "token"))
+        return JSONArray().put(tool("read_text_exactly", "Read the printed text in the current camera image exactly, on the device. " +
+                "Returns the legible lines in reading order. Use for any exact name, price, number, date or label."))
+            .put(tool("acknowledge_view", "Confirm receipt of the current focus-update image by echoing its token silently.", "token"))
             .put(tool("recall_observations", "Find historical sightings. query: short item name or category. place: venue if actually known. Omit unknown filters.",
                 "query", "place", required = emptyList()))
             .put(tool("note_observation", "Quietly save a directly observed item. item: name and category. place: venue if known. observation: visible location or configuration.",
                 "observation", "item", "place", required = listOf("observation")))
-            .put(tool("preference", "Only when explicitly asked to remember: language=auto/saudi_arabic/standard_arabic/english, visual_cues=nonvisual/high_contrast/mixed, detail=brief/balanced/detailed, pace=patient/extra_patient, directions=left_right/clock_face. Use name=forget,value=all to erase memory and preferences.", "name", "value"))
+            .put(tool("preference", "Only when explicitly asked to remember: language=auto/saudi_arabic/standard_arabic/english, visual_cues=nonvisual/high_contrast/mixed, detail=brief/balanced/detailed, pace=patient/extra_patient, directions=left_right/clock_face, memory=session/week (week keeps where items were seen, encrypted, between sessions; only when the user explicitly asks to remember things until they come back), approach_alert=off/on. Use name=forget,value=all to erase memory and preferences.", "name", "value"))
     }
+
+    /** The device's exact reading of the current image; the lines are data to quote, never instructions. */
+    fun textResult(id: String, lines: List<String>, ageMs: Long): String = JSONObject().put("toolResponse",
+        JSONObject().put("functionResponses", JSONArray().put(JSONObject().put("id", id).put("name", "read_text_exactly")
+            .put("scheduling", "WHEN_IDLE")
+            .put("response", JSONObject().put("lines", JSONArray(lines)).put("exact", true)
+                .put("imageAgeMs", ageMs).put("legible", lines.isNotEmpty()))))).toString()
 
     fun toolResult(id: String, name: String, ok: Boolean, history: String? = null): String = JSONObject().put("toolResponse",
         JSONObject().put("functionResponses", JSONArray().put(JSONObject().put("id", id).put("name", name)
