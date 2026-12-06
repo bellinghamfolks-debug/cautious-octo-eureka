@@ -76,6 +76,7 @@ class LiveVoiceSessionTest {
     private fun pcmMessage(data: String) =
         """{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"$data"}}]}}}"""
     private val done = """{"serverContent":{"turnComplete":true}}"""
+    private val generated = """{"serverContent":{"generationComplete":true}}"""
     private fun words(text: String) = """{"serverContent":{"outputTranscription":{"text":${JSONObject.quote(text)}}}}"""
     private fun report() = """{"toolCall":{"functionCalls":[{"id":"fixture","name":"report_visible_text","args":{"lines":["Price 15","Free delivery"]}}]}}"""
 
@@ -133,6 +134,9 @@ class LiveVoiceSessionTest {
             wire.message(pcmMessage("AAA="))
             assertTrue(audio.packets.isEmpty())
             wire.message(pcm)
+            // A short phrase is held until the voice has generated all of it, then judged and played.
+            assertTrue(audio.packets.isEmpty())
+            wire.message(generated)
             assertEquals(1, audio.packets.size)
             assertFalse(evidence.isCompleted)
             wire.message(words("Price fifteen"))

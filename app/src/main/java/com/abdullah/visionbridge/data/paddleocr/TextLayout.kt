@@ -57,13 +57,33 @@ object TextLayout {
 
     fun readingUnits(boxes: List<TextBox>, frame: PageFrame): List<List<TextBox>> {
         if (boxes.isEmpty()) return emptyList()
-        val heights = boxes.map { it.height }.sorted()
-        val lineHeight = heights[heights.size / 2].coerceAtLeast(1)
-        return blocks(boxes, lineHeight).flatMap { block ->
-            TextLineOrdering.groupIntoLines(block).flatMap { row ->
-                TextLineOrdering.separateColumns(mergeInFrame(row, frame))
+        // A word turned away from the page — a tin held at an angle beside a printed label — is
+        // cropped along its own axis and read on its own. Grouped with the page's rows it would be
+        // merged with a neighbour and cut as one crooked strip.
+        val turned = boxes.filter { isTurned(it, frame) }
+        val aligned = boxes.filterNot { isTurned(it, frame) }
+        val units = mutableListOf<List<TextBox>>()
+        if (aligned.isNotEmpty()) {
+            val heights = aligned.map { it.height }.sorted()
+            val lineHeight = heights[heights.size / 2].coerceAtLeast(1)
+            blocks(aligned, lineHeight).forEach { block ->
+                TextLineOrdering.groupIntoLines(block).forEach { row ->
+                    units += TextLineOrdering.separateColumns(mergeInFrame(row, frame))
+                }
             }
         }
+        for (box in turned.sortedWith(compareBy<TextBox>({ it.centerY }, { it.left }))) {
+            val at = units.indexOfFirst { unit -> unit.minOf { it.top } > box.centerY }
+            units.add(if (at < 0) units.size else at, listOf(box))
+        }
+        return units
+    }
+
+    /** True when [box] is cut along an axis well away from the page's. */
+    internal fun isTurned(box: TextBox, frame: PageFrame): Boolean {
+        val base = box.baseline ?: return false
+        val axis = kotlin.math.atan2((base.y1 - base.y0).toDouble(), (base.x1 - base.x0).toDouble())
+        return kotlin.math.abs(DbPostProcessor.axialDifference(axis, frame.angle.toDouble())) > DbPostProcessor.MAX_OWN_AXIS_DEVIATION
     }
 
     internal fun blocks(boxes: List<TextBox>, lineHeight: Int, depth: Int = 0): List<List<TextBox>> {

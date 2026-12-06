@@ -34,6 +34,13 @@ internal class LiveReadingVoice {
     var generationCompleteSeen = false
     var framesAfterGenerationComplete = 0
     var framesRefused = 0
+    /**
+     * A short phrase's audio is held until the voice says it has finished generating, so a phrase
+     * the voice cut off can be asked for again before any of it is heard (see [ReadbackTruncation]).
+     */
+    var holding = false
+    val held = mutableListOf<HeldPacket>()
+    var truncated = false
     var pageDecided = false
     var firstLineAtMs = 0L
     private data class Phrase(val text: String, val lineKeys: List<List<String>>)
@@ -91,11 +98,24 @@ internal class LiveReadingVoice {
         generationCompleteSeen = false
         framesAfterGenerationComplete = 0
         framesRefused = 0
+        holding = false
+        held.clear()
+        truncated = false
     }
 
+    class HeldPacket(val epoch: Long, val bytes: ByteArray, val rate: Int)
+
     companion object {
-        const val MAX_PHRASE_LINES = 4
-        const val MAX_PHRASE_CHARACTERS = 160
+        /**
+         * Every phrase is one request, and the voice answers a request only after the previous
+         * one has finished playing: the server closes a turn when its audio would have played
+         * out, so each new phrase starts with 0.4 to 1 s of silence. In the build-79 bundle one
+         * refrigerator label took five requests and five such pauses. A phrase therefore carries
+         * as much as was recognized while the previous one played; only the first is kept short,
+         * by nature, because it goes out with the first legible line.
+         */
+        const val MAX_PHRASE_LINES = 8
+        const val MAX_PHRASE_CHARACTERS = 280
     }
 }
 

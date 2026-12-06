@@ -22,6 +22,17 @@ internal class LiveReadingPage {
     private val heard = mutableListOf<List<String>>()
     private val seen = mutableListOf<List<String>>()
 
+    /**
+     * The page set aside by the last NEW_PAGE decision, kept for the rest of that turn. The decision
+     * is made on the first legible line, which can be a line the previous turn never reached: on
+     * the chemistry page "ملخص كيمياء" decided a new page, and "Introduction to Chemistry / النقية /
+     * غاز الأوزون" was read a second time. A later line of the same turn that matches the set-aside
+     * page brings it back.
+     */
+    private val priorHeard = mutableListOf<List<String>>()
+    private val priorSeen = mutableListOf<List<String>>()
+    private var revivable = false
+
     /** True while a visual change is waiting for print to confirm or refute it. */
     var pendingChange = false
         private set
@@ -53,7 +64,16 @@ internal class LiveReadingPage {
         val returning = pendingChange && !printSinceChange && nowMs - changeAtMs >= RETURN_AFTER_MS
         val overlapping = keys.any { key -> (seen + heard).any { known -> sameLine(known, key) } }
         val decision = if (isEmpty || (overlapping && !returning)) Decision.SAME_PAGE else Decision.NEW_PAGE
+        revivable = false
+        priorHeard.clear()
+        priorSeen.clear()
         if (decision == Decision.NEW_PAGE) {
+            // Coming back after looking away is a deliberate new visit; it is never revived.
+            if (!returning) {
+                priorHeard += heard
+                priorSeen += seen
+                revivable = priorHeard.isNotEmpty() || priorSeen.isNotEmpty()
+            }
             heard.clear()
             seen.clear()
         }
@@ -64,11 +84,24 @@ internal class LiveReadingPage {
         return decision
     }
 
-    /** Records further lines of a page already classified this turn. */
-    fun see(lines: List<String>) {
-        lines.map(TextGroundingGate::literalTokens).filter { it.isNotEmpty() }
-            .forEach { key -> if (seen.none { it == key }) seen += key }
+    /**
+     * Records further lines of a page already classified this turn. Returns true when one of them
+     * belongs to the page this turn's decision set aside, which is then the page again: what was
+     * heard of it stays heard.
+     */
+    fun see(lines: List<String>): Boolean {
+        val keys = lines.map(TextGroundingGate::literalTokens).filter { it.isNotEmpty() }
+        var revived = false
+        if (revivable && keys.any { key -> (priorSeen + priorHeard).any { known -> sameLine(known, key) } }) {
+            priorHeard.forEach { key -> if (heard.none { it == key }) heard += key }
+            priorSeen.forEach { key -> if (seen.none { it == key }) seen += key }
+            revivable = false
+            revived = true
+        }
+        keys.forEach { key -> if (seen.none { it == key }) seen += key }
         while (seen.size > MAX_LINES) seen.removeAt(0)
+        while (heard.size > MAX_LINES) heard.removeAt(0)
+        return revived
     }
 
     /** True when [line] (or a re-recognition of it) has already been heard in full. */
@@ -85,6 +118,9 @@ internal class LiveReadingPage {
     fun clear() {
         heard.clear()
         seen.clear()
+        priorHeard.clear()
+        priorSeen.clear()
+        revivable = false
         pendingChange = false
         printSinceChange = false
     }

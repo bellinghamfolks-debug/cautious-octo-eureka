@@ -124,11 +124,17 @@ object DbPostProcessor {
     /** Regions that vote on the page angle must be at least this elongated. */
     private const val ANGLE_VOTE_ELONGATION = 2.2f
 
-    /** No real page is read at more than about 34 degrees; steeper regions are graphics. */
-    private const val MAX_PAGE_ANGLE = 0.6
+    /**
+     * A region whose own axis is this far from the page angle is not part of the page's lines: a
+     * label turned in the hand, a word set at an angle. It is cropped along its own axis when it is
+     * a line at all ([ANGLE_VOTE_ELONGATION]) and read as a unit of its own.
+     */
+    const val MAX_OWN_AXIS_DEVIATION = 0.26
 
-    /** A region's own axis this far from the page angle is a curve or an artefact. */
-    private const val MAX_OWN_AXIS_DEVIATION = 0.26
+    /** Regions at least this many map pixels and this round may be two lines that touch. */
+    private const val SPLIT_MIN_PIXELS = 200
+    private const val SPLIT_MAX_RADIUS = 8
+    private const val SPLIT_MIN_SHARE = 0.08f
 
     private class Region(val xs: FloatArray, val ys: FloatArray, val score: Float) {
         var angle = 0.0
@@ -206,9 +212,12 @@ object DbPostProcessor {
             if (score < BOX_SCORE_THRESHOLD) {
                 lowScore++; reject("mean_probability_below_threshold", minX, minY, width, height, score); continue
             }
-            val xs = FloatArray(count) { (pixels[it] % mapWidth + .5f) * scaleX }
-            val ys = FloatArray(count) { (pixels[it] / mapWidth + .5f) * scaleY }
-            regions += Region(xs, ys, score).also(::measureAxis)
+            for (part in splitTouchingLines(pixels.copyOf(count), mapWidth, minX, minY, width, height)) {
+                val xs = FloatArray(part.size) { (part[it] % mapWidth + .5f) * scaleX }
+                val ys = FloatArray(part.size) { (part[it] / mapWidth + .5f) * scaleY }
+                val partScore = if (part.size == count) score else (part.sumOf { probability[it].toDouble() } / part.size).toFloat()
+                regions += Region(xs, ys, partScore).also(::measureAxis)
+            }
         }
 
         val angle = pageAngle(regions)
@@ -242,10 +251,25 @@ object DbPostProcessor {
         region.elongation = (u.second - u.first) / (v.second - v.first).coerceAtLeast(1e-3f)
     }
 
-    /** Length-weighted median axis of the regions that look like lines; 0 when none do. */
+    /**
+     * Length-weighted median axis of the regions that look like lines; 0 when none do.
+     *
+     * Axes are undirected, so a line at -85 degrees and one at +88 are three degrees apart, not 173.
+     * The median is taken around the weighted mean of the doubled angles, which handles that wrap
+     * and lets a label turned in the hand set the page at any angle. The cream tin in the build-79
+     * bundle was held at 40 to 85 degrees; capped at 34, the page stayed upright and "NIVEA" was
+     * cropped as a square around a diagonal word, which nothing could read.
+     */
     internal fun pageAngleOf(angles: List<Pair<Double, Float>>): Double {
-        val votes = angles.filter { abs(it.first) <= MAX_PAGE_ANGLE }.sortedBy { it.first }
-        if (votes.isEmpty()) return 0.0
+        if (angles.isEmpty()) return 0.0
+        var sin = 0.0
+        var cos = 0.0
+        for ((angle, weight) in angles) {
+            sin += weight * kotlin.math.sin(2 * angle)
+            cos += weight * kotlin.math.cos(2 * angle)
+        }
+        val mean = 0.5 * atan2(sin, cos)
+        val votes = angles.map { (angle, weight) -> mean + axialDifference(angle, mean) to weight }.sortedBy { it.first }
         val half = votes.sumOf { it.second.toDouble() } / 2
         var running = 0.0
         for ((angle, weight) in votes) {
@@ -253,6 +277,115 @@ object DbPostProcessor {
             if (running >= half) return angle
         }
         return votes.last().first
+    }
+
+    /** [a] minus [b] for undirected axes, in (-pi/2, pi/2]. */
+    internal fun axialDifference(a: Double, b: Double): Double {
+        val d = (a - b + Math.PI / 2).mod(Math.PI) - Math.PI / 2
+        return if (d <= -Math.PI / 2) d + Math.PI else d
+    }
+
+    /**
+     * Splits a region that is two lines touching — "NIVEA" over "Creme" on the tin, joined by the
+     * swash of the C — into its lines. The region is eroded until it falls apart into substantial
+     * cores, and each core is grown back by the same radius inside the region, so the thin bridge
+     * belongs to neither. A region that is already a line, or that never splits, is returned whole.
+     */
+    private fun splitTouchingLines(region: IntArray, mapWidth: Int, minX: Int, minY: Int, width: Int, height: Int): List<IntArray> {
+        if (region.size < SPLIT_MIN_PIXELS) return listOf(region)
+        // Map-pixel elongation; a line is already elongated and needs no split.
+        var mx = 0.0; var my = 0.0
+        for (index in region) { mx += index % mapWidth; my += index / mapWidth }
+        mx /= region.size; my /= region.size
+        var xx = 0.0; var yy = 0.0; var xy = 0.0
+        for (index in region) {
+            val dx = index % mapWidth - mx
+            val dy = index / mapWidth - my
+            xx += dx * dx; yy += dy * dy; xy += dx * dy
+        }
+        val angle = atan2(2 * xy, xx - yy) / 2
+        val c = cos(angle); val sn = sin(angle)
+        var u0 = Double.MAX_VALUE; var u1 = -Double.MAX_VALUE; var v0 = Double.MAX_VALUE; var v1 = -Double.MAX_VALUE
+        for (index in region) {
+            val x = (index % mapWidth).toDouble(); val y = (index / mapWidth).toDouble()
+            val u = x * c + y * sn; val v = y * c - x * sn
+            u0 = min(u0, u); u1 = max(u1, u); v0 = min(v0, v); v1 = max(v1, v)
+        }
+        if ((u1 - u0 + 1) >= ANGLE_VOTE_ELONGATION * (v1 - v0 + 1)) return listOf(region)
+
+        // Local mask and its distance to the background (two-pass chamfer, 1 / 1.4).
+        val inside = BooleanArray(width * height)
+        for (index in region) inside[(index / mapWidth - minY) * width + (index % mapWidth - minX)] = true
+        val far = 1e6f
+        val distance = FloatArray(width * height) { if (inside[it]) far else 0f }
+        for (y in 0 until height) for (x in 0 until width) {
+            val i = y * width + x
+            if (!inside[i]) continue
+            var d = distance[i]
+            d = min(d, if (x > 0) distance[i - 1] + 1f else 1f)
+            d = min(d, if (y > 0) distance[i - width] + 1f else 1f)
+            d = min(d, if (x > 0 && y > 0) distance[i - width - 1] + 1.4f else 1.4f)
+            d = min(d, if (x < width - 1 && y > 0) distance[i - width + 1] + 1.4f else 1.4f)
+            distance[i] = d
+        }
+        for (y in height - 1 downTo 0) for (x in width - 1 downTo 0) {
+            val i = y * width + x
+            if (!inside[i]) continue
+            var d = distance[i]
+            d = min(d, if (x < width - 1) distance[i + 1] + 1f else 1f)
+            d = min(d, if (y < height - 1) distance[i + width] + 1f else 1f)
+            d = min(d, if (x < width - 1 && y < height - 1) distance[i + width + 1] + 1.4f else 1.4f)
+            d = min(d, if (x > 0 && y < height - 1) distance[i + width - 1] + 1.4f else 1.4f)
+            distance[i] = d
+        }
+
+        val minShare = max(20, (region.size * SPLIT_MIN_SHARE).toInt())
+        for (radius in 1..SPLIT_MAX_RADIUS) {
+            val label = IntArray(width * height)
+            val sizes = mutableListOf(0)
+            val queue = ArrayDeque<Int>()
+            for (start in label.indices) {
+                if (label[start] != 0 || distance[start] <= radius) continue
+                val id = sizes.size
+                var size = 0
+                label[start] = id
+                queue.addLast(start)
+                while (queue.isNotEmpty()) {
+                    val i = queue.removeFirst()
+                    size++
+                    val x = i % width; val y = i / width
+                    if (x > 0 && label[i - 1] == 0 && distance[i - 1] > radius) { label[i - 1] = id; queue.addLast(i - 1) }
+                    if (x < width - 1 && label[i + 1] == 0 && distance[i + 1] > radius) { label[i + 1] = id; queue.addLast(i + 1) }
+                    if (y > 0 && label[i - width] == 0 && distance[i - width] > radius) { label[i - width] = id; queue.addLast(i - width) }
+                    if (y < height - 1 && label[i + width] == 0 && distance[i + width] > radius) { label[i + width] = id; queue.addLast(i + width) }
+                }
+                sizes += size
+            }
+            val cores = (1 until sizes.size).filter { sizes[it] >= minShare }
+            if (cores.size < 2) continue
+            // Grow each core back by the erosion radius, inside the region; first to arrive owns it.
+            val owner = IntArray(width * height)
+            val steps = IntArray(width * height)
+            for (i in label.indices) if (label[i] in cores) { owner[i] = label[i]; queue.addLast(i) }
+            while (queue.isNotEmpty()) {
+                val i = queue.removeFirst()
+                if (steps[i] >= radius) continue
+                val x = i % width; val y = i / width
+                for (j in intArrayOf(if (x > 0) i - 1 else -1, if (x < width - 1) i + 1 else -1,
+                        if (y > 0) i - width else -1, if (y < height - 1) i + width else -1)) {
+                    if (j < 0 || !inside[j] || owner[j] != 0) continue
+                    owner[j] = owner[i]
+                    steps[j] = steps[i] + 1
+                    queue.addLast(j)
+                }
+            }
+            return cores.map { id ->
+                val part = mutableListOf<Int>()
+                for (i in owner.indices) if (owner[i] == id) part += (i / width + minY) * mapWidth + (i % width + minX)
+                part.toIntArray()
+            }
+        }
+        return listOf(region)
     }
 
     private fun pageAngle(regions: List<Region>): Double = pageAngleOf(
@@ -280,9 +413,15 @@ object DbPostProcessor {
     }
 
     private fun orientedBox(region: Region, pageAngle: Double, frame: PageFrame, scaleX: Float, scaleY: Float): TextBox {
-        val own = region.xs.size >= 20 && region.elongation >= OWN_AXIS_ELONGATION &&
-            abs(region.angle - pageAngle) < MAX_OWN_AXIS_DEVIATION
-        val axis = if (own) region.angle else pageAngle
+        val deviation = axialDifference(region.angle, pageAngle)
+        // Near the page angle a region's own axis is trusted only when it is clearly a line; far
+        // from it, any line-shaped region is a word turned on its own and must be cut along itself.
+        val own = region.xs.size >= 20 && if (abs(deviation) < MAX_OWN_AXIS_DEVIATION) {
+            region.elongation >= OWN_AXIS_ELONGATION
+        } else {
+            region.elongation >= ANGLE_VOTE_ELONGATION
+        }
+        val axis = if (own) pageAngle + deviation else pageAngle
         val axisFrame = PageFrame(axis.toFloat(), frame.centerX, frame.centerY)
         val (u, v) = extents(region, axis, frame.centerX, frame.centerY)
         val u0 = u.first - scaleX / 2

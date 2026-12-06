@@ -130,6 +130,40 @@ object OcrImagePreprocessor {
         }
     }
 
+    /**
+     * Narrowest input a recognition head is given. PP-OCRv5's recognizers were trained on lines
+     * resized to a 48-pixel height and padded on the right to at least 320 pixels, and PaddleOCR's
+     * own inference pads the same way. Shown a short line at its exact width instead, the heads read
+     * worse: on the chemistry page of the build-79 bundle padding raised the legible lines from 6 to
+     * 11 and turned "بطافة" into "بطاقة", "أجهزة الكيف" into "أجهزة التكييف".
+     */
+    const val RECOGNITION_MIN_WIDTH = 320
+
+    /** Several recognition tensors of one height, right-padded with zeros to a common width. */
+    class Batch(val data: FloatArray, val count: Int, val width: Int, val height: Int, val widths: IntArray)
+
+    fun stack(tensors: List<Tensor>, minWidth: Int = RECOGNITION_MIN_WIDTH): Batch {
+        require(tensors.isNotEmpty()) { "an empty batch" }
+        val height = tensors.first().height
+        require(tensors.all { it.height == height }) { "a batch needs one height" }
+        val width = maxOf(minWidth, tensors.maxOf { it.width })
+        val plane = width * height
+        val data = FloatArray(tensors.size * 3 * plane)
+        tensors.forEachIndexed { index, tensor ->
+            val sourcePlane = tensor.width * tensor.height
+            for (channel in 0 until 3) {
+                for (y in 0 until height) {
+                    System.arraycopy(
+                        tensor.data, channel * sourcePlane + y * tensor.width,
+                        data, index * 3 * plane + channel * plane + y * width,
+                        tensor.width,
+                    )
+                }
+            }
+        }
+        return Batch(data, tensors.size, width, height, IntArray(tensors.size) { tensors[it].width })
+    }
+
     /** Packs an upright line crop for a recognition head. */
     fun toRecognitionTensor(crop: Bitmap, normalizePolarity: Boolean = false): Tensor =
         toTensor(crop, SYMMETRIC_MEAN, SYMMETRIC_STD, invertLightOnDark = normalizePolarity)

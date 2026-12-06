@@ -8,7 +8,13 @@ import android.graphics.Bitmap
 import android.os.SystemClock
 import com.abdullah.visionbridge.data.diagnostics.DiagnosticHub
 import com.abdullah.visionbridge.domain.model.LocalReadingQuality
+import ai.onnxruntime.OrtException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
@@ -239,7 +245,7 @@ class PaddleOcrEngine(
     ): PaddleOcrResult = inferenceMutex.withLock {
         val active = sessions ?: throw NotPackagedException()
 
-        withContext(Dispatchers.Default) {
+        withContext(Dispatchers.Default) { terminable {
             val started = SystemClock.elapsedRealtimeNanos()
             var page = bitmap
             try {
@@ -304,11 +310,12 @@ class PaddleOcrEngine(
                     "quality" to quality.name,
                     "detectionLongEdge" to scale.detectionLongEdge,
                     "xnnpack" to xnnpackEnabled,
-                ) + detection.census.fields(),
+                    "runtimeProfile" to activeProfile?.key,
+                ) + detection.census.fields() + CpuPlacement.snapshot(),
             )
             if (boxes.isEmpty()) {
                 lastTextHeight = null
-                return@withContext PaddleOcrResult("", 0f, 0)
+                return@terminable PaddleOcrResult("", 0f, 0)
             }
 
             // The measurement that drives the next frame's resolution, straight from the boxes
@@ -336,6 +343,39 @@ class PaddleOcrEngine(
             )
             var cropsRead = 0
             var capped = false
+            if (livePreview && !advisoryProfile) {
+                val planned = mutableListOf<List<TextBox>>()
+                for (unit in grouped) {
+                    if (cropsRead >= MAX_CROPS_PER_FRAME) { capped = true; break }
+                    planned += unit
+                    cropsRead += unit.size
+                }
+                val lines = readLive(active, page, planned, scale.recognitionMaxWidth, frame) { recognized, unit ->
+                    if (onRecognizedLine == null) return@readLive
+                    if (recognized.size == unit.size && recognized.all { it.confidence >= .76f }) {
+                        onRecognizedLine(recognized.joinToString(" ") { it.text.trim() },
+                            recognized.minOf { it.confidence }, boxes.size)
+                    } else {
+                        // Keep individually legible segments when a neighboring region is blurry.
+                        // A gap is never filled by joining the snippets into a sentence.
+                        recognized.forEach { onRecognizedLine(it.text.trim(), it.confidence, boxes.size) }
+                    }
+                }
+                if (capped) DiagnosticHub.record("PPOCR_FRAME_CROP_LIMIT_REACHED",
+                    mapOf("limit" to MAX_CROPS_PER_FRAME, "cropsOffered" to grouped.sumOf { it.size }))
+                val text = PageAssembler.assemble(lines)
+                DiagnosticHub.record(
+                    "PPOCR_RECOGNITION_COMPLETED",
+                    mapOf(
+                        "durationMs" to (SystemClock.elapsedRealtimeNanos() - recognitionStarted) / 1_000_000.0,
+                        "lineCount" to lines.size,
+                        "characters" to text.length,
+                        "meanConfidence" to PageAssembler.meanConfidence(lines),
+                        "batched" to true,
+                    ),
+                )
+                return@terminable PaddleOcrResult(text, PageAssembler.meanConfidence(lines), lines.size, boxes.size)
+            }
             val lines = grouped.mapNotNull { line ->
                 // Cancellation is cooperative. Everything below this point is plain function calls
                 // into ONNX Runtime with no suspension, so without an explicit check a stopped
@@ -385,6 +425,40 @@ class PaddleOcrEngine(
                 // The caller still owns the original bitmap.
                 if (page !== bitmap) page.recycle()
             }
+        } }
+    }
+
+    @Volatile
+    private var runOptions: OrtSession.RunOptions? = null
+
+    /**
+     * Runs [block] so that cancelling it also aborts the model run in progress. Cancellation was
+     * cooperative only, between crops, and a detection already running finished first: on the phone
+     * in the build-79 bundle that is 2 to 3 s during which the frame of the new target the user had
+     * turned to waited for the old one's detection.
+     */
+    private suspend fun <T> terminable(block: suspend CoroutineScope.() -> T): T = coroutineScope {
+        val options = OrtSession.RunOptions()
+        runOptions = options
+        var finished = false
+        val terminator = launch {
+            try {
+                awaitCancellation()
+            } finally {
+                if (!finished) runCatching { options.setTerminate(true) }
+            }
+        }
+        try {
+            block()
+        } catch (error: OrtException) {
+            // A terminated run surfaces as a runtime error; it is the cancellation, not a fault.
+            ensureActive()
+            throw error
+        } finally {
+            finished = true
+            terminator.cancel()
+            runOptions = null
+            options.close()
         }
     }
 
@@ -493,6 +567,63 @@ class PaddleOcrEngine(
         }
     }
 
+    /**
+     * The live reader's recognition: every unit in reading order, the first alone so speech can
+     * start from it, then consecutive whole units batched up to [RECOGNITION_BATCH] crops of
+     * similar width. A unit is handed to [emit] as soon as it and every unit before it are read.
+     */
+    private suspend fun readLive(
+        active: Sessions,
+        page: Bitmap,
+        units: List<List<TextBox>>,
+        maxCropWidth: Int,
+        frame: PageFrame,
+        emit: (List<LineReading>, List<TextBox>) -> Unit,
+    ): List<List<LineReading>> {
+        val results = arrayOfNulls<List<LineReading?>>(units.size)
+        val lines = mutableListOf<List<LineReading>>()
+        var next = 0
+        var unit = 0
+        fun paddedWidth(box: TextBox): Float = (box.width.toFloat() / box.height.coerceAtLeast(1) * RECOGNITION_HEIGHT)
+            .coerceIn(OcrImagePreprocessor.RECOGNITION_MIN_WIDTH.toFloat(), maxCropWidth.toFloat().coerceAtLeast(1f))
+        while (unit < units.size) {
+            currentCoroutineContext().ensureActive()
+            val group = mutableListOf(unit)
+            var size = units[unit].size
+            var narrowest = units[unit].minOf(::paddedWidth)
+            var widest = units[unit].maxOf(::paddedWidth)
+            unit++
+            if (group.first() != 0) {
+                while (unit < units.size && size + units[unit].size <= RECOGNITION_BATCH) {
+                    val low = minOf(narrowest, units[unit].minOf(::paddedWidth))
+                    val high = maxOf(widest, units[unit].maxOf(::paddedWidth))
+                    if (high > low * MAX_BATCH_WIDTH_RATIO) break
+                    narrowest = low
+                    widest = high
+                    group += unit
+                    size += units[unit].size
+                    unit++
+                }
+            }
+            val readings = readBoxes(active, page, group.flatMap { units[it] }, maxCropWidth, frame)
+            var offset = 0
+            for (index in group) {
+                results[index] = readings.subList(offset, offset + units[index].size)
+                offset += units[index].size
+            }
+            while (next < units.size) {
+                val read = results[next] ?: break
+                orderLine(units[next], read)?.let { recognized ->
+                    currentCoroutineContext().ensureActive()
+                    emit(recognized, units[next])
+                    lines += recognized
+                }
+                next++
+            }
+        }
+        return lines
+    }
+
     /** Reads one visual line: every box in it, in the direction the line turns out to run. */
     private suspend fun readLine(
         active: Sessions,
@@ -501,28 +632,26 @@ class PaddleOcrEngine(
         maxCropWidth: Int,
         liveFrame: PageFrame?,
     ): List<LineReading>? {
-        // Box and reading stay paired. Recognition drops boxes it cannot read, so ordering the boxes
-        // separately and matching them back up by position would shift every word after the first
-        // failure onto the wrong box.
-        val read = line.mapNotNull { box ->
-            currentCoroutineContext().ensureActive()
-            readBox(active, bitmap, box, maxCropWidth, liveFrame)?.let { box to it }
-        }
-        if (read.isEmpty()) return null
+        currentCoroutineContext().ensureActive()
+        return orderLine(line, readBoxes(active, bitmap, line, maxCropWidth, liveFrame))
+    }
 
+    /**
+     * Pairs each box with its reading and orders the readings along the line. Box and reading stay
+     * paired: recognition drops boxes it cannot read, so ordering boxes separately and matching
+     * them back up by position would shift every word after the first failure onto the wrong box.
+     */
+    private fun orderLine(line: List<TextBox>, readings: List<LineReading?>): List<LineReading>? {
+        val read = line.indices.mapNotNull { index -> readings[index]?.let { line[index] to it } }
+        if (read.isEmpty()) return null
         val joined = read.joinToString(" ") { it.second.text }
         val direction = BilingualLineSelector.isRightToLeft(joined)
         return TextLineOrdering.orderWithinLineBy(read, direction) { it.first }.map { it.second }
     }
 
-    private fun readBox(
-        active: Sessions,
-        bitmap: Bitmap,
-        box: TextBox,
-        maxCropWidth: Int,
-        liveFrame: PageFrame?,
-    ): LineReading? {
-        val cropped = (if (liveFrame != null) {
+    /** Cuts [box] out of [bitmap] at the recognizer's height, straight along the line when live. */
+    private fun cropFor(bitmap: Bitmap, box: TextBox, maxCropWidth: Int, liveFrame: PageFrame?): Bitmap? =
+        (if (liveFrame != null) {
             // Cut straight along the line, padded a few pixels so a crop never ends on a glyph.
             OcrImagePreprocessor.rectifiedLine(
                 bitmap, TextLayout.padded(box, BOX_PADDING_PIXELS.toFloat(), liveFrame), RECOGNITION_HEIGHT, maxCropWidth,
@@ -532,31 +661,70 @@ class PaddleOcrEngine(
             box = box.expanded(BOX_PADDING_PIXELS, bitmap.width, bitmap.height),
             targetHeight = RECOGNITION_HEIGHT,
             maxWidth = maxCropWidth,
-        ) ?: return null
+        )
 
-        val upright = uprightCrop(active, cropped)
+    /** Readings for [boxes], aligned with them; null where a box could not be read. */
+    private fun readBoxes(
+        active: Sessions,
+        bitmap: Bitmap,
+        boxes: List<TextBox>,
+        maxCropWidth: Int,
+        liveFrame: PageFrame?,
+    ): List<LineReading?> {
+        val crops = boxes.map { cropFor(bitmap, it, maxCropWidth, liveFrame) }
         try {
-            val crop = OcrImagePreprocessor.toRecognitionTensor(upright, normalizePolarity = liveFrame != null)
-
-            // The Arabic head is multilingual, so it runs first and can settle a crop by itself —
-            // but only one that is Arabic all the way through. The moment a Latin character appears
-            // in its output the crop is mixed, and the English specialist reads Latin better than
-            // the Arabic head does, so suppressing it there trades accuracy for speed on exactly
-            // the content most likely to be a product name or a label the user needs exactly right.
-            val arabic =
-                recognize(active, crop, active.arabic, active.arabicDictionary, OcrScript.ARABIC)
-            if (arabic != null && BilingualLineSelector.isPureConfidentArabic(arabic)) {
-                recordLineDecision(arabic, arabic, null, englishHeadSkipped = true)
-                return arabic
-            }
-            val latin =
-                recognize(active, crop, active.latin, active.latinDictionary, OcrScript.LATIN)
-            val chosen = BilingualLineSelector.select(arabic, latin)
-            recordLineDecision(chosen, arabic, latin, englishHeadSkipped = false)
-            return chosen
+            val present = crops.indices.filter { crops[it] != null }
+            if (present.isEmpty()) return crops.map { null }
+            val read = recognizeAll(active, present.map { checkNotNull(crops[it]) }, liveFrame != null)
+            val result = arrayOfNulls<LineReading>(boxes.size)
+            present.forEachIndexed { slot, index -> result[index] = read[slot] }
+            return result.toList()
         } finally {
-            if (upright !== cropped) upright.recycle()
-            cropped.recycle()
+            crops.forEach { it?.recycle() }
+        }
+    }
+
+    /**
+     * Recognizes several crops with one run of each model instead of one run per crop.
+     *
+     * A single 48-pixel line leaves most of a CPU's threads idle — four threads ran one line only
+     * 1.5 times faster than one thread did — while a batch keeps them busy: eight lines together
+     * cost 12 ms a line against 28 ms one at a time. On the phone in the build-79 bundle a line took
+     * 0.3 to 0.6 s, which is why a 36-line page had only 6 lines read before the 12-second limit.
+     *
+     * The Arabic head runs first on every crop, as before. The English specialist then runs only on
+     * the crops that need it: not a pure, confident Arabic line, and not one the Arabic head could
+     * not read at all — below [ENGLISH_HEAD_FLOOR] the English head rescued one fragment ("VIN")
+     * out of 91 crops across both field bundles, at the price of a full recognition for each.
+     */
+    private fun recognizeAll(active: Sessions, crops: List<Bitmap>, normalizePolarity: Boolean): List<LineReading?> {
+        val upright = uprightAll(active, crops)
+        try {
+            val tensors = upright.map { OcrImagePreprocessor.toRecognitionTensor(it, normalizePolarity) }
+            val arabic = recognizeBatch(active, tensors, active.arabic, active.arabicDictionary, OcrScript.ARABIC)
+            val needsLatin = tensors.indices.filter { index ->
+                val reading = arabic[index]
+                reading != null && reading.confidence >= ENGLISH_HEAD_FLOOR &&
+                    !BilingualLineSelector.isPureConfidentArabic(reading)
+            }
+            val latin = arrayOfNulls<LineReading>(tensors.size)
+            if (needsLatin.isNotEmpty()) {
+                recognizeBatch(active, needsLatin.map { tensors[it] }, active.latin, active.latinDictionary, OcrScript.LATIN)
+                    .forEachIndexed { slot, reading -> latin[needsLatin[slot]] = reading }
+            }
+            return tensors.indices.map { index ->
+                val arabicReading = arabic[index]
+                if (arabicReading != null && BilingualLineSelector.isPureConfidentArabic(arabicReading)) {
+                    recordLineDecision(arabicReading, arabicReading, null, englishHeadSkipped = true)
+                    arabicReading
+                } else {
+                    val chosen = BilingualLineSelector.select(arabicReading, latin[index])
+                    recordLineDecision(chosen, arabicReading, latin[index], englishHeadSkipped = index !in needsLatin)
+                    chosen
+                }
+            }
+        } finally {
+            upright.forEachIndexed { index, bitmap -> if (bitmap !== crops[index]) bitmap.recycle() }
         }
     }
 
@@ -591,64 +759,71 @@ class PaddleOcrEngine(
     }
 
     /**
-     * Turns an upside-down line the right way up before it reaches a recognizer.
+     * Turns upside-down lines the right way up before they reach a recognizer, one classifier run
+     * for the whole batch.
      *
      * A mirrored screen can arrive rotated, and a recognizer shown a 180-degree line does not fail —
      * it returns whatever those shapes look like the right way up, which is the confidently-wrong
      * output this pipeline exists to avoid. The classifier's threshold is deliberately high: leaving
      * a line alone costs one bad line, while rotating a correctly-oriented one costs a good line.
      */
-    private fun uprightCrop(active: Sessions, crop: Bitmap): Bitmap {
-        val tensor = OcrImagePreprocessor.toOrientationTensor(
-            crop,
-            ORIENTATION_HEIGHT,
-            ORIENTATION_WIDTH,
+    private fun uprightAll(active: Sessions, crops: List<Bitmap>): List<Bitmap> {
+        val batch = OcrImagePreprocessor.stack(
+            crops.map { OcrImagePreprocessor.toOrientationTensor(it, ORIENTATION_HEIGHT, ORIENTATION_WIDTH) },
+            minWidth = ORIENTATION_WIDTH,
         )
         val upsideDown = runTensor(
             active.environment,
             active.orientation,
-            tensor.data,
-            longArrayOf(1, 3, tensor.height.toLong(), tensor.width.toLong()),
+            batch.data,
+            longArrayOf(batch.count.toLong(), 3, batch.height.toLong(), batch.width.toLong()),
         ) { output, _ ->
-            // The classifier emits [1, 2]: probability of 0 degrees, then of 180.
-            output.size >= 2 && output[1] >= ORIENTATION_CONFIDENCE
+            // The classifier emits [N, 2]: probability of 0 degrees, then of 180.
+            BooleanArray(batch.count) { index -> output.size >= 2 * (index + 1) && output[2 * index + 1] >= ORIENTATION_CONFIDENCE }
         }
-        return if (upsideDown) OcrImagePreprocessor.rotate180(crop) else crop
+        return crops.mapIndexed { index, crop -> if (upsideDown[index]) OcrImagePreprocessor.rotate180(crop) else crop }
     }
 
-    private fun recognize(
+    /** One recognition head over a padded batch; readings align with [tensors]. */
+    private fun recognizeBatch(
         active: Sessions,
-        crop: OcrImagePreprocessor.Tensor,
+        tensors: List<OcrImagePreprocessor.Tensor>,
         session: OrtSession,
         dictionary: List<String>,
         script: OcrScript,
-    ): LineReading? = runTensor(
-        active.environment,
-        session,
-        crop.data,
-        longArrayOf(1, 3, crop.height.toLong(), crop.width.toLong()),
-    ) { output, shape ->
-        // Recognition heads emit [1, steps, classes].
-        val steps = shape[shape.size - 2].toInt()
-        val classes = shape[shape.size - 1].toInt()
-        val decoded = CtcDecoder.decode(output, steps, classes, dictionary)
-        if (decoded.beamSearched) {
-            // Recorded so a bundle shows how often the extra decoding was spent and how often it
-            // was worth spending — the only way to know whether the confidence floor is right.
-            DiagnosticHub.record(
-                "PPOCR_BEAM_DECODED",
-                mapOf(
-                    "changed" to decoded.changedByBeam,
-                    "confidence" to decoded.confidence,
-                    "script" to script.name,
-                    "characters" to decoded.text.length,
-                ),
-            )
+    ): List<LineReading?> {
+        val batch = OcrImagePreprocessor.stack(tensors)
+        return runTensor(
+            active.environment,
+            session,
+            batch.data,
+            longArrayOf(batch.count.toLong(), 3, batch.height.toLong(), batch.width.toLong()),
+        ) { output, shape ->
+            // Recognition heads emit [N, steps, classes].
+            val steps = shape[shape.size - 2].toInt()
+            val classes = shape[shape.size - 1].toInt()
+            val stride = steps * classes
+            List(batch.count) { index ->
+                val decoded = CtcDecoder.decode(output.copyOfRange(index * stride, (index + 1) * stride), steps, classes, dictionary)
+                if (decoded.beamSearched) {
+                    // Recorded so a bundle shows how often the extra decoding was spent and how often it
+                    // was worth spending — the only way to know whether the confidence floor is right.
+                    DiagnosticHub.record(
+                        "PPOCR_BEAM_DECODED",
+                        mapOf(
+                            "changed" to decoded.changedByBeam,
+                            "confidence" to decoded.confidence,
+                            "script" to script.name,
+                            "characters" to decoded.text.length,
+                        ),
+                    )
+                }
+                // The decoder emits image-column order. Arabic reads the other way, so this is where a
+                // correct recognition stops being backwards.
+                val text = BidiTextOrder.toLogicalOrder(decoded.text)
+                if (text.isBlank()) null else LineReading(text, decoded.confidence, script)
+            }
         }
-        // The decoder emits image-column order. Arabic reads the other way, so this is where a
-        // correct recognition stops being backwards.
-        val text = BidiTextOrder.toLogicalOrder(decoded.text)
-        if (text.isBlank()) null else LineReading(text, decoded.confidence, script)
     }
 
     /** Runs one session and hands the flattened output plus its shape to [consume]. */
@@ -660,7 +835,8 @@ class PaddleOcrEngine(
         consume: (FloatArray, LongArray) -> T,
     ): T {
         OnnxTensor.createTensor(environment, FloatBuffer.wrap(data), shape).use { input ->
-            session.run(mapOf(session.inputNames.first() to input)).use { results ->
+            val inputs = mapOf(session.inputNames.first() to input)
+            (runOptions?.let { session.run(inputs, it) } ?: session.run(inputs)).use { results ->
                 val value = results[0] as OnnxTensor
                 val outputShape = value.info.shape
                 val buffer = checkNotNull(value.floatBuffer)
@@ -742,7 +918,7 @@ class PaddleOcrEngine(
             "legacy" to legacy.key,
             "speedupOverLegacy" to timings[legacy]?.let { legacyMs -> timings[chosen]?.let { legacyMs / it } },
             "durationMs" to (SystemClock.elapsedRealtimeNanos() - started) / 1_000_000.0,
-        ))
+        ) + CpuPlacement.snapshot())
         return chosen
     }
 
@@ -750,6 +926,15 @@ class PaddleOcrEngine(
         /** PP-OCRv5 recognizers take a fixed 48-pixel input height. */
         const val RECOGNITION_HEIGHT = 48
         const val BOX_PADDING_PIXELS = 3
+
+        /** Below this Arabic-head confidence a crop is not worth an English-head run. */
+        const val ENGLISH_HEAD_FLOOR = 0.3f
+
+        /** Most crops recognized in one batch after a page's first line. */
+        const val RECOGNITION_BATCH = 6
+
+        /** A batch's widest crop may be at most this many times its narrowest, after padding. */
+        const val MAX_BATCH_WIDTH_RATIO = 2.5f
         private const val RUNTIME_PREFERENCES = "ppocr_runtime"
         private const val RUNTIME_DEVICE_KEY = "device"
         private const val RUNTIME_PROFILE_KEY = "profile"

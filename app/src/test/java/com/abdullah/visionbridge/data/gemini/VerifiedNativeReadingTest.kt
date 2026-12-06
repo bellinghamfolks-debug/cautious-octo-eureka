@@ -63,7 +63,7 @@ class VerifiedNativeReadingTest {
 
     @Test fun aLongDescriptionTailKeepsBoundedVoiceRequests() {
         val voice = LiveReadingVoice()
-        val tail = (1..40).joinToString(" ") { "word$it" }
+        val tail = (1..90).joinToString(" ") { "word$it" }
         voice.prepare("Label", tail)
         assertEquals("Label", voice.next())
         val cues = generateSequence { voice.next() }.toList()

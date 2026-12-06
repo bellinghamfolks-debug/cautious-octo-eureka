@@ -67,6 +67,8 @@ class EvidenceCaptureShortcutService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         accessibilityButtonController.registerAccessibilityButtonCallback(buttonCallback)
+        // Lets a running capture keep the display on with an overlay this service may add.
+        com.abdullah.visionbridge.capture.ScreenKeeper.serviceConnected(this)
         DiagnosticHub.record(
             "MODE_SHORTCUT_CONNECTED",
             mapOf(
@@ -86,10 +88,12 @@ class EvidenceCaptureShortcutService : AccessibilityService() {
             accessibilityButtonController.unregisterAccessibilityButtonCallback(buttonCallback)
         }
         DiagnosticHub.record("MODE_SHORTCUT_DISCONNECTED")
+        com.abdullah.visionbridge.capture.ScreenKeeper.serviceGone(this)
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
+        com.abdullah.visionbridge.capture.ScreenKeeper.serviceGone(this)
         scope.cancel()
         super.onDestroy()
     }

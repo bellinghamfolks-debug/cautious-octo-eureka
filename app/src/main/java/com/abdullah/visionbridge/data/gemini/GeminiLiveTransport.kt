@@ -949,7 +949,8 @@ class GeminiLiveTransport(
             if (voice.playout != null && !voice.generationCompleteSeen) {
                 voice.generationCompleteSeen = true
                 DiagnosticHub.record("LIVE_READBACK_GENERATION_COMPLETE", activeTurn?.fields().orEmpty() +
-                    mapOf("cueId" to voice.playout?.id, "packetsBefore" to voice.queuedPackets))
+                    mapOf("cueId" to voice.playout?.id, "packetsBefore" to voice.queuedPackets, "heldPackets" to voice.held.size))
+                activeTurn?.let { turn -> if (stillAnswerable(turn)) judgeHeld(turn, voice) }
             }
         }
         if (server.optBoolean("turnComplete", false)) completeTurn()
@@ -1002,17 +1003,55 @@ class GeminiLiveTransport(
             val rate = sampleRateFromMime(mime)
             if (voice == null || play == null) {
                 audioPlayer.enqueue(epoch, bytes, rate)
-            } else {
-                gate.commit(turn) {
-                    if (audioPlayer.enqueueReading(epoch, bytes, rate, play)) {
-                        if (voice.queuedPackets++ == 0) DiagnosticHub.record("LIVE_READING_FIRST_PCM_QUEUED",
-                            turn.fields() + mapOf("cueId" to play.id, "source" to "GEMINI_PCM"))
-                        if (voice.generationCompleteSeen) voice.framesAfterGenerationComplete += bytes.size / 2
-                    } else {
-                        voice.framesRefused += bytes.size / 2
-                    }
+            } else if (voice.holding) {
+                voice.held += LiveReadingVoice.HeldPacket(epoch, bytes, rate)
+                if (ReadbackTruncation.heldMs(voice.held.map { it.bytes }, rate) >= ReadbackTruncation.HOLD_MAX_MS) {
+                    releaseHeld(turn, voice)
                 }
+            } else {
+                enqueueReading(turn, voice, play, epoch, bytes, rate)
             }
+        }
+    }
+
+    private fun enqueueReading(turn: AnalysisTurn, voice: LiveReadingVoice, play: ReadingPlayout, epoch: Long, bytes: ByteArray, rate: Int) {
+        gate.commit(turn) {
+            if (audioPlayer.enqueueReading(epoch, bytes, rate, play)) {
+                if (voice.queuedPackets++ == 0) DiagnosticHub.record("LIVE_READING_FIRST_PCM_QUEUED",
+                    turn.fields() + mapOf("cueId" to play.id, "source" to "GEMINI_PCM"))
+                if (voice.generationCompleteSeen) voice.framesAfterGenerationComplete += bytes.size / 2
+            } else {
+                voice.framesRefused += bytes.size / 2
+            }
+        }
+    }
+
+    /** Plays a short phrase's held audio; it was judged complete or held too long to be cut off. */
+    private fun releaseHeld(turn: AnalysisTurn, voice: LiveReadingVoice) {
+        voice.holding = false
+        val held = voice.held.toList()
+        voice.held.clear()
+        val play = voice.playout ?: return
+        held.forEach { enqueueReading(turn, voice, play, it.epoch, it.bytes, it.rate) }
+    }
+
+    /**
+     * Settles a held short phrase once the voice has generated all of it: played, or — when it ends
+     * mid-word and has not been asked for twice — dropped unheard and asked for again at turnComplete.
+     */
+    private fun judgeHeld(turn: AnalysisTurn, voice: LiveReadingVoice) {
+        if (!voice.holding) return
+        val rate = voice.held.firstOrNull()?.rate ?: run { voice.holding = false; return }
+        val cutOff = ReadbackTruncation.isCutOff(voice.held.map { it.bytes }, rate)
+        DiagnosticHub.record("LIVE_READBACK_JUDGED", turn.fields() + mapOf(
+            "cueId" to voice.playout?.id, "heldMs" to ReadbackTruncation.heldMs(voice.held.map { it.bytes }, rate),
+            "cutOff" to cutOff, "retried" to voice.retried))
+        if (cutOff && !voice.retried) {
+            voice.truncated = true
+            voice.holding = false
+            voice.held.clear()
+        } else {
+            releaseHeld(turn, voice)
         }
     }
 
@@ -1178,7 +1217,7 @@ class GeminiLiveTransport(
      */
     private fun decidePage(turn: AnalysisTurn, voice: LiveReadingVoice, lines: List<String>) {
         if (voice.pageDecided) {
-            page.see(lines)
+            if (page.see(lines)) DiagnosticHub.record("LIVE_READING_PAGE_REVIVED", turn.fields() + mapOf("lines" to lines.size))
             return
         }
         voice.pageDecided = true
@@ -1231,6 +1270,7 @@ class GeminiLiveTransport(
                 }
             },
         )
+        voice.holding = ReadbackTruncation.shouldHold(cue)
         synchronized(stateLock) { resetTurnOutputLocked(); wireWaiting = true }
         if (socket?.send(LiveFrameMessages.readback(cue, speechRate, voice.retried)) != true) {
             finishReadbackAudio(generatedFully = false)
@@ -1308,16 +1348,20 @@ class GeminiLiveTransport(
             voice.scanComplete = true
             finishScan(turn, voice)
         } else {
+            // A held phrase the voice never marked complete is played as it is.
+            if (voice.holding) releaseHeld(turn, voice)
             DiagnosticHub.record("LIVE_READBACK_AUDIO_RECEIVED", turn.fields() + mapOf(
                 "cueId" to voice.playout?.id, "packets" to voice.queuedPackets,
                 "framesAfterGenerationComplete" to voice.framesAfterGenerationComplete,
-                "framesRefusedByPlayer" to voice.framesRefused))
+                "framesRefusedByPlayer" to voice.framesRefused, "truncated" to voice.truncated))
             finishReadbackAudio(generatedFully = true)
             if (voice.queuedPackets == 0) {
                 DiagnosticHub.record("LIVE_READBACK_NO_AUDIO", turn.fields() + mapOf(
-                    "cueId" to voice.playout?.id, "retried" to voice.retried))
+                    "cueId" to voice.playout?.id, "retried" to voice.retried, "truncated" to voice.truncated))
                 val ageMs = (SystemClock.elapsedRealtimeNanos() - turn.capturedAtNanos) / 1_000_000
-                if (ageMs < 5_000 && voice.retry()) {
+                // A cut-off phrase is asked for again however old the frame is: the page is still
+                // being read, and its words were never heard.
+                if ((voice.truncated || ageMs < 5_000) && voice.retry()) {
                     requestVoice(turn, voice)
                     return
                 }

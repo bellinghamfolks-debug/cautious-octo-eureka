@@ -50,10 +50,37 @@ object BilingualLineSelector {
         if (latinReading != null && latinRatio(latinReading.text) >= SCRIPT_MAJORITY) {
             return latinReading
         }
+        // A number read by both heads with the same digits, one of them keeping a decimal point,
+        // colon or slash the other dropped. Dropping is what the multilingual head does on small
+        // Latin print: it read the refrigerator's "2.7" cubic feet as "27" at 0.96 while the English
+        // head read "2.7" at 0.85, and the confidence comparison below then announced a capacity ten
+        // times too large. A separator is never invented by a recognizer that saw nothing there, so
+        // the reading that keeps it wins.
+        if (arabicReading != null && latinReading != null) {
+            keepsSeparator(latinReading, arabicReading)?.let { return it }
+            keepsSeparator(arabicReading, latinReading)?.let { return it }
+        }
         // Neither reading settled on a script — digits, symbols or a bad crop. Nothing about the
         // alphabet separates them any more, so the confidences are all that is left.
         return listOfNotNull(arabicReading, latinReading).maxByOrNull { it.confidence }
     }
+
+    /** [fuller] when it is [other] with separators the other dropped, read confidently enough. */
+    private fun keepsSeparator(fuller: LineReading, other: LineReading): LineReading? {
+        val a = fuller.text.filterNot(Char::isWhitespace)
+        val b = other.text.filterNot(Char::isWhitespace)
+        if (a.any(Char::isLetter) || b.any(Char::isLetter) || a.none(Char::isDigit)) return null
+        val digitsA = a.filter(Char::isDigit)
+        val digitsB = b.filter(Char::isDigit)
+        val separatorsA = a.count { it in NUMBER_SEPARATORS }
+        val separatorsB = b.count { it in NUMBER_SEPARATORS }
+        return fuller.takeIf {
+            digitsA == digitsB && separatorsA > separatorsB && fuller.confidence >= SEPARATOR_CONFIDENCE
+        }
+    }
+
+    private const val NUMBER_SEPARATORS = ".,:/٫٬"
+    private const val SEPARATOR_CONFIDENCE = 0.8f
 
     /**
      * True when this Arabic-head reading settles the line on its own, so the English head does not

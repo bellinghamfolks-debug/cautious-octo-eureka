@@ -1295,9 +1295,17 @@ class MediaProjectionService : Service() {
                 .onSuccess { screenStateReceiver = receiver }
         }
         DiagnosticHub.record("SCREEN_HOLD_ACQUIRED", mapOf("held" to (screenHold?.isHeld == true)))
+        ScreenKeeper.hold(this) { method ->
+            if (method == ScreenKeeper.Method.UNAVAILABLE && !screenKeeperAdviceGiven) {
+                screenKeeperAdviceGiven = true
+                container.runtime.notice(SCREEN_KEEPER_ADVICE)
+                container.tts.speakUrgentNotice(SCREEN_KEEPER_ADVICE)
+            }
+        }
     }
 
     private fun releaseScreenHold() {
+        ScreenKeeper.release()
         screenHold?.let { lock -> runCatching { if (lock.isHeld) lock.release() } }
         screenHold = null
         screenStateReceiver?.let { receiver -> runCatching { unregisterReceiver(receiver) } }
@@ -1639,6 +1647,9 @@ class MediaProjectionService : Service() {
         /** Upper bound on the screen hold, so a lost release can never pin the screen on for good. */
         private const val SCREEN_HOLD_LIMIT_MS = 4 * 60 * 60 * 1000L
         private const val RESUME_NOTIFICATION_ID = 4107
+        /** Spoken once per process when nothing can keep the display on during a capture. */
+        const val SCREEN_KEEPER_ADVICE = "حتى لا تنطفئ الشاشة وتتوقف القراءة، فعّل اختصار VisionBridge في إعدادات تسهيل الاستخدام، أو اسمح له بالظهور فوق التطبيقات."
+        @Volatile private var screenKeeperAdviceGiven = false
 
         private const val SCREEN_OFF_MESSAGE =
             "شاشة الهاتف مطفأة، لذلك توقف وصول الصورة. شغّل الشاشة، ويفضل زيادة مهلة القفل التلقائي من إعدادات الهاتف."
