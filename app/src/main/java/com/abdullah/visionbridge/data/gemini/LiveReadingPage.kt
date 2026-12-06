@@ -1,0 +1,116 @@
+package com.abdullah.visionbridge.data.gemini
+
+import com.abdullah.visionbridge.data.vision.TextGroundingGate
+
+/**
+ * What the listener has heard of the page in front of the camera, kept across reading turns.
+ *
+ * A turn is one image. The page outlives it: the hand moves a little, the visual tracker calls a
+ * new target, a time budget runs out, and the next image shows the same print. In the 06 Dec 2026
+ * bundle that boundary is where words went missing: "NOIR EXTREME" was sent to the voice 0.25 s
+ * before a gradual pan retired the turn, its audio never played, and the next turn started the
+ * label again from "TOM FORD". The page decides by the print itself:
+ *
+ *  * the same print continues: lines already heard are skipped, anything unheard — including a
+ *    phrase that was cut off or never played — is read;
+ *  * different print is a new page: old speech stops and the new page is read from the top;
+ *  * coming back to an earlier page after another one was read starts it again.
+ *
+ * Lines count as heard only once their audio fully played, so nothing is lost by being skipped.
+ */
+internal class LiveReadingPage {
+    private val heard = mutableListOf<List<String>>()
+    private val seen = mutableListOf<List<String>>()
+
+    /** True while a visual change is waiting for print to confirm or refute it. */
+    var pendingChange = false
+        private set
+    private var changeAtMs = 0L
+    private var printSinceChange = false
+
+    val isEmpty: Boolean get() = heard.isEmpty() && seen.isEmpty()
+
+    enum class Decision { SAME_PAGE, NEW_PAGE }
+
+    /** The tracker reported a new target; the next legible print settles what it was. */
+    fun visualChange(nowMs: Long) {
+        if (!pendingChange) {
+            pendingChange = true
+            changeAtMs = nowMs
+            printSinceChange = false
+        }
+    }
+
+    /**
+     * Classifies the first legible lines of a turn. Lines are recorded as seen either way.
+     *
+     * After a visual change with nothing legible for [RETURN_AFTER_MS], the user has looked away
+     * and come back, which is a new visit even to the same print.
+     */
+    fun observe(lines: List<String>, nowMs: Long): Decision {
+        val keys = lines.map(TextGroundingGate::literalTokens).filter { it.isNotEmpty() }
+        if (keys.isEmpty()) return Decision.SAME_PAGE
+        val returning = pendingChange && !printSinceChange && nowMs - changeAtMs >= RETURN_AFTER_MS
+        val overlapping = keys.any { key -> (seen + heard).any { known -> sameLine(known, key) } }
+        val decision = if (isEmpty || (overlapping && !returning)) Decision.SAME_PAGE else Decision.NEW_PAGE
+        if (decision == Decision.NEW_PAGE) {
+            heard.clear()
+            seen.clear()
+        }
+        if (pendingChange) printSinceChange = true
+        pendingChange = false
+        keys.forEach { key -> if (seen.none { it == key }) seen += key }
+        while (seen.size > MAX_LINES) seen.removeAt(0)
+        return decision
+    }
+
+    /** Records further lines of a page already classified this turn. */
+    fun see(lines: List<String>) {
+        lines.map(TextGroundingGate::literalTokens).filter { it.isNotEmpty() }
+            .forEach { key -> if (seen.none { it == key }) seen += key }
+        while (seen.size > MAX_LINES) seen.removeAt(0)
+    }
+
+    /** True when [line] (or a re-recognition of it) has already been heard in full. */
+    fun wasHeard(line: String): Boolean {
+        val key = TextGroundingGate.literalTokens(line)
+        return key.isEmpty() || heard.any { sameLine(it, key, strict = true) }
+    }
+
+    fun markHeard(keys: List<List<String>>) {
+        keys.filter { it.isNotEmpty() }.forEach { key -> if (heard.none { it == key }) heard += key }
+        while (heard.size > MAX_LINES) heard.removeAt(0)
+    }
+
+    fun clear() {
+        heard.clear()
+        seen.clear()
+        pendingChange = false
+        printSinceChange = false
+    }
+
+    companion object {
+        const val RETURN_AFTER_MS = 4_000L
+        private const val MAX_LINES = 240
+
+        /**
+         * Two recognitions of one printed line. Exact token lists, one containing the other when
+         * the shorter side has substance, or most tokens shared. [strict] is for skipping a line
+         * as already heard, which must not swallow a shorter line of its own. "TOMFORD" against "TOM FORD"
+         * matches by its joined letters.
+         */
+        internal fun sameLine(a: List<String>, b: List<String>, strict: Boolean = false): Boolean {
+            if (a == b) return true
+            val joinedA = a.joinToString("")
+            val joinedB = b.joinToString("")
+            val shorter = minOf(joinedA.length, joinedB.length)
+            // Skipping a line as heard needs it to be most of what was heard; "CFCS" alone is its
+            // own line even after "CFCS في الجو" was read.
+            val substantial = !strict || shorter * 10 >= maxOf(joinedA.length, joinedB.length) * 6
+            if (shorter >= 4 && substantial && (joinedA.contains(joinedB) || joinedB.contains(joinedA))) return true
+            if (a.size < 2 || b.size < 2) return false
+            val shared = a.toSet().intersect(b.toSet()).size.toDouble()
+            return shared / minOf(a.toSet().size, b.toSet().size) >= .75
+        }
+    }
+}

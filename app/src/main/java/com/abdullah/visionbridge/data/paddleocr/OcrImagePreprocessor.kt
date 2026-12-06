@@ -131,8 +131,31 @@ object OcrImagePreprocessor {
     }
 
     /** Packs an upright line crop for a recognition head. */
-    fun toRecognitionTensor(crop: Bitmap): Tensor =
-        toTensor(crop, SYMMETRIC_MEAN, SYMMETRIC_STD)
+    fun toRecognitionTensor(crop: Bitmap, normalizePolarity: Boolean = false): Tensor =
+        toTensor(crop, SYMMETRIC_MEAN, SYMMETRIC_STD, invertLightOnDark = normalizePolarity)
+
+    /** Below this median luminance a line crop is light print on a dark ground. */
+    const val LIGHT_ON_DARK_MEDIAN = 110
+
+    /**
+     * True when the crop's median luminance is dark, which for a tight line crop means the glyphs
+     * are the light pixels. The recognizers were trained on dark print; a phone screen in dark mode
+     * read inverted recovered "النقية" and "والثلاجات" that the plain crop misspelled.
+     */
+    fun isLightOnDark(pixels: IntArray): Boolean {
+        if (pixels.isEmpty()) return false
+        val histogram = IntArray(256)
+        for (pixel in pixels) histogram[luminance(pixel)]++
+        var seen = 0
+        for (level in 0 until 256) {
+            seen += histogram[level]
+            if (seen * 2 >= pixels.size) return level < LIGHT_ON_DARK_MEDIAN
+        }
+        return false
+    }
+
+    private fun luminance(pixel: Int): Int =
+        (((pixel shr 16) and 0xFF) * 299 + ((pixel shr 8) and 0xFF) * 587 + (pixel and 0xFF) * 114) / 1000
 
     /**
      * Packs a line crop for the orientation classifier, which takes one fixed input size. A crop
@@ -156,11 +179,15 @@ object OcrImagePreprocessor {
         mean: FloatArray,
         std: FloatArray,
         paddedWidth: Int = bitmap.width,
+        invertLightOnDark: Boolean = false,
     ): Tensor {
         val width = bitmap.width
         val height = bitmap.height
         val pixels = IntArray(width * height)
         bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+        if (invertLightOnDark && isLightOnDark(pixels)) {
+            for (index in pixels.indices) pixels[index] = pixels[index] xor 0x00FFFFFF
+        }
 
         val plane = paddedWidth * height
         val data = FloatArray(3 * plane)

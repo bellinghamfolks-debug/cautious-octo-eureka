@@ -23,6 +23,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.view.WindowManager
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import androidx.core.app.ServiceCompat
 import com.abdullah.visionbridge.R
 import com.abdullah.visionbridge.VisionBridgeApp
@@ -141,16 +142,42 @@ class MediaProjectionService : Service() {
     private var activeViewport: Viewport.Rect? = null
     private var lastViewportProbeAtElapsedMs = 0L
 
+    private var screenHold: android.os.PowerManager.WakeLock? = null
+    private var screenStateReceiver: android.content.BroadcastReceiver? = null
+    @Volatile private var lastScreenOffAtElapsedMs = 0L
+
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
-            DiagnosticHub.record("PROJECTION_SYSTEM_STOPPED")
+            // Why Android ended the session, recorded before anything is released. Both automatic
+            // stops in the 06 Dec 2026 bundle came 121.7 s after the start, behind a run of fully
+            // black frames, which is what a screen timing out looks like; the log could not say so.
+            val power = getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+            val keyguard = getSystemService(Context.KEYGUARD_SERVICE) as? android.app.KeyguardManager
+            val interactive = power?.isInteractive
+            val locked = keyguard?.isKeyguardLocked
+            val now = SystemClock.elapsedRealtime()
+            val screenWentOff = interactive == false || locked == true ||
+                (lastScreenOffAtElapsedMs > 0L && now - lastScreenOffAtElapsedMs < 5_000L)
+            DiagnosticHub.record("PROJECTION_SYSTEM_STOPPED", mapOf(
+                "screenInteractive" to interactive,
+                "keyguardLocked" to locked,
+                "sinceScreenOffMs" to lastScreenOffAtElapsedMs.takeIf { it > 0L }?.let { now - it },
+                "screenHoldActive" to (screenHold?.isHeld == true),
+                "likelyCause" to if (screenWentOff) "screen_off_or_locked" else "unknown_system_stop",
+            ))
+            val companionStopped = companionCapture
             releaseProjection(stopProjection = false, reason = "system_stopped_projection")
+            if (!companionStopped) postResumeNotification(screenWentOff)
             // Said out loud, and said after the release so the stop-speech inside it cannot cut the
             // notice off. A device session shows the projection dying and then 216 seconds of
             // silence: the message went to a screen, and the person holding the glasses had no way
             // to learn that the app had stopped working. It is spoken on the engine's own scope,
             // which outlives this service.
-            val message = if (companionCapture) "أوقف Android مشاركة الشاشة. لعودة الرفيق المبصر افتح التطبيق وابدأ من جديد." else PROJECTION_STOPPED_MESSAGE
+            val message = when {
+                companionStopped -> "أوقف Android مشاركة الشاشة. لعودة الرفيق المبصر افتح التطبيق وابدأ من جديد."
+                screenWentOff -> SCREEN_LOCK_STOPPED_MESSAGE
+                else -> PROJECTION_STOPPED_MESSAGE
+            }
             container.tts.speakUrgentNotice(message)
             container.runtime.stopped(message)
             stopSelf()
@@ -368,6 +395,7 @@ class MediaProjectionService : Service() {
                 ?: error("تعذر إنشاء جلسة MediaProjection")
             mediaProjection = projection
             projection.registerCallback(projectionCallback, captureHandler)
+            holdScreenOn()
 
             val (width, height, density) = initialCaptureSize()
             val reader = createImageReader(width, height)
@@ -1213,6 +1241,7 @@ class MediaProjectionService : Service() {
             if (stopProjection) runCatching { projection.stop() }
         }
         mediaProjection = null
+        releaseScreenHold()
         // Once the projection is gone this service may no longer post a mediaProjection-typed
         // foreground notification, so nothing may rebuild it after this point.
         foregroundStarted = false
@@ -1229,6 +1258,77 @@ class MediaProjectionService : Service() {
                 runBlocking(Dispatchers.IO) { DiagnosticHub.endSession(reason) }
             }
         }
+    }
+
+    /**
+     * Keeps the phone's screen on, dimmed, while the reader captures it.
+     *
+     * Android ends a MediaProjection session when the screen locks. With the phone held up to a
+     * page or carried for the glasses nobody touches it, so the screen timed out after two minutes
+     * and reading stopped mid-sentence (F000000423: 0.75 s of a 2 s clip played). A dim wake lock is
+     * the only screen-on hold a service without a window of its own can take; the platform marks
+     * it deprecated in favour of a window flag this service does not have.
+     */
+    @Suppress("DEPRECATION")
+    private fun holdScreenOn() {
+        if (companionCapture || screenHold?.isHeld == true) return
+        val power = getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager ?: return
+        screenHold = runCatching {
+            power.newWakeLock(
+                android.os.PowerManager.SCREEN_DIM_WAKE_LOCK or android.os.PowerManager.ON_AFTER_RELEASE,
+                "VisionBridge:reading-capture",
+            ).apply { setReferenceCounted(false); acquire(SCREEN_HOLD_LIMIT_MS) }
+        }.getOrNull()
+        if (screenStateReceiver == null) {
+            val receiver = object : android.content.BroadcastReceiver() {
+                override fun onReceive(context: Context, intent: Intent) {
+                    if (intent.action == Intent.ACTION_SCREEN_OFF) lastScreenOffAtElapsedMs = SystemClock.elapsedRealtime()
+                    DiagnosticHub.record("SCREEN_STATE_CHANGED", mapOf("action" to intent.action))
+                }
+            }
+            val filter = android.content.IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_USER_PRESENT)
+            }
+            runCatching { ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED) }
+                .onSuccess { screenStateReceiver = receiver }
+        }
+        DiagnosticHub.record("SCREEN_HOLD_ACQUIRED", mapOf("held" to (screenHold?.isHeld == true)))
+    }
+
+    private fun releaseScreenHold() {
+        screenHold?.let { lock -> runCatching { if (lock.isHeld) lock.release() } }
+        screenHold = null
+        screenStateReceiver?.let { receiver -> runCatching { unregisterReceiver(receiver) } }
+        screenStateReceiver = null
+    }
+
+    /**
+     * After Android ends the session, one notification action reopens the consent prompt directly.
+     * MediaProjection consent is single-use, so a fresh prompt is the only way back; this makes it
+     * a single step from the notification shade instead of a hunt for the start button.
+     */
+    private fun postResumeNotification(screenWentOff: Boolean) {
+        val resume = PendingIntent.getActivity(
+            this, 7,
+            Intent(this, MainActivity::class.java)
+                .setAction(MainActivity.ACTION_RESUME_READING)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val text = if (screenWentOff) SCREEN_LOCK_STOPPED_MESSAGE else PROJECTION_STOPPED_MESSAGE
+        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setContentTitle("توقفت القراءة")
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setContentIntent(resume)
+            .addAction(android.R.drawable.ic_media_play, "استئناف القراءة", resume)
+            .setAutoCancel(true)
+            .build()
+        runCatching { notificationManager.notify(RESUME_NOTIFICATION_ID, notification) }
+        DiagnosticHub.record("RESUME_NOTIFICATION_POSTED", mapOf("screenWentOff" to screenWentOff))
     }
 
     private fun resetFrameState() {
@@ -1532,6 +1632,13 @@ class MediaProjectionService : Service() {
 
         private const val PROJECTION_STOPPED_MESSAGE =
             "أوقف Android مشاركة الشاشة، لذلك توقفت القراءة. افتح VisionBridge واضغط ابدأ الالتقاط للسماح بها من جديد."
+
+        private const val SCREEN_LOCK_STOPPED_MESSAGE =
+            "توقفت القراءة لأن شاشة الهاتف انطفأت أو قُفلت فأنهى Android مشاركة الشاشة. لاستئنافها اضغط استئناف القراءة في الإشعار، أو افتح VisionBridge واضغط ابدأ الالتقاط."
+
+        /** Upper bound on the screen hold, so a lost release can never pin the screen on for good. */
+        private const val SCREEN_HOLD_LIMIT_MS = 4 * 60 * 60 * 1000L
+        private const val RESUME_NOTIFICATION_ID = 4107
 
         private const val SCREEN_OFF_MESSAGE =
             "شاشة الهاتف مطفأة، لذلك توقف وصول الصورة. شغّل الشاشة، ويفضل زيادة مهلة القفل التلقائي من إعدادات الهاتف."

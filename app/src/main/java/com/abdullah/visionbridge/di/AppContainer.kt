@@ -28,18 +28,13 @@ class AppContainer(context: Context) {
     val tts = BilingualTtsEngine(appContext,runtime.turnGate)
     private val liveAudio by lazy { LivePcmAudioPlayer() }
     val liveTransport by lazy {
-        GeminiLiveTransport(runtime, apiKeyStore, liveAudio, opticalEvidence = { image, detailed, focus, onLine ->
+        GeminiLiveTransport(runtime, apiKeyStore, liveAudio, opticalEvidence = { image, onLine ->
             localOcrEngine.ensureLoaded().getOrThrow()
             val rows = mutableListOf<TextGroundingGate.OpticalLine>()
-            var detailWindow = focus
-            fun evidence(boxes: Int) =
-                TextGroundingGate.Evidence("", 0f, boxes, rows.toList(), detailWindow)
+            fun evidence(boxes: Int) = TextGroundingGate.Evidence("", 0f, boxes, rows.toList())
             val result = localOcrEngine.read(
-                image, quality = LocalReadingQuality.FAST, livePreview = true, liveDetail = detailed,
-                detailWindow = focus, onDetected = { boxes, window ->
-                    detailWindow = window
-                    onLine(evidence(boxes))
-                },
+                image, quality = LocalReadingQuality.FAST, livePreview = true,
+                onDetected = { boxes -> onLine(evidence(boxes)) },
             ) { row, confidence, boxes ->
                 if (confidence.isFinite() && confidence >= .74f && row.isNotBlank()) {
                     rows += TextGroundingGate.OpticalLine(row, confidence)

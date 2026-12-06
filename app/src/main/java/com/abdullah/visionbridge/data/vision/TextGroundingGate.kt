@@ -2,14 +2,12 @@ package com.abdullah.visionbridge.data.vision
 
 import java.text.Normalizer
 import java.util.Locale
-import com.abdullah.visionbridge.data.paddleocr.TextDetailWindow
 
 /** Optical evidence is independent of the model's self-reported confidence. */
 object TextGroundingGate {
     data class Evidence(
         val text: String, val confidence: Float, val detectedBoxes: Int,
         val recognizedLines: List<OpticalLine> = emptyList(),
-        val detailWindow: TextDetailWindow? = null,
     )
 
     data class OpticalLine(val text: String, val confidence: Float)

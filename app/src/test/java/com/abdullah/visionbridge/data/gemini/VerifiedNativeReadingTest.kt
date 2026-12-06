@@ -18,7 +18,8 @@ class VerifiedNativeReadingTest {
 
     @Test fun anEmptyAudioResponseDoesNotBlockTheFollowingLine() {
         val voice = LiveReadingVoice()
-        voice.prepare("الحليب 15 ريال\nWater", "")
+        voice.prepare("الحليب 15 ريال", "")
+        voice.prepare("Water", "")
         assertEquals("الحليب 15 ريال", voice.next())
         assertTrue(voice.retry())
         assertFalse(voice.retry())
@@ -36,9 +37,13 @@ class VerifiedNativeReadingTest {
     }
 
     @Test fun sameViewQueuesNewPhrasesWithoutReplayingHeardOnes() {
-        val previous = setOf(listOf("كريم", "مرطب"))
-        val voice = LiveReadingVoice(previous)
-        voice.prepare("كريم مرطب\nللبشرة الجافة", "", voice.priorSpoken)
+        val page = LiveReadingPage()
+        page.observe(listOf("كريم مرطب"), 0L)
+        page.markHeard(listOf(listOf("كريم", "مرطب")))
+        val lines = listOf("كريم مرطب", "للبشرة الجافة")
+        assertEquals(LiveReadingPage.Decision.SAME_PAGE, page.observe(lines, 1_000L))
+        val voice = LiveReadingVoice()
+        voice.prepare(lines.filterNot(page::wasHeard).joinToString("\n"), "")
         assertEquals("للبشرة الجافة", voice.next())
         assertNull(voice.next())
     }
@@ -63,7 +68,7 @@ class VerifiedNativeReadingTest {
         assertEquals("Label", voice.next())
         val cues = generateSequence { voice.next() }.toList()
         assertTrue(cues.size > 1)
-        assertTrue(cues.all { it.length <= 96 })
+        assertTrue(cues.all { it.length <= LiveReadingVoice.MAX_PHRASE_CHARACTERS })
         assertEquals(tail, cues.joinToString(" "))
     }
 }

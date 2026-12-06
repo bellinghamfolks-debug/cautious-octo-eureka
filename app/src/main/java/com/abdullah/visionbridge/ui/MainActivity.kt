@@ -83,6 +83,7 @@ class MainActivity : ComponentActivity() {
                 "storesImages" to false,
             ),
         )
+        if (savedInstanceState == null) resumeReadingIfAsked(intent)
         setContent {
             val state = viewModel.uiState.collectAsStateWithLifecycle().value
             androidx.compose.runtime.LaunchedEffect(state.capture.companionActive, state.capture.isRunning) {
@@ -213,6 +214,20 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        resumeReadingIfAsked(intent)
+    }
+
+    /** The "resume reading" notification action: straight to the consent prompt, reading mode. */
+    private fun resumeReadingIfAsked(intent: Intent?) {
+        if (intent?.action != ACTION_RESUME_READING) return
+        intent.action = null
+        DiagnosticHub.record("USER_RESUME_FROM_NOTIFICATION")
+        if (!viewModel.uiState.value.capture.isRunning) beginCapture(companion = false)
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putBoolean("pendingCompanion", pendingCompanion)
         outState.putBoolean("requestingCapture", requestingCapture)
@@ -259,5 +274,9 @@ class MainActivity : ComponentActivity() {
     private fun launchProjectionConsent() {
         DiagnosticHub.record("SCREEN_CAPTURE_PERMISSION_PROMPT_OPENED")
         projectionLauncher.launch(projectionManager.createScreenCaptureIntent())
+    }
+
+    companion object {
+        const val ACTION_RESUME_READING = "com.abdullah.visionbridge.RESUME_READING"
     }
 }

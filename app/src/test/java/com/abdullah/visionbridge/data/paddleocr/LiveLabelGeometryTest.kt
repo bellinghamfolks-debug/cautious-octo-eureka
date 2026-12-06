@@ -14,7 +14,7 @@ class LiveLabelGeometryTest {
             if (x in 10..60 && abs(y - (.4 * x + 12)) < 3) .92f else 0f
         }
         assertNull(DbPostProcessor.extract(map, 80, 60, 1f, 1f, 80, 60).boxes.single().baseline)
-        val line = DbPostProcessor.extract(map, 80, 60, 1f, 1f, 80, 60, true).boxes.single().baseline
+        val line = DbPostProcessor.extractOriented(map, 80, 60, 1f, 1f, 80, 60).boxes.single().baseline
         assertNotNull(line)
         checkNotNull(line)
         assertEquals(.4f, (line.y1 - line.y0) / (line.x1 - line.x0), .03f)

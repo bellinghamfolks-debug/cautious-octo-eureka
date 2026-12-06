@@ -245,9 +245,7 @@ class PaddleOcrEngine(
         quality: LocalReadingQuality = LocalReadingQuality.AUTO,
         subjectScale: Double = 1.0,
         livePreview: Boolean = false,
-        liveDetail: Boolean = false,
-        detailWindow: TextDetailWindow? = null,
-        onDetected: ((Int, TextDetailWindow?) -> Unit)? = null,
+        onDetected: ((Int) -> Unit)? = null,
         onRecognizedLine: ((String, Float, Int) -> Unit)? = null,
     ): PaddleOcrResult = inferenceMutex.withLock {
         val active = sessions ?: throw NotPackagedException()
@@ -256,40 +254,31 @@ class PaddleOcrEngine(
             val started = SystemClock.elapsedRealtimeNanos()
             var page = bitmap
             try {
-            val activeWindow = detailWindow.takeIf { livePreview && liveDetail && bitmap.width >= 2 && bitmap.height >= 2 }
-            if (activeWindow != null) {
-                val left = (activeWindow.left * bitmap.width).toInt().coerceIn(0, bitmap.width - 2)
-                val top = (activeWindow.top * bitmap.height).toInt().coerceIn(0, bitmap.height - 2)
-                val right = (activeWindow.right * bitmap.width).toInt().coerceIn(left + 2, bitmap.width)
-                val bottom = (activeWindow.bottom * bitmap.height).toInt().coerceIn(top + 2, bitmap.height)
-                page = Bitmap.createBitmap(bitmap, left, top, right - left, bottom - top)
-            }
+            // The live reader reads the whole viewport in one pass. It used to alternate a 704-pixel
+            // preview with a 960-pixel pass over the densest cluster of small boxes; the cluster
+            // was rarely where the page starts, so the chemistry page was read from its middle and
+            // the refrigerator label's headings were skipped, and every second turn paid for the
+            // larger detector before saying anything.
             val scale = when {
                 advisoryProfile -> AdaptiveReadingScale.Decision(640, 640, "advisory_bounded", null, null)
-                livePreview -> AdaptiveReadingScale.Decision(
-                    if (liveDetail) 960 else 704, 960,
-                    when {
-                        activeWindow != null -> "live_dense_print_region"
-                        liveDetail -> "live_detail_fresh_frame"
-                        else -> "live_preview"
-                    }, null, null,
-                )
+                livePreview -> liveScale(page)
                 else -> resolutionFor(bitmap, quality, subjectScale)
             }
-            var detection = detect(active, page, scale.detectionLongEdge, estimateBaselines = livePreview)
+            var detection = detect(active, page, scale.detectionLongEdge, oriented = livePreview)
             currentCoroutineContext().ensureActive()
             var boxes = detection.boxes
-            if (livePreview) onDetected?.invoke(
-                boxes.size, activeWindow ?: TextDetailWindow.forDensePrint(boxes, page.width, page.height),
-            )
+            val frame = detection.frame ?: PageFrame.upright(page.width, page.height)
+            if (livePreview) onDetected?.invoke(boxes.size)
 
             // Deskew the page, then detect again. Straightening each crop instead pads a wide strip
             // vertically until the text is a sliver of the crop's height, which reads worse than
             // the tilt did: on a page tilted four degrees it produced no readable lines at all,
-            // while deskewing the page and re-detecting read every line exactly.
-            val skew = LineSkew.estimate(TextLineOrdering.groupIntoLines(boxes).map(::bounds))
-            val deskew = if (livePreview) 0f else skew.degrees
-            if (deskew != 0f && !advisoryProfile && !livePreview) {
+            // while deskewing the page and re-detecting read every line exactly. The live reader
+            // gets the same result without a second pass: its boxes are already in page coordinates
+            // and every crop is cut straight along its own line.
+            val skew = if (livePreview) null else LineSkew.estimate(TextLineOrdering.groupIntoLines(boxes).map(::bounds))
+            val deskew = skew?.degrees ?: 0f
+            if (deskew != 0f && !advisoryProfile) {
                 val straight = OcrImagePreprocessor.rotate(page, deskew)
                 if (straight !== page) {
                     page = straight
@@ -318,10 +307,11 @@ class PaddleOcrEngine(
                     // Recorded alongside the correction so a bundle can be argued with rather than
                     // guessed at: two page reads in the field were rotated by nearly 24 degrees and
                     // the events gave no way to tell a genuine tilt from a coincidental column.
-                    "skewMeasuredDegrees" to skew.measuredDegrees,
-                    "skewCorrelation" to skew.correlation,
-                    "skewLineCount" to skew.lineCount,
-                    "skewAnchor" to skew.anchor,
+                    "skewMeasuredDegrees" to skew?.measuredDegrees,
+                    "skewCorrelation" to skew?.correlation,
+                    "skewLineCount" to skew?.lineCount,
+                    "skewAnchor" to skew?.anchor,
+                    "pageAngleDegrees" to Math.toDegrees(frame.angle.toDouble()),
                     "quality" to quality.name,
                     "detectionLongEdge" to scale.detectionLongEdge,
                     "xnnpack" to xnnpackEnabled,
@@ -345,8 +335,8 @@ class PaddleOcrEngine(
             // recognizer shown a single letter has nothing to condition on.
             // Skew is measured from a line's own boxes before they are merged, because merging
             // collapses the very arrangement the angle is read from.
-            val visualRows = TextLineOrdering.groupIntoLines(boxes).map(TextLineOrdering::mergeAdjacent)
-            val grouped = if (livePreview) visualRows.flatMap(TextLineOrdering::separateColumns) else visualRows
+            val grouped = if (livePreview) TextLayout.readingUnits(boxes, frame)
+                else TextLineOrdering.groupIntoLines(boxes).map(TextLineOrdering::mergeAdjacent)
             DiagnosticHub.record(
                 "PPOCR_BOXES_MERGED",
                 mapOf(
@@ -369,7 +359,7 @@ class PaddleOcrEngine(
                 }
                 val selected = if(advisoryProfile) line.take((2-cropsRead).coerceAtLeast(0)) else line
                 cropsRead += selected.size
-                val recognized = readLine(active, page, selected, scale.recognitionMaxWidth, livePreview)
+                val recognized = readLine(active, page, selected, scale.recognitionMaxWidth, if (livePreview) frame else null)
                 if (recognized != null && onRecognizedLine != null) {
                     currentCoroutineContext().ensureActive()
                     if (recognized.size == selected.size && recognized.all { it.confidence >= .76f }) {
@@ -407,6 +397,22 @@ class PaddleOcrEngine(
                 if (page !== bitmap) page.recycle()
             }
         }
+    }
+
+    /**
+     * One live detection size, chosen from the text the previous frame showed.
+     *
+     * Small print needs the larger detector: on the chemistry page 960 pixels found every line
+     * where 704 lost a third of them. Large print does not, and the larger pass costs the device
+     * well over a second, so a page whose median line was tall enough at the last frame is
+     * detected at the smaller size.
+     */
+    private fun liveScale(page: Bitmap): AdaptiveReadingScale.Decision {
+        val longEdge = maxOf(page.width, page.height).coerceAtLeast(1)
+        val measured = lastTextHeight
+        val large = measured != null && measured * LIVE_SMALL_EDGE / longEdge >= LIVE_LARGE_TEXT_MAP_PIXELS
+        return if (large) AdaptiveReadingScale.Decision(LIVE_SMALL_EDGE, 960, "live_large_print", measured, null)
+            else AdaptiveReadingScale.Decision(LIVE_FULL_EDGE, 960, "live_full_frame", measured, null)
     }
 
     /** The rectangle enclosing a whole line, which is what page skew is measured from. */
@@ -478,7 +484,7 @@ class PaddleOcrEngine(
         active: Sessions,
         bitmap: Bitmap,
         detectionLongEdge: Int,
-        estimateBaselines: Boolean = false,
+        oriented: Boolean = false,
     ): DbPostProcessor.Detection {
         val input = OcrImagePreprocessor.prepareForDetection(bitmap, detectionLongEdge)
         val tensor = input.tensor
@@ -491,16 +497,10 @@ class PaddleOcrEngine(
             // DB emits [1, 1, H, W]; the last two dimensions are the probability map.
             val mapHeight = shape[shape.size - 2].toInt()
             val mapWidth = shape[shape.size - 1].toInt()
-            DbPostProcessor.extract(
-                probability = output,
-                mapWidth = mapWidth,
-                mapHeight = mapHeight,
-                scaleX = input.scaleX * (tensor.width.toFloat() / mapWidth),
-                scaleY = input.scaleY * (tensor.height.toFloat() / mapHeight),
-                sourceWidth = bitmap.width,
-                sourceHeight = bitmap.height,
-                estimateBaselines = estimateBaselines,
-            )
+            val scaleX = input.scaleX * (tensor.width.toFloat() / mapWidth)
+            val scaleY = input.scaleY * (tensor.height.toFloat() / mapHeight)
+            if (oriented) DbPostProcessor.extractOriented(output, mapWidth, mapHeight, scaleX, scaleY, bitmap.width, bitmap.height)
+            else DbPostProcessor.extract(output, mapWidth, mapHeight, scaleX, scaleY, bitmap.width, bitmap.height)
         }
     }
 
@@ -510,14 +510,14 @@ class PaddleOcrEngine(
         bitmap: Bitmap,
         line: List<TextBox>,
         maxCropWidth: Int,
-        rectifyTilt: Boolean,
+        liveFrame: PageFrame?,
     ): List<LineReading>? {
         // Box and reading stay paired. Recognition drops boxes it cannot read, so ordering the boxes
         // separately and matching them back up by position would shift every word after the first
         // failure onto the wrong box.
         val read = line.mapNotNull { box ->
             currentCoroutineContext().ensureActive()
-            readBox(active, bitmap, box, maxCropWidth, rectifyTilt)?.let { box to it }
+            readBox(active, bitmap, box, maxCropWidth, liveFrame)?.let { box to it }
         }
         if (read.isEmpty()) return null
 
@@ -531,25 +531,23 @@ class PaddleOcrEngine(
         bitmap: Bitmap,
         box: TextBox,
         maxCropWidth: Int,
-        rectifyTilt: Boolean,
+        liveFrame: PageFrame?,
     ): LineReading? {
-        // Cursive initials and the dots at the ends of Arabic words can lie outside DB's
-        // connected component. Reserve a little side space only for the camera reader.
-        val sideSpace = if (rectifyTilt) (box.height * .27f).toInt().coerceIn(2, 20) else 0
-        val padded = box.expanded(BOX_PADDING_PIXELS + sideSpace, bitmap.width, bitmap.height,
-            vertical = BOX_PADDING_PIXELS)
-        val cropped = (if (rectifyTilt) box.baseline?.let {
-            OcrImagePreprocessor.rectifiedLine(bitmap, it, RECOGNITION_HEIGHT, maxCropWidth, extraSideSpace = .27f)
+        val cropped = (if (liveFrame != null) {
+            // Cut straight along the line, padded a few pixels so a crop never ends on a glyph.
+            OcrImagePreprocessor.rectifiedLine(
+                bitmap, TextLayout.padded(box, BOX_PADDING_PIXELS.toFloat(), liveFrame), RECOGNITION_HEIGHT, maxCropWidth,
+            )
         } else null) ?: OcrImagePreprocessor.cropLine(
             source = bitmap,
-            box = padded,
+            box = box.expanded(BOX_PADDING_PIXELS, bitmap.width, bitmap.height),
             targetHeight = RECOGNITION_HEIGHT,
             maxWidth = maxCropWidth,
         ) ?: return null
 
         val upright = uprightCrop(active, cropped)
         try {
-            val crop = OcrImagePreprocessor.toRecognitionTensor(upright)
+            val crop = OcrImagePreprocessor.toRecognitionTensor(upright, normalizePolarity = liveFrame != null)
 
             // The Arabic head is multilingual, so it runs first and can settle a crop by itself —
             // but only one that is Arabic all the way through. The moment a Latin character appears
@@ -703,6 +701,13 @@ class PaddleOcrEngine(
         const val PROBE_LONG_EDGE = 512
 
         const val MAX_CROPS_PER_FRAME = 120
+
+        /** Live detection sizes; see [liveScale]. */
+        const val LIVE_FULL_EDGE = 960
+        const val LIVE_SMALL_EDGE = 704
+
+        /** A line this many pixels tall in the 704 map is comfortably detectable there. */
+        const val LIVE_LARGE_TEXT_MAP_PIXELS = 26f
 
         /** The orientation classifier's fixed input, and PaddleOCR's own 0.9 decision threshold. */
         const val ORIENTATION_HEIGHT = 48
