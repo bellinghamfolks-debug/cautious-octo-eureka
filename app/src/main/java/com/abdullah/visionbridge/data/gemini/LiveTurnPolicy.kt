@@ -181,6 +181,19 @@ object LiveTurnPolicy {
     /** How long a view that came back with no legible text waits before it is looked at again. */
     const val EMPTY_READING_RETRY_MS = 3_000L
 
+    /** The longest a view with nothing to read waits between looks. */
+    const val EMPTY_READING_RETRY_MAX_MS = 12_000L
+
+    /**
+     * The wait before looking again at a view that has come back empty [emptyAnswers] times.
+     *
+     * Doubling, from three seconds to twelve. In the build-85 bundle a bare floor was sent every
+     * 3.8 to 4.7 s, and every look was answered aloud. The first retry stays quick, because a held
+     * page takes a moment to come into focus; a wall that stays a wall is asked about less and less.
+     */
+    fun emptyRetryMs(emptyAnswers: Int): Long =
+        (EMPTY_READING_RETRY_MS shl (emptyAnswers - 1).coerceIn(0, 2)).coerceAtMost(EMPTY_READING_RETRY_MAX_MS)
+
     /**
      * Whether the view already answered may be sent again, before the tracker has seen it change.
      *
@@ -194,10 +207,11 @@ object LiveTurnPolicy {
         inFlight: Boolean,
         lastAnswerHadText: Boolean,
         sinceLastSentMs: Long,
+        emptyAnswers: Int = 1,
     ): Boolean = when {
         inFlight -> false
         mode == AnalysisMode.SCENE_DESCRIPTION -> true
-        else -> !lastAnswerHadText && sinceLastSentMs >= EMPTY_READING_RETRY_MS
+        else -> !lastAnswerHadText && sinceLastSentMs >= emptyRetryMs(emptyAnswers)
     }
 
     // endregion

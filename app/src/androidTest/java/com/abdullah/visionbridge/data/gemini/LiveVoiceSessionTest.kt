@@ -150,10 +150,11 @@ class LiveVoiceSessionTest {
             BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size).also { assertTrue(it.width > 0) }.recycle()
             assertTrue(wire.lastInstruction().contains("from the beginning"))
 
-            // The model's own voice plays as it arrives: no phrase-by-phrase readback.
+            // The model's own voice plays as it arrives once its first words show it is reading:
+            // no phrase-by-phrase readback.
+            wire.message(words("Dose twenty seven milligrams. Free delivery."))
             wire.message(pcm)
             assertEquals(1, audio.accepted)
-            wire.message(words("Dose twenty seven milligrams. Free delivery."))
             wire.message(pcm)
             wire.message(report)
             wire.message(done)
@@ -172,7 +173,7 @@ class LiveVoiceSessionTest {
             // A new view is told what was heard, so the same page is not read twice.
             s.retire(interrupt = true)
             s.submit(crop, settings)
-            assertTrue(wire.lastInstruction().contains("do not read it again"))
+            assertTrue(wire.lastInstruction().contains("«نفس النص»"))
             assertTrue(wire.lastInstruction().contains("Free delivery"))
 
             // Late output of a retired view is never played.
@@ -191,10 +192,14 @@ class LiveVoiceSessionTest {
         try {
             val wire = s.connect(settings)
             s.submit(frame, settings)
-            wire.message(pcm); wire.message(words("Premium cream 77 litres"))
+            wire.message(pcm)
+            // Audio waits for the opening words, which arrive with it, then plays.
+            assertEquals(0, audio.accepted)
+            wire.message(words("Premium cream 77 litres"))
             assertEquals(1, audio.accepted)
 
-            // A slight movement does not cut the reading, and the next view waits for it.
+            // Slight movements do not cut the reading, and the next view waits for it.
+            s.retire(interrupt = false)
             s.retire(interrupt = false)
             wire.message(pcm)
             assertEquals(2, audio.accepted)
@@ -210,10 +215,28 @@ class LiveVoiceSessionTest {
             wire.message(pcm)
             assertEquals(2, audio.accepted)
             wire.message(interrupted)
+            // The old turn's own turnComplete follows its interruption, and does not end this one.
+            wire.message(done)
+            wire.message(words("Price 15"))
             wire.message(pcm)
             assertEquals(3, audio.accepted)
             wire.message(done)
             assertTrue(s.wires.isEmpty())
+
+            // «لا يوجد نص» is heard once until something is read again; «نفس النص» never.
+            suspend fun statusTurn(reply: String) {
+                s.retire(interrupt = true)
+                s.submit(frame, settings)
+                wire.message(words(reply)); wire.message(pcm); wire.message(done)
+            }
+            statusTurn("لا يوجد نص.")
+            assertEquals(4, audio.accepted)
+            // Nothing to continue from after an empty view.
+            statusTurn("لا يوجد نص.")
+            assertTrue(wire.lastInstruction().contains("from the beginning"))
+            assertEquals(4, audio.accepted)
+            statusTurn("نفس النص.")
+            assertEquals(4, audio.accepted)
 
             // Describing still streams its own voice.
             s.live.stop(); s.runtime.turnGate.invalidate()
@@ -221,7 +244,7 @@ class LiveVoiceSessionTest {
             val sceneWire = s.connect(scene)
             s.submit(frame, scene)
             sceneWire.message(pcm); sceneWire.message(words("وصف")); sceneWire.message(done)
-            assertEquals(4, audio.accepted)
+            assertEquals(5, audio.accepted)
             assertEquals("وصف", s.runtime.state.value.lastResult?.text)
         } finally { s.live.stop(); frame.recycle() }
     }

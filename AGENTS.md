@@ -71,7 +71,11 @@ assert on-device behaviour from unit tests alone.
 - `data/gemini/CloudReading.kt`: the verbatim reading instructions and the continuation rule. Where a
   moved camera resumes is decided by text: the audio playhead says how much of the answer played, and
   the last heard words go to the next turn ("continue after these words if it is the same text").
-  A page that was read to its end is not re-sent while the camera stays on it.
+  A page that was read to its end is not re-sent while the camera stays on it. A reply's audio waits
+  for its first words: «نفس النص» is never played, «لا يوجد نص» and «قرّب» once until something is
+  read again. A slow pan with the page still in frame never cuts a reading, and the model's
+  `interrupted > turnComplete` pair after a superseded turn is consumed whole. A reply that loops
+  ("200 200 200 200") stops being played. Continuation is never offered after an empty view.
 - `data/gemini/NumberCheck.kt`: the phone reads the same pixels in the background only to check the
   numbers the model reported through `report_visible_text`. It warns, with the system voice, after
   the reading, and only when it is sure (confident line, print ≥ 18 px). It never speaks the page.

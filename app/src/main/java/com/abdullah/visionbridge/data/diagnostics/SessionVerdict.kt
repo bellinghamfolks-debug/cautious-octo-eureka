@@ -328,7 +328,9 @@ object SessionVerdict {
         val ordered = events.filter { it.epochMs > 0 }.sortedBy { it.epochMs }
         var worstGapMs = 0L
         var worstAt = 0L
-        var paused = false
+        // Nothing is expected of an app that is not capturing: a session made only of background
+        // heartbeats (build 85's "automatic" session, 151 s between beats) is idle, not frozen.
+        var paused = ordered.none { it.type in setOf("SESSION_START", "PROJECTION_STARTED", "FRAME_ACQUIRED") }
         for (index in 1 until ordered.size) {
             val before = ordered[index - 1].type
             if (before in setOf("USER_STOP_CAPTURE", "PROJECTION_RELEASED", "SESSION_END")) paused = true

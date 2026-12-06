@@ -81,7 +81,8 @@ object DiagnosticHub {
     }
 
     private val commands = Channel<Command>(Channel.UNLIMITED)
-    private val playbackWrites = java.util.concurrent.Semaphore(6)
+    // Twelve: build 85 skipped nine clips, among them every long reading, at six.
+    private val playbackWrites = java.util.concurrent.Semaphore(12)
     private val readingAudioEnabled = MutableStateFlow(false)
     val readingAudioEvidence = readingAudioEnabled.asStateFlow()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)

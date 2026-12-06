@@ -16,7 +16,7 @@ object LiveVerdict {
 
     fun analyse(events: List<Event>): List<Finding> = listOfNotNull(
         modelStruckAfterAnswering(events),
-        readingSpokenByModelVoice(events),
+        readingLooped(events),
         exactTextNeverSpoken(events),
         readingAudioDidNotPlay(events),
         answerDiscarded(events),
@@ -54,22 +54,19 @@ object LiveVerdict {
         )
     }
 
-    /** The model's own voice was played, or took the page's place, during a reading. */
-    private fun readingSpokenByModelVoice(events: List<Event>): Finding? {
-        val played = events.count {
-            it.type == "LIVE_FIRST_AUDIO_PACKET" &&
-                it.text("mode") == READING &&
-                it.flag("readingCue") != true &&
-                it.flag("played") != false
-        }
-        val displaced = events.count { it.type == "LIVE_TOOL_TEXT_NOT_SPOKEN" }
-        if (played + displaced == 0) return null
+    /**
+     * The reading voice fell into repeating itself. Since build 85 the model's own voice is the
+     * reader, so its voice in reading mode is expected; a loop ("200 200 200 200") is not.
+     */
+    private fun readingLooped(events: List<Event>): Finding? {
+        val loops = events.count { it.type == "LIVE_READING_LOOP_STOPPED" }
+        if (loops == 0) return null
         return Finding(
-            code = "READING_SPOKEN_BY_MODEL_VOICE",
-            severity = Severity.FATAL,
-            headline = "صوت النموذج قرأ في وضع القراءة بدل النص الحرفي.",
-            measurement = "$played دوراً شُغِّل فيه صوت النموذج، و$displaced نصاً حرفياً لم يُنطق بسببه.",
-            evidence = listOf("LIVE_FIRST_AUDIO_PACKET", "LIVE_TOOL_TEXT_NOT_SPOKEN"),
+            code = "READING_LOOP_STOPPED",
+            severity = Severity.MAJOR,
+            headline = "صوت القراءة كرر الكلمات نفسها في حلقة، فأوقف التطبيق تشغيلها.",
+            measurement = "$loops حلقة تكرار أوقفت.",
+            evidence = listOf("LIVE_READING_LOOP_STOPPED"),
         )
     }
 

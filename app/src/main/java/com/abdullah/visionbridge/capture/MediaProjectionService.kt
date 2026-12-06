@@ -1398,7 +1398,14 @@ class MediaProjectionService : Service() {
             if (method == ScreenKeeper.Method.UNAVAILABLE && !screenKeeperAdviceGiven) {
                 screenKeeperAdviceGiven = true
                 container.runtime.notice(SCREEN_KEEPER_ADVICE)
-                container.tts.speakUrgentNotice(SCREEN_KEEPER_ADVICE)
+                // Spoken once a day, not every session: in build 85 it was read over the first
+                // reading of the session, two sentences long, every time capture started.
+                val prefs = getSharedPreferences(ADVICE_PREFS, MODE_PRIVATE)
+                val today = System.currentTimeMillis() / 86_400_000L
+                if (prefs.getLong(ADVICE_SPOKEN_DAY, -1L) != today) {
+                    prefs.edit().putLong(ADVICE_SPOKEN_DAY, today).apply()
+                    container.tts.speakUrgentNotice(SCREEN_KEEPER_ADVICE)
+                }
             }
         }
     }
@@ -1747,9 +1754,11 @@ class MediaProjectionService : Service() {
         private const val SCREEN_HOLD_LIMIT_MS = 4 * 60 * 60 * 1000L
         private const val RESUME_NOTIFICATION_ID = 4107
         const val COMPANION_MICROPHONE_REFUSED = "تعذر فتح الميكروفون للرفيق من هنا. افتح VisionBridge واختر الرفيق من شاشته."
-        /** Spoken once per process when nothing can keep the display on during a capture. */
+        /** Shown once per process and spoken once a day when nothing can keep the display on. */
         const val SCREEN_KEEPER_ADVICE = "حتى لا تنطفئ الشاشة وتتوقف القراءة، فعّل اختصار VisionBridge في إعدادات تسهيل الاستخدام، أو اسمح له بالظهور فوق التطبيقات."
         @Volatile private var screenKeeperAdviceGiven = false
+        private const val ADVICE_PREFS = "screen_keeper_advice"
+        private const val ADVICE_SPOKEN_DAY = "spoken_day"
 
         private const val SCREEN_OFF_MESSAGE =
             "شاشة الهاتف مطفأة، لذلك توقف وصول الصورة. شغّل الشاشة، ويفضل زيادة مهلة القفل التلقائي من إعدادات الهاتف."

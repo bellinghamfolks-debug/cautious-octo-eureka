@@ -278,6 +278,7 @@ class LivePcmAudioPlayer : LiveAudioOutput {
     }
 
     override fun interrupt(reason: String) = synchronized(trackLock) {
+        val started = SystemClock.elapsedRealtimeNanos()
         epoch.incrementAndGet()
         firstPlayedEpoch.set(Long.MIN_VALUE)
         queuedMs = 0
@@ -288,7 +289,9 @@ class LivePcmAudioPlayer : LiveAudioOutput {
             runCatching { track.flush() }
         }
         writtenFrames = 0
-        DiagnosticHub.record("LIVE_AUDIO_FLUSHED", mapOf("reason" to reason))
+        // Measured because build 85 showed up to 0.97 s between a cut and the next turn going out.
+        DiagnosticHub.record("LIVE_AUDIO_FLUSHED", mapOf("reason" to reason,
+            "durationMs" to (SystemClock.elapsedRealtimeNanos() - started) / 1_000_000.0))
     }
 
     override fun currentEpoch(): Long = epoch.get()

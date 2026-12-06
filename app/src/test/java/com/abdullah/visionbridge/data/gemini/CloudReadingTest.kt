@@ -18,12 +18,14 @@ class CloudReadingTest {
     @Test fun aMovedCameraContinuesAfterTheLastHeardWords() {
         val text = CloudReading.instruction(CloudReading.Continuation("سعة المجمد 77 لتر", finished = false), describe = false)
         assertTrue(text.contains("\"سعة المجمد 77 لتر\""))
-        assertTrue(text.contains("continue"))
+        assertTrue(text.contains("Only if those words are visible in this image"))
+        assertTrue(text.contains("Never continue from memory"))
     }
 
     @Test fun aFinishedPageIsNotReadAgain() {
         val text = CloudReading.instruction(CloudReading.Continuation("انتهى النص", finished = true), describe = true)
-        assertTrue(text.contains("do not read it again"))
+        assertTrue(text.contains("«نفس النص»"))
+        assertTrue(text.contains("Otherwise read"))
         assertTrue(text.contains("الوصف"))
     }
 
@@ -54,6 +56,58 @@ class CloudReadingTest {
         assertTrue(CloudReading.foundText("Price 15", null))
         assertFalse(CloudReading.foundText("anything", emptyList()))
         assertTrue(CloudReading.foundText("", listOf("Price 15")))
+    }
+}
+
+class CloudReadingOpeningTest {
+    private fun opening(text: String, final: Boolean = false) = CloudReading.opening(text, final)
+
+    @Test fun statusRepliesAreRecognisedFromTheirFirstWords() {
+        assertEquals(CloudReading.Opening.NO_TEXT, opening("لا يوجد نص."))
+        assertEquals(CloudReading.Opening.NO_TEXT, opening("لايوجد نص"))
+        assertEquals(CloudReading.Opening.NO_TEXT, opening("لا يوجدُ نصٌّ"))
+        assertEquals(CloudReading.Opening.SAME_TEXT, opening("نفس النص."))
+        assertEquals(CloudReading.Opening.COME_CLOSER, opening("النص صغير، قرّب قليلًا."))
+    }
+
+    @Test fun aReplyStillShortOfAPhraseWaitsUnlessItIsOver() {
+        assertEquals(CloudReading.Opening.UNDECIDED, opening("لا"))
+        assertEquals(CloudReading.Opening.UNDECIDED, opening("لا يو"))
+        assertEquals(CloudReading.Opening.UNDECIDED, opening(""))
+        assertEquals(CloudReading.Opening.READING, opening("لا", final = true))
+    }
+
+    @Test fun printIsAReadingEvenWhenItStartsLikeAStatus() {
+        assertEquals(CloudReading.Opening.READING, opening("Price 15"))
+        assertEquals(CloudReading.Opening.READING, opening("لا تترك الأطفال بدون رقابة"))
+        assertEquals(CloudReading.Opening.READING, opening("لا يوجد نص بديل لهذا المنتج في الأسواق اليوم"))
+        assertEquals(CloudReading.Opening.READING, opening("بطاقة كفاءة الطاقة"))
+    }
+
+    @Test fun aLoopIsFoundAndCutBackToOneSaying() {
+        val said = "Capacity of refrigerator Liters لتر 200 200 200 200 200"
+        assertTrue(CloudReading.loopStart(said) > 0)
+        assertEquals("Capacity of refrigerator Liters لتر 200", CloudReading.withoutLoop(said))
+        val phrase = "سعة المجمد 77 لتر سعة المجمد 77 لتر سعة المجمد 77 لتر"
+        assertEquals("سعة المجمد 77 لتر", CloudReading.withoutLoop(phrase))
+    }
+
+    @Test fun printThatRepeatsALittleIsNotALoop() {
+        assertEquals(-1, CloudReading.loopStart("200 200 Liters"))
+        assertEquals(-1, CloudReading.loopStart("A B C D E F G"))
+        assertEquals(-1, CloudReading.loopStart("Price 15 Price 15"))
+        assertEquals("Price 15", CloudReading.withoutLoop("Price 15"))
+    }
+
+    @Test fun emptyViewsAreAskedAboutLessAndLess() {
+        assertEquals(3_000L, LiveTurnPolicy.emptyRetryMs(1))
+        assertEquals(6_000L, LiveTurnPolicy.emptyRetryMs(2))
+        assertEquals(12_000L, LiveTurnPolicy.emptyRetryMs(3))
+        assertEquals(12_000L, LiveTurnPolicy.emptyRetryMs(9))
+        assertFalse(LiveTurnPolicy.resendsSameView(
+            com.abdullah.visionbridge.domain.model.AnalysisMode.TEXT_READING, false, false, 4_000L, emptyAnswers = 2))
+        assertTrue(LiveTurnPolicy.resendsSameView(
+            com.abdullah.visionbridge.domain.model.AnalysisMode.TEXT_READING, false, false, 6_500L, emptyAnswers = 2))
     }
 }
 
