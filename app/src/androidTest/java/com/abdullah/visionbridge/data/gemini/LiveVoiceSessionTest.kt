@@ -85,7 +85,7 @@ class LiveVoiceSessionTest {
         val runtime = CaptureRuntime()
         val evidence = CompletableDeferred<TextGroundingGate.Evidence>()
         val firstLine = CompletableDeferred<TextGroundingGate.Evidence>()
-        val live = GeminiLiveTransport(runtime, keys, audio, opticalEvidence = { image, _, _, publish ->
+        val live = GeminiLiveTransport(runtime, keys, audio, opticalEvidence = { image, publish ->
             assertTrue(image.width > 0 && image.height > 0)
             publish(firstLine.await())
             evidence.await()
@@ -167,7 +167,7 @@ class LiveVoiceSessionTest {
         val runtime = CaptureRuntime()
         val settings = AppSettings(describeAlongsideText = false)
         var captures = 0
-        val live = GeminiLiveTransport(runtime, keys, output, opticalEvidence = { _, _, _, _ ->
+        val live = GeminiLiveTransport(runtime, keys, output, opticalEvidence = { _, _ ->
             val rows = mutableListOf(
                 TextGroundingGate.OpticalLine("قدم مكعب", .797f),
                 TextGroundingGate.OpticalLine("Premium cream", .98f),
@@ -189,14 +189,15 @@ class LiveVoiceSessionTest {
             }
             assertTrue(wire.sent.none { it.toString().contains("inlineData") })
             assertEquals("قدم مكعب\nPremium cream\n77", runtime.state.value.lastResult?.text)
-            assertTrue(wire.sent.last().toString().contains("قدم مكعب"))
+            // One phrase carries the whole short label, and a bare number stays with the line
+            // above it instead of being spoken alone in a request of its own.
+            val first = wire.sent.last().toString()
+            assertTrue(first.contains("قدم مكعب") && first.contains("Premium cream: 77"))
+            val requests = wire.sent.count { it.has("clientContent") }
             wire.message(pcm)
             assertEquals(1, output.packets.size)
             wire.message(done)
-            assertTrue(wire.sent.last().toString().contains("Premium cream"))
-            wire.message(pcm); wire.message(done)
-            assertTrue(wire.sent.last().toString().contains("77"))
-            wire.message(pcm); wire.message(done)
+            assertEquals(requests, wire.sent.count { it.has("clientContent") })
 
             // The pixels change slightly but the capture continues on the same visual generation.
             frame.eraseColor(0xff121212.toInt())
@@ -210,9 +211,11 @@ class LiveVoiceSessionTest {
             withTimeout(4000) {
                 while (wire.sent.none { it.has("clientContent") && it.toString().contains("For dry skin") }) delay(10)
             }
+            // Lines already heard on this view are not read again; only the new one is.
             assertEquals(1, wire.sent.count { it.has("clientContent") && it.toString().contains("Premium cream") })
+            assertFalse(wire.sent.last().toString().contains("Premium cream"))
             wire.message(pcm); wire.message(done)
-            assertEquals(4, output.packets.size)
+            assertEquals(2, output.packets.size)
             assertTrue(wires.isEmpty())
         } finally { live.stop(); frame.recycle() }
     }
