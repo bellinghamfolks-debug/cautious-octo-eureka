@@ -41,7 +41,7 @@ class AppContainer(context: Context) {
             onDetected = { boxes -> onLine(evidence(boxes)) },
         ) { row, confidence, boxes ->
             if (confidence.isFinite() && confidence >= .74f && row.isNotBlank()) {
-                rows += TextGroundingGate.OpticalLine(row, confidence)
+                rows += TextGroundingGate.OpticalLine(row, confidence, localOcrEngine.lastLineHeightPx)
                 onLine(evidence(boxes))
             }
         }

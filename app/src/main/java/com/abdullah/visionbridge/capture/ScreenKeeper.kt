@@ -47,8 +47,12 @@ object ScreenKeeper {
     /** What is keeping the screen on right now. */
     val current: Method get() = method
 
+    /** VisionBridge's accessibility service while it is connected; other overlays use it too. */
+    internal val accessibilityHost: AccessibilityService? get() = service
+
     fun serviceConnected(connected: AccessibilityService) {
         service = connected
+        FloatingModeButton.hostChanged()
         main.post {
             // A service that came up mid-session replaces the weaker application overlay.
             if (wanted && method != Method.ACCESSIBILITY_OVERLAY) {
@@ -61,6 +65,7 @@ object ScreenKeeper {
     fun serviceGone(gone: AccessibilityService) {
         if (service !== gone) return
         service = null
+        FloatingModeButton.hostChanged()
         main.post {
             if (method == Method.ACCESSIBILITY_OVERLAY) {
                 detach()

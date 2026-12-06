@@ -251,6 +251,7 @@ class MediaProjectionService : Service() {
             container.runtime.clearDeliveryStatus()
         }
         activeSettings = newSettings
+        if (!companionCapture && mediaProjection != null) ModeControl.entered(currentMode())
         if (viewportPolicyChanged && !companionCapture && mediaProjection != null) {
             prewarmReadingVerification(newSettings)
         }
@@ -286,30 +287,7 @@ class MediaProjectionService : Service() {
             }
             ACTION_START_COMPANION -> {
                 if (mediaProjection != null && !companionCapture) {
-                    companionCapture = true
-                    try {
-                        startAsForeground()
-                        captureHandler?.post {
-                            if (mediaProjection != null && companionSession == null) {
-                                frameJob?.cancel()
-                                synchronized(frameQueueLock) {
-                                    pendingFrame?.bitmap?.recycle()
-                                    pendingFrame = null
-                                }
-                                container.coordinator.stopSpeech()
-                                container.liveTransport.stop("companion_handover")
-                                if (diagnosticSessionOpen) {
-                                    diagnosticSessionOpen = false
-                                    runBlocking(Dispatchers.IO) { DiagnosticHub.endSession("companion_handover") }
-                                }
-                                openCaptureDiagnostics()
-                                startCompanionSession()
-                            }
-                        }
-                    } catch (_: SecurityException) {
-                        companionCapture = false
-                        container.runtime.notice("تعذر فتح الميكروفون. افتح الرفيق من شاشة التطبيق.")
-                    }
+                    enterCompanion()
                 } else if (mediaProjection == null) {
                     stopSelf()
                 }
@@ -422,6 +400,8 @@ class MediaProjectionService : Service() {
                 serviceScope.launch { container.liveTransport.preconnect(activeSettings) }
                 prewarmReadingVerification(activeSettings)
             }
+            ModeControl.attach(modeSwitcher, currentMode())
+            FloatingModeButton.show(this) { message -> container.tts.speakUrgentNotice(message) }
             DiagnosticHub.record(
                 "PROJECTION_STARTED",
                 settingsMap(activeSettings) + mapOf(
@@ -468,6 +448,97 @@ class MediaProjectionService : Service() {
         reportedCaptureGaps[reason] = now
         DiagnosticHub.record("CAPTURE_INPUT_GAP", mapOf("reason" to reason,
             "captureMode" to if (companionCapture) "SIGHT_COMPANION" else activeSettings.mode.name))
+    }
+
+    /** Hands the running capture to the companion; true when the microphone could be opened. */
+    private fun enterCompanion(): Boolean {
+        if (mediaProjection == null || companionCapture) return false
+        companionCapture = true
+        return try {
+            startAsForeground()
+            captureHandler?.post {
+                if (mediaProjection != null && companionSession == null) {
+                    frameJob?.cancel()
+                    synchronized(frameQueueLock) {
+                        pendingFrame?.bitmap?.recycle()
+                        pendingFrame = null
+                    }
+                    container.coordinator.stopSpeech()
+                    container.liveTransport.stop("companion_handover")
+                    if (diagnosticSessionOpen) {
+                        diagnosticSessionOpen = false
+                        runBlocking(Dispatchers.IO) { DiagnosticHub.endSession("companion_handover") }
+                    }
+                    openCaptureDiagnostics()
+                    startCompanionSession()
+                    ModeControl.entered(ModeControl.Mode.COMPANION)
+                }
+            }
+            true
+        } catch (_: SecurityException) {
+            companionCapture = false
+            container.runtime.notice(COMPANION_MICROPHONE_REFUSED)
+            container.tts.speakUrgentNotice(COMPANION_MICROPHONE_REFUSED)
+            false
+        }
+    }
+
+    /**
+     * Returns the running capture from the companion to reading or description, on the same
+     * screen-share permission: the companion is closed, the foreground service gives up the
+     * microphone, and analysis starts again in [mode].
+     */
+    private fun leaveCompanion(mode: AnalysisMode) {
+        if (!companionCapture) return
+        captureHandler?.post {
+            if (mediaProjection == null) return@post
+            companionSession?.close()
+            companionSession = null
+            companionCapture = false
+            if (diagnosticSessionOpen) {
+                diagnosticSessionOpen = false
+                runBlocking(Dispatchers.IO) { DiagnosticHub.endSession("companion_left") }
+            }
+            val settings = activeSettings.copy(mode = mode)
+            activeSettings = settings
+            runCatching { startAsForeground() }
+            resetFrameState()
+            container.coordinator.reset()
+            openCaptureDiagnostics()
+            holdScreenOn()
+            container.runtime.started()
+            container.runtime.setAnalysing(true)
+            serviceScope.launch {
+                container.settingsRepository.setMode(mode)
+                container.liveTransport.preconnect(settings)
+            }
+            prewarmReadingVerification(settings)
+            ModeControl.entered(if (mode == AnalysisMode.TEXT_READING) ModeControl.Mode.READING else ModeControl.Mode.DESCRIPTION)
+        }
+    }
+
+    /** Carries out a press of the mode button or the accessibility shortcut. */
+    private val modeSwitcher = object : ModeControl.Switcher {
+        override fun switchTo(mode: ModeControl.Mode) {
+            DiagnosticHub.record("MODE_SWITCH_REQUESTED", mapOf("to" to mode.name, "fromCompanion" to companionCapture))
+            when (mode) {
+                ModeControl.Mode.COMPANION -> if (!enterCompanion()) return
+                ModeControl.Mode.READING, ModeControl.Mode.DESCRIPTION -> {
+                    val target = if (mode == ModeControl.Mode.READING) AnalysisMode.TEXT_READING else AnalysisMode.SCENE_DESCRIPTION
+                    if (companionCapture) {
+                        leaveCompanion(target)
+                    } else {
+                        container.coordinator.stopSpeech()
+                        container.liveTransport.stop("mode_switched")
+                        container.runtime.setAnalysing(true)
+                        serviceScope.launch { container.settingsRepository.setMode(target) }
+                        ModeControl.entered(mode)
+                    }
+                }
+            }
+            container.runtime.notice(mode.announcement)
+            container.tts.speakUrgentNotice(mode.announcement)
+        }
     }
 
     private fun startCompanionSession() {
@@ -1225,7 +1296,15 @@ class MediaProjectionService : Service() {
         )
     }
 
+    private fun currentMode(): ModeControl.Mode = when {
+        companionCapture -> ModeControl.Mode.COMPANION
+        activeSettings.mode == AnalysisMode.TEXT_READING -> ModeControl.Mode.READING
+        else -> ModeControl.Mode.DESCRIPTION
+    }
+
     private fun releaseProjection(stopProjection: Boolean, reason: String) {
+        ModeControl.detach(modeSwitcher)
+        FloatingModeButton.hide()
         companionSession?.close()
         companionSession = null
         val hadProjection = mediaProjection != null || virtualDisplay != null || imageReader != null
@@ -1664,6 +1743,7 @@ class MediaProjectionService : Service() {
         /** Upper bound on the screen hold, so a lost release can never pin the screen on for good. */
         private const val SCREEN_HOLD_LIMIT_MS = 4 * 60 * 60 * 1000L
         private const val RESUME_NOTIFICATION_ID = 4107
+        const val COMPANION_MICROPHONE_REFUSED = "تعذر فتح الميكروفون للرفيق من هنا. افتح VisionBridge واختر الرفيق من شاشته."
         /** Spoken once per process when nothing can keep the display on during a capture. */
         const val SCREEN_KEEPER_ADVICE = "حتى لا تنطفئ الشاشة وتتوقف القراءة، فعّل اختصار VisionBridge في إعدادات تسهيل الاستخدام، أو اسمح له بالظهور فوق التطبيقات."
         @Volatile private var screenKeeperAdviceGiven = false

@@ -37,7 +37,6 @@ data class AppSettings(
     /** Add one contextual sentence only after a grounded text reading. */
     val describeAlongsideText: Boolean = false,
     /** How much of the captured image the on-device reader uses. Speed against fine print. */
-    val localReadingQuality: LocalReadingQuality = LocalReadingQuality.AUTO,
     /** Which mirrored-screen viewport is sent to OCR/Gemini. */
     val viewportMode: ViewportMode = ViewportMode.ESIGHT_TEXT_SAFE,
     /** Store the actual frame behind a failure in the diagnostic bundle. */

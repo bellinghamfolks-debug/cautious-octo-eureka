@@ -10,8 +10,8 @@
     <string name="notification_evidence_on">Enable diagnostic images</string>
     <string name="notification_evidence_off">Disable diagnostic images</string>
     <string name="evidence_shortcut_label">VisionBridge mode switch</string>
-    <string name="evidence_shortcut_summary">Switch between description, reading, and pause from any app</string>
-    <string name="evidence_shortcut_description">Press the accessibility shortcut to cycle between describing, reading, and pausing. The shortcut service receives button presses only.</string>
+    <string name="evidence_shortcut_summary">A floating mode button that moves between reading, description and the companion from any app</string>
+    <string name="evidence_shortcut_description">With this service on, the VisionBridge floating button appears while the screen is shared, with no further permission, and the screen stays on while reading. A press moves between reading, description and the companion, and the new mode is spoken. The system accessibility button does the same. This service reads no screen content and receives no events.</string>
     <string name="companion_start">Start Sight Companion</string>
     <string name="companion_stop">Stop Sight Companion</string>
     <string name="companion_privacy">While active, the companion sends your microphone audio and glasses view to Gemini. You can stop it from the notification.</string>

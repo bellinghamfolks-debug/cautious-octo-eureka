@@ -109,7 +109,6 @@ class MainActivity : ComponentActivity() {
                         onSpeechRateChange = viewModel::setSpeechRate,
                         onUseLocalOcrChange = viewModel::setUseLocalOcr,
                         onDescribeAlongsideTextChange = viewModel::setDescribeAlongsideText,
-                        onLocalReadingQualityChange = viewModel::setLocalReadingQuality,
                         onViewportModeChange = viewModel::setViewportMode,
                         onCaptureFailureEvidenceChange = viewModel::setCaptureFailureEvidence,
                         readingAudioEvidence = DiagnosticHub.readingAudioEvidence.collectAsStateWithLifecycle().value,

@@ -45,7 +45,6 @@ import com.abdullah.visionbridge.BuildConfig
 import com.abdullah.visionbridge.domain.model.AnalysisMode
 import com.abdullah.visionbridge.domain.model.AppSettings
 import com.abdullah.visionbridge.domain.model.CaptureProfile
-import com.abdullah.visionbridge.domain.model.LocalReadingQuality
 import com.abdullah.visionbridge.domain.model.SceneDescriptionStyle
 import com.abdullah.visionbridge.domain.model.ViewportMode
 import kotlin.math.roundToInt
@@ -67,7 +66,6 @@ fun VerifiedSettingsScreen(
     onSpeechRateChange: (Float) -> Unit,
     onUseLocalOcrChange: (Boolean) -> Unit,
     onDescribeAlongsideTextChange: (Boolean) -> Unit,
-    onLocalReadingQualityChange: (LocalReadingQuality) -> Unit,
     onViewportModeChange: (ViewportMode) -> Unit,
     onCaptureFailureEvidenceChange: (Boolean) -> Unit,
     readingAudioEvidence: Boolean,
@@ -142,15 +140,11 @@ fun VerifiedSettingsScreen(
                 SectionTitle("المحرك الفعلي")
                 Text(
                     if (state.settings.useLocalOcr && state.settings.mode == AnalysisMode.TEXT_READING) {
-                        "قراءة النص الحالية: PP-OCRv5 على الجهاز."
+                        "القراءة: على الجهاز بالكامل، والنطق بصوت أندرويد. لا يخرج شيء من الهاتف."
                     } else {
-                        "Gemini Live يقرأ ويصف بصوته المباشر. تُراجع كلمات القراءة على الجهاز قبل تشغيلها."
+                        "القراءة: يستخرج الهاتف النص وينطقه Gemini بصوته. الوصف والرفيق: عبر Gemini Live."
                     },
                     modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                )
-                Text(
-                    "حارس الدقة وعدم التخمين في Live مفعّل دائمًا، لذلك لا يوجد زر موثوقية شكلي ولا اختيار نموذج لا يستخدمه البث.",
-                    style = MaterialTheme.typography.bodyMedium,
                 )
 
                 SectionTitle("Gemini API Key")
@@ -239,21 +233,6 @@ fun VerifiedSettingsScreen(
                             checked = state.settings.describeAlongsideText,
                             onCheckedChange = onDescribeAlongsideTextChange,
                         )
-                    } else {
-                        SectionTitle("جودة PP-OCR")
-                        LocalReadingQuality.entries.sortedBy { if (it.adaptive) 0 else 1 }.forEach { quality ->
-                            val selected = state.settings.localReadingQuality == quality
-                            val label = when (quality) {
-                                LocalReadingQuality.AUTO -> "تلقائي"
-                                LocalReadingQuality.FAST -> "سريع"
-                                LocalReadingQuality.BALANCED -> "متوازن"
-                                LocalReadingQuality.MAXIMUM -> "أعلى دقة"
-                            }
-                            OutlinedButton(
-                                onClick = { onLocalReadingQualityChange(quality) },
-                                modifier = Modifier.fillMaxWidth().height(56.dp),
-                            ) { Text(if (selected) "✓ $label" else label) }
-                        }
                     }
 
                     SectionTitle("أسلوب التقاط النص")
@@ -331,6 +310,8 @@ fun VerifiedSettingsScreen(
                     },
                 )
 
+                FloatingModeButtonSection(onOpenAccessibilityShortcutSettings)
+
                 UnrestrictedRunningSection()
 
                 CompanionOptionsSection()
@@ -352,10 +333,6 @@ fun VerifiedSettingsScreen(
                     checked = state.settings.captureFailureEvidence,
                     onCheckedChange = onCaptureFailureEvidenceChange,
                 )
-                OutlinedButton(
-                    onClick = onOpenAccessibilityShortcutSettings,
-                    modifier = Modifier.fillMaxWidth().height(56.dp),
-                ) { Text("إسناد الزر العائم لحفظ اللقطات") }
                 OutlinedButton(
                     onClick = onDiscardEvidenceFrames,
                     modifier = Modifier.fillMaxWidth().height(56.dp),

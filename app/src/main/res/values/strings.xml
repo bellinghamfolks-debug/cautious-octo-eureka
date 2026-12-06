@@ -10,8 +10,8 @@
     <string name="notification_evidence_on">تشغيل حفظ اللقطات</string>
     <string name="notification_evidence_off">إيقاف حفظ اللقطات</string>
     <string name="evidence_shortcut_label">VisionBridge: تبديل الوضع</string>
-    <string name="evidence_shortcut_summary">زر يبدّل بين وصف المشهد وقراءة النص والإيقاف، من داخل أي تطبيق</string>
-    <string name="evidence_shortcut_description">يضيف VisionBridge إلى زر إمكانية الوصول العائم. الضغطة الأولى: وصف المشهد. الثانية: قراءة النص. الثالثة: إيقاف. ثم تعود الدورة من جديد، ويُنطق الوضع بعد كل ضغطة فلا حاجة لمغادرة التطبيق المفتوح. هذه الخدمة لا تقرأ محتوى الشاشة ولا تتلقى أي حدث منها؛ وظيفتها الوحيدة استقبال ضغطة الزر.</string>
+    <string name="evidence_shortcut_summary">زر أوضاع عائم ينقلك بين القراءة والوصف والرفيق من داخل أي تطبيق</string>
+    <string name="evidence_shortcut_description">عند تفعيل هذه الخدمة يظهر زر VisionBridge العائم أثناء مشاركة الشاشة دون أي إذن إضافي، وتبقى الشاشة مضاءة أثناء القراءة. الضغطة تنقلك بين القراءة والوصف والرفيق، ويُنطق الوضع بعد كل ضغطة. زر إمكانية الوصول في النظام يفعل الشيء نفسه. هذه الخدمة لا تقرأ محتوى الشاشة ولا تتلقى أي حدث منها.</string>
     <string name="companion_start">بدء الرفيق المبصر</string>
     <string name="companion_stop">إيقاف الرفيق المبصر</string>
     <string name="companion_privacy">يرسل الرفيق صوتك وصورة نافذة الكاميرا أو النظارة التي تشاركها إلى Gemini أثناء الجلسة. إذا اخترت الشاشة كاملة، تشارك ما يظهر عليها. يمكنك إيقافه من الإشعار.</string>

@@ -12,7 +12,8 @@ object TextGroundingGate {
         val unreadableLines: Int = 0,
     )
 
-    data class OpticalLine(val text: String, val confidence: Float)
+    /** [heightPx]: the line's height in the captured frame, 0 when unknown. */
+    data class OpticalLine(val text: String, val confidence: Float, val heightPx: Int = 0)
 
     /** The recognizer's legible lines can speak on the current frame, in either script. */
     fun liveReading(evidence: Evidence): String {

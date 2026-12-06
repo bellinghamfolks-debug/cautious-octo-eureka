@@ -161,6 +161,7 @@ class GeminiLiveTransport(
     // so a clearer view can add text without repeating what the user has already heard.
     /** What has been heard of the print in front of the camera; see [LiveReadingPage]. */
     private val page = LiveReadingPage()
+    private val consensus = LineConsensus { SystemClock.elapsedRealtime() }
     private val queuedCues = linkedMapOf<String, List<List<String>>>()
     private var opticalJob: Job? = null
 
@@ -451,7 +452,14 @@ class GeminiLiveTransport(
                 runtime.beginLiveFrame(model)
                 if (sendImage) watchFirstAnswer(bound, epoch, model)
                 if (reading != null) {
-                    verifyImage(bound, currentSocket, encoded.bytes)
+                    // The reader gets the captured pixels themselves. It used to decode the JPEG made
+                    // for the wire — scaled to 1440 px in the fast profile and compressed at quality
+                    // 88–90 — and that lossy round trip falls exactly on the strokes and dots of small
+                    // print. The image is not even sent in reading mode. A copy, because the caller
+                    // recycles the frame when this returns.
+                    val pixels = runCatching { bitmap.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
+                    if (pixels != null) verifyImage(bound, currentSocket, pixels)
+                    else verifyImage(bound, currentSocket, BitmapFactory.decodeByteArray(encoded.bytes, 0, encoded.bytes.size))
                 }
                 true
             }
@@ -1167,7 +1175,7 @@ class GeminiLiveTransport(
         }
     }
 
-    private fun verifyImage(turn: AnalysisTurn, owner: WebSocket, jpeg: ByteArray) {
+    private fun verifyImage(turn: AnalysisTurn, owner: WebSocket, frame: Bitmap?) {
         opticalJob?.cancel()
         opticalJob = watchdogScope.launch {
             val started = SystemClock.elapsedRealtime()
@@ -1205,7 +1213,7 @@ class GeminiLiveTransport(
                 }
             }
             val evidence = try {
-                val image = checkNotNull(BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size))
+                val image = checkNotNull(frame)
                 try {
                     val read = withTimeoutOrNull(OPTICAL_BUDGET_MS) {
                         opticalEvidence(image) {
@@ -1246,7 +1254,15 @@ class GeminiLiveTransport(
         if (opticalLines.isNotEmpty()) decidePage(turn, voice, opticalLines)
         val previous = voice.verifiedText
         val priorKeys = previous.lineSequence().map(TextGroundingGate::literalTokens).toSet()
-        var fresh = opticalLines.filter { TextGroundingGate.literalTokens(it) !in priorKeys }
+        val held = mutableListOf<String>()
+        var fresh = opticalLines.filter { TextGroundingGate.literalTokens(it) !in priorKeys }.filter { text ->
+            // A doubtful line — small print, or a number not read with near certainty — waits for a
+            // second, different frame to read it identically (see LineConsensus).
+            val line = optical.recognizedLines.firstOrNull { it.text.trim() == text } ?: return@filter true
+            if (page.wasHeard(text) || consensus.admit(line, turn.imageHash)) true else { held += text; false }
+        }
+        if (held.isNotEmpty() && voice.evidenceComplete) DiagnosticHub.record("LIVE_READING_AWAITING_SECOND_FRAME",
+            turn.fields() + mapOf("lines" to held.size))
         // A unit label ("LITERS لتر") waits for the value printed under it, so the two are spoken
         // together. It is released by the next row or by the end of the scan.
         if (!voice.evidenceComplete && fresh.isNotEmpty() && ReadingPhrases.mayPrecedeValue(fresh.last())) {
@@ -1284,6 +1300,19 @@ class GeminiLiveTransport(
             // A page of print — a book, a leaflet — ends with a word saying so, once, so the
             // listener knows to turn it; with the number of lines that could not be read rather
             // than a silent gap. A label or a product name is too short to be announced.
+            // Print the reader keeps finding and cannot read: one suggestion per page to come closer,
+            // which is the only thing that adds pixels. Never repeated on the same page.
+            if (speechEnabled && verified.isBlank() && !page.closerSuggested &&
+                optical.unreadableLines + consensus.unconfirmed() >= CLOSER_HINT_LINES) {
+                page.closerSuggested = true
+                DiagnosticHub.record("LIVE_READING_CLOSER_SUGGESTED", turn.fields() + mapOf(
+                    "unreadableLines" to optical.unreadableLines, "unconfirmedLines" to consensus.unconfirmed()))
+                voice.prepare("", CLOSER_HINT)
+                if (voice.next() != null) {
+                    scheduleReadback(turn, voice)
+                    return
+                }
+            }
             if (speechEnabled && lastReadingExhausted && !page.endAnnounced && page.seenLines >= PAGE_END_MIN_LINES) {
                 page.endAnnounced = true
                 val unreadable = optical.unreadableLines
@@ -1314,6 +1343,7 @@ class GeminiLiveTransport(
         val decision = page.observe(lines, SystemClock.elapsedRealtime())
         val stalePlaying = decision == LiveReadingPage.Decision.NEW_PAGE && voice.cuesRequested == 0 &&
             audioPlayer.pendingMs() > 0L
+        if (decision == LiveReadingPage.Decision.NEW_PAGE) consensus.clear()
         if (stalePlaying) {
             audioPlayer.interrupt("new_print_confirmed")
             synchronized(stateLock) { activeEpoch = audioPlayer.currentEpoch() }
@@ -1674,6 +1704,10 @@ class GeminiLiveTransport(
 
         /** Pages with at least this many lines announce their end. */
         private const val PAGE_END_MIN_LINES = 8
+
+        /** Unreadable or unconfirmed lines on a page before the user is asked to come closer. */
+        private const val CLOSER_HINT_LINES = 2
+        private const val CLOSER_HINT = "النص صغير، قرّب قليلًا."
 
         /** The next phrase is requested while this much audio is still to play, hiding its latency. */
         private const val READBACK_LEAD_MS = 1_500L

@@ -9,7 +9,6 @@ import com.abdullah.visionbridge.domain.model.AnalysisMode
 import com.abdullah.visionbridge.domain.model.AppSettings
 import com.abdullah.visionbridge.domain.model.CaptureProfile
 import com.abdullah.visionbridge.domain.model.CaptureState
-import com.abdullah.visionbridge.domain.model.LocalReadingQuality
 import com.abdullah.visionbridge.domain.model.SceneDescriptionStyle
 import com.abdullah.visionbridge.domain.model.ViewportMode
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -70,7 +69,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         message.value = if (enabled) {
             "ستتم قراءة النص على الجهاز، ووصف المشهد عبر Gemini."
         } else {
-            "ستتم قراءة النص عبر Gemini مع مراجعة الكلمات على الجهاز."
+            "يستخرج التطبيق النص على جهازك، وينطقه Gemini بصوته. لا تُرسل الصورة."
         }
     }
 
@@ -80,16 +79,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             "بعد كل قراءة Live قد تسمع جملة وصفية واحدة إذا كان الوصف مؤكداً."
         } else {
             "سيُقرأ النص وحده دون وصف."
-        }
-    }
-
-    fun setLocalReadingQuality(quality: LocalReadingQuality) = viewModelScope.launch {
-        container.settingsRepository.setLocalReadingQuality(quality)
-        message.value = when (quality) {
-            LocalReadingQuality.AUTO -> "جودة PP-OCR: تلقائي."
-            LocalReadingQuality.FAST -> "جودة PP-OCR: سريع"
-            LocalReadingQuality.BALANCED -> "جودة PP-OCR: متوازن"
-            LocalReadingQuality.MAXIMUM -> "جودة PP-OCR: أعلى دقة"
         }
     }
 

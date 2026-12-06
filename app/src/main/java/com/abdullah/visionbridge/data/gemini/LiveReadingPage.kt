@@ -47,6 +47,9 @@ internal class LiveReadingPage {
     /** Whether the end of this page has been announced; a new page starts over. */
     var endAnnounced = false
 
+    /** Whether the user was asked to come closer on this page; said once per page. */
+    var closerSuggested = false
+
     enum class Decision { SAME_PAGE, NEW_PAGE }
 
     /** The tracker reported a new target; the next legible print settles what it was. */
@@ -83,6 +86,7 @@ internal class LiveReadingPage {
             heard.clear()
             seen.clear()
             endAnnounced = false
+            closerSuggested = false
         }
         if (pendingChange) printSinceChange = true
         pendingChange = false
@@ -129,6 +133,7 @@ internal class LiveReadingPage {
         priorSeen.clear()
         revivable = false
         endAnnounced = false
+        closerSuggested = false
         pendingChange = false
         printSinceChange = false
     }

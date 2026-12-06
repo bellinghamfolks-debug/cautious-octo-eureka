@@ -386,6 +386,8 @@ class PaddleOcrEngine(
                 }
                 val unreadable = IntArray(1)
                 val lines = readLive(active, page, planned, LIVE_RECOGNITION_MAX_WIDTH, frame, unreadable) { recognized, unit ->
+                    val heights = unit.map { it.height }.sorted()
+                    lastLineHeightPx = heights[heights.size / 2]
                     if (onRecognizedLine == null) return@readLive
                     if (recognized.size == unit.size && recognized.all { it.confidence >= .76f }) {
                         onRecognizedLine(recognized.joinToString(" ") { it.text.trim() },
@@ -634,6 +636,7 @@ class PaddleOcrEngine(
     ): List<List<LineReading>> {
         val results = arrayOfNulls<List<LineReading?>>(units.size)
         val lines = mutableListOf<List<LineReading>>()
+        val bands = HeightBands()
         val heights = units.flatten().map { it.height }.sorted()
         val lineHeight = heights.getOrElse(heights.size / 2) { 1 }.coerceAtLeast(1)
         var next = 0
@@ -676,12 +679,48 @@ class PaddleOcrEngine(
                 // A line of print, not a speck: wider than six of the page's line heights, with
                 // nothing in it read legibly. Counted so the listener can be told, never guessed at.
                 val lineShaped = units[next].sumOf { it.width } >= lineHeight * UNREADABLE_LINE_WIDTH
-                if (lineShaped && recognized.orEmpty().none { it.confidence >= LEGIBLE_CONFIDENCE }) unreadable[0]++
+                val legible = recognized.orEmpty().any { it.confidence >= LEGIBLE_CONFIDENCE }
+                if (lineShaped && !legible) unreadable[0]++
+                if (lineShaped) {
+                    val heights = units[next].map { it.height }.sorted()
+                    val band = HeightBands.of(heights[heights.size / 2])
+                    if (legible) bands.legible[band]++ else bands.unreadable[band]++
+                }
                 next++
             }
         }
+        if (bands.any) DiagnosticHub.record("PPOCR_LINE_HEIGHT_BANDS", bands.fields())
         return lines
     }
+
+    /**
+     * Lines per height band in the captured frame — 12 px or less, 13–17, 18–23, 24 and up — read
+     * legibly or not. The bands are the consultation's: accuracy is to be judged within each band, and
+     * whether a band needs a closer shot can only be decided from these counts.
+     */
+    private class HeightBands {
+        val legible = IntArray(4)
+        val unreadable = IntArray(4)
+        val any: Boolean get() = legible.sum() + unreadable.sum() > 0
+        fun fields(): Map<String, Any?> = NAMES.indices.flatMap { band ->
+            listOf("legible_${NAMES[band]}" to legible[band], "unreadable_${NAMES[band]}" to unreadable[band])
+        }.toMap()
+
+        companion object {
+            private val NAMES = listOf("le12", "13to17", "18to23", "ge24")
+            fun of(heightPx: Int): Int = when {
+                heightPx <= 12 -> 0
+                heightPx <= 17 -> 1
+                heightPx <= 23 -> 2
+                else -> 3
+            }
+        }
+    }
+
+    /** Height in the captured frame of the line last handed to the live reader's callback. */
+    @Volatile
+    var lastLineHeightPx: Int = 0
+        private set
 
     /** Reads one visual line: every box in it, in the direction the line turns out to run. */
     private suspend fun readLine(

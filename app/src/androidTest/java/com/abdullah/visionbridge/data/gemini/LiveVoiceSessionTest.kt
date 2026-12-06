@@ -127,7 +127,7 @@ class LiveVoiceSessionTest {
             assertTrue(audio.packets.isEmpty())
             assertNull(runtime.state.value.lastResult)
             val optical = TextGroundingGate.Evidence("", 0f, 1,
-                listOf(TextGroundingGate.OpticalLine("Price 15", .96f)))
+                listOf(TextGroundingGate.OpticalLine("Price 15", .98f)))
             firstLine.complete(optical)
             withTimeout(4000) { while (wire.sent.none { it.toString().contains("READBACK") && it.has("clientContent") }) delay(10) }
             assertEquals("Price 15", runtime.state.value.lastResult?.text)
