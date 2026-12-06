@@ -99,22 +99,10 @@ class PaddleOcrEngine(
             runCatching {
                 val started = SystemClock.elapsedRealtimeNanos()
                 val environment = OrtEnvironment.getEnvironment()
-                val options = OrtSession.SessionOptions().apply {
-                    // Leave a core for capture, speech and the UI, exactly as the previous engine
-                    // did: starving them is what makes an assistive app feel broken.
-                    addConfigEntry("session.intra_op.allow_spinning", "0")
-                    setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                    // XNNPACK ships inside the onnxruntime-android AAR but is not used unless it is
-                    // registered. It is ARM-optimised for exactly these convolutions, and the time
-                    // it saves is what pays for letting the user raise the detector's resolution.
-                    // Registration is best-effort: a device where it will not initialise must fall
-                    // back to the default CPU path rather than lose on-device reading entirely.
-                    xnnpackEnabled = runCatching {
-                        val threads = if (advisoryProfile) 2 else inferenceThreadCount()
-                        addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
-                    }.isSuccess
-                    setIntraOpNumThreads(if (xnnpackEnabled || advisoryProfile) 1 else inferenceThreadCount())
-                }
+                val profile = if (advisoryProfile) OrtRuntimeProfile(xnnpack = true, threads = 2)
+                    else chooseRuntimeProfile(environment)
+                val options = sessionOptions(profile)
+                activeProfile = profile
 
                 // Sessions are tracked as they open so that a failure part-way through — a
                 // corrupt asset, a model without its dictionary — does not strand the ones already
@@ -168,8 +156,9 @@ class PaddleOcrEngine(
                         "latinDictionarySize" to loaded.latinDictionary.size,
                         "arabicHeadIsMultilingual" to loaded.arabicHeadIsMultilingual,
                         "latinHeadCarriesArabic" to containsArabicLetters(loaded.latinDictionary),
-                    "threads" to if(advisoryProfile) 2 else inferenceThreadCount(),
-                    "advisoryProfile" to advisoryProfile,
+                        "threads" to profile.threads,
+                        "runtimeProfile" to profile.key,
+                        "advisoryProfile" to advisoryProfile,
                         "xnnpack" to xnnpackEnabled,
                     ),
                 )
@@ -685,10 +674,87 @@ class PaddleOcrEngine(
     private fun inferenceThreadCount(): Int =
         (Runtime.getRuntime().availableProcessors() - 1).coerceIn(2, 6)
 
+    @Volatile
+    private var activeProfile: OrtRuntimeProfile? = null
+
+    /**
+     * Session options for [profile]. Spinning stays off: the threads sleep between frames instead
+     * of burning the battery and the cores capture, speech and the UI need.
+     *
+     * XNNPACK registration is best-effort: a device where it will not initialise falls back to the
+     * default CPU path with the same thread count rather than losing on-device reading. With
+     * XNNPACK, the layers it does not take still run on ONNX Runtime's CPU path, which gets the
+     * same threads instead of one: those layers are a third of the detector's nodes.
+     */
+    private fun sessionOptions(profile: OrtRuntimeProfile): OrtSession.SessionOptions =
+        OrtSession.SessionOptions().apply {
+            addConfigEntry("session.intra_op.allow_spinning", "0")
+            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            xnnpackEnabled = profile.xnnpack && runCatching {
+                addXnnpack(mapOf("intra_op_num_threads" to profile.threads.toString()))
+            }.isSuccess
+            setIntraOpNumThreads(if (xnnpackEnabled && advisoryProfile) 1 else profile.threads)
+        }
+
+    /**
+     * The measured fastest runtime set-up for this device, timed once per device build and app
+     * version and remembered. Timing runs the detector on a 416-pixel square, which is enough to
+     * rank the set-ups at a fraction of a live frame's cost.
+     */
+    private fun chooseRuntimeProfile(environment: OrtEnvironment): OrtRuntimeProfile {
+        val cores = Runtime.getRuntime().availableProcessors()
+        val legacy = OrtRuntimeProfile(xnnpack = true, threads = inferenceThreadCount())
+        val preferences = context.getSharedPreferences(RUNTIME_PREFERENCES, Context.MODE_PRIVATE)
+        val deviceKey = "${android.os.Build.FINGERPRINT}|${com.abdullah.visionbridge.BuildConfig.VERSION_CODE}|$cores"
+        if (preferences.getString(RUNTIME_DEVICE_KEY, null) == deviceKey) {
+            OrtRuntimeProfile.parse(preferences.getString(RUNTIME_PROFILE_KEY, null))?.let { return it }
+        }
+        val fastCores = OrtRuntimeProfile.fastCoreCount(OrtRuntimeProfile.readMaxFrequencies(cores))
+        val candidates = OrtRuntimeProfile.candidates(cores, fastCores, legacy.threads)
+        val model = BundledOcrModels.read(context, BundledOcrModels.DETECTION)
+        val side = BENCHMARK_SIDE
+        val input = FloatArray(3 * side * side) { index -> ((index * 2_654_435_761L) % 1000).toFloat() / 1000f - .5f }
+        val shape = longArrayOf(1, 3, side.toLong(), side.toLong())
+        val timings = linkedMapOf<OrtRuntimeProfile, Double>()
+        val started = SystemClock.elapsedRealtimeNanos()
+        for (candidate in candidates) {
+            timings[candidate] = runCatching {
+                sessionOptions(candidate).use { options ->
+                    environment.createSession(model, options).use { session ->
+                        runTensor(environment, session, input, shape) { _, _ -> }
+                        (0 until BENCHMARK_RUNS).minOf {
+                            val runStarted = SystemClock.elapsedRealtimeNanos()
+                            runTensor(environment, session, input, shape) { _, _ -> }
+                            (SystemClock.elapsedRealtimeNanos() - runStarted) / 1_000_000.0
+                        }
+                    }
+                }
+            }.getOrDefault(Double.NaN)
+        }
+        val chosen = OrtRuntimeProfile.fastest(timings) ?: legacy
+        preferences.edit().putString(RUNTIME_DEVICE_KEY, deviceKey).putString(RUNTIME_PROFILE_KEY, chosen.key).apply()
+        DiagnosticHub.record("PPOCR_RUNTIME_BENCHMARK", mapOf(
+            "cores" to cores,
+            "fastCores" to fastCores,
+            "benchmarkSide" to side,
+            "timingsMs" to timings.entries.joinToString(", ") { (profile, ms) -> "${profile.key}=${"%.1f".format(ms)}" },
+            "chosen" to chosen.key,
+            "legacy" to legacy.key,
+            "speedupOverLegacy" to timings[legacy]?.let { legacyMs -> timings[chosen]?.let { legacyMs / it } },
+            "durationMs" to (SystemClock.elapsedRealtimeNanos() - started) / 1_000_000.0,
+        ))
+        return chosen
+    }
+
     companion object {
         /** PP-OCRv5 recognizers take a fixed 48-pixel input height. */
         const val RECOGNITION_HEIGHT = 48
         const val BOX_PADDING_PIXELS = 3
+        private const val RUNTIME_PREFERENCES = "ppocr_runtime"
+        private const val RUNTIME_DEVICE_KEY = "device"
+        private const val RUNTIME_PROFILE_KEY = "profile"
+        private const val BENCHMARK_SIDE = 416
+        private const val BENCHMARK_RUNS = 2
 
         /**
          * Most crops one frame may be recognised into.
