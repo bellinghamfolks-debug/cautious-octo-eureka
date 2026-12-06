@@ -4,7 +4,6 @@ import android.graphics.Bitmap
 import android.os.SystemClock
 import com.abdullah.visionbridge.domain.model.AnalysisMode
 import com.abdullah.visionbridge.domain.model.AppSettings
-import com.abdullah.visionbridge.domain.model.CaptureProfile
 import com.abdullah.visionbridge.domain.model.SceneDescriptionStyle
 import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
@@ -34,11 +33,9 @@ class LiveFrameEncoder {
 
     fun encode(source: Bitmap, settings: AppSettings): EncodedFrame {
         val targetEdge = when (settings.mode) {
-            AnalysisMode.TEXT_READING -> if (settings.captureProfile == CaptureProfile.STABLE) {
-                TEXT_STABLE_EDGE
-            } else {
-                TEXT_FAST_EDGE
-            }
+            // The glasses crop (about 1220 x 1461) goes at its own size: the cloud reader is the
+            // reader now, and every pixel of small print is worth its upload.
+            AnalysisMode.TEXT_READING -> TEXT_EDGE
             AnalysisMode.SCENE_DESCRIPTION -> if (
                 settings.sceneDescriptionStyle == SceneDescriptionStyle.BRIEF
             ) {
@@ -48,11 +45,7 @@ class LiveFrameEncoder {
             }
         }
         val quality = when (settings.mode) {
-            AnalysisMode.TEXT_READING -> if (settings.captureProfile == CaptureProfile.STABLE) {
-                TEXT_STABLE_QUALITY
-            } else {
-                TEXT_FAST_QUALITY
-            }
+            AnalysisMode.TEXT_READING -> TEXT_QUALITY
             AnalysisMode.SCENE_DESCRIPTION -> SCENE_QUALITY
         }
 
@@ -110,12 +103,11 @@ class LiveFrameEncoder {
         (SystemClock.elapsedRealtimeNanos() - started) / 1_000_000.0
 
     private companion object {
-        const val TEXT_STABLE_EDGE = 1800
-        const val TEXT_FAST_EDGE = 1440
+        const val TEXT_EDGE = 1800
         const val SCENE_BRIEF_EDGE = 640
         const val SCENE_COMPREHENSIVE_EDGE = 760
         /**
-         * Lowered from 96 in build 61.
+         * Lowered from 96 in build 61 (now 92 for reading, which the cloud does itself).
          *
          * Gemini resamples every tile to 768 px regardless of what it is sent, so the last few
          * points of JPEG quality buy no legibility at all — while the bytes are paid for on a
@@ -123,8 +115,7 @@ class LiveFrameEncoder {
          * audio on a model whose thinking level cannot be lowered, which leaves upload size as the
          * one remaining lever on that delay.
          */
-        const val TEXT_STABLE_QUALITY = 90
-        const val TEXT_FAST_QUALITY = 88
+        const val TEXT_QUALITY = 92
         const val SCENE_QUALITY = 74
     }
 }

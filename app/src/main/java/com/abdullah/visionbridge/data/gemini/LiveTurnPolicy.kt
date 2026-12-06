@@ -33,6 +33,13 @@ object LiveTurnPolicy {
     const val FALLBACK_MODEL = "gemini-3.1-flash-live-preview"
     val PINNED_MODELS = listOf(PRIMARY_MODEL, FALLBACK_MODEL)
 
+    /**
+     * The newest Live model, tried first for reading only. The companion already runs on it. It has
+     * not been measured reading on this account, so one failed handshake, refusal or silent first
+     * turn sends reading back to [PINNED_MODELS] for the rest of the process.
+     */
+    const val READING_MODEL = "gemini-4-live"
+
     /** Consecutive connection failures on one model before the other is tried. */
     const val CONNECT_FAILURES_BEFORE_SWITCH = 3
 
@@ -128,7 +135,7 @@ object LiveTurnPolicy {
 
     // region who speaks
 
-    /** Both cloud modes play provider PCM. Reading releases verified phrases only. */
+    /** Both cloud modes play the model's own voice; in reading it reads the print aloud itself. */
     fun playsModelAudio(mode: AnalysisMode): Boolean =
         mode == AnalysisMode.SCENE_DESCRIPTION || mode == AnalysisMode.TEXT_READING
 

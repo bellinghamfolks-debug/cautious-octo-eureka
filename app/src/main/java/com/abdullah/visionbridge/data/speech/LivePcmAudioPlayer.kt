@@ -26,6 +26,8 @@ interface LiveAudioOutput {
     fun interrupt(reason: String)
     fun stopSession(reason: String) = interrupt(reason)
     fun pendingMs(): Long
+    /** Frames of a reading cue played so far, while the cue is still tracked; null when unknown. */
+    fun playedFrames(cueId: String): Int? = null
 }
 
 /** Native Gemini speech follows the Android media volume and selected media output. */
@@ -290,6 +292,11 @@ class LivePcmAudioPlayer : LiveAudioOutput {
     }
 
     override fun currentEpoch(): Long = epoch.get()
+
+    override fun playedFrames(cueId: String): Int? = synchronized(trackLock) {
+        observeReadingsLocked()
+        readings.firstOrNull { it.cue.id == cueId }?.samples?.played
+    }
 
     override fun stopSession(reason: String) = synchronized(trackLock) {
         interrupt(reason)

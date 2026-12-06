@@ -5,7 +5,7 @@ package com.abdullah.visionbridge.domain.model
  * There is no third value: the on-device engine reads text and never describes a scene, so a scene
  * description always comes from the cloud.
  */
-enum class AnalysisSource { LOCAL_OCR, GEMINI, OPTICAL_GEMINI_LIVE }
+enum class AnalysisSource { LOCAL_OCR, GEMINI }
 
 data class AnalysisResult(
     val text: String,

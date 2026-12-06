@@ -61,8 +61,22 @@ assert on-device behaviour from unit tests alone.
   place that chooses a lane for each frame.
 - `capture/FrameBoundCoordinator.kt`: the single analysis lane. One turn is active at a time and a
   superseding turn cancels it.
-- `data/gemini/GeminiLiveTransport.kt` owns the persistent native-audio connection for reading and describing. The reader sends only legible optical lines from the current image to the voice. Keep image turns and speech ordered and reject retired generations.
-- `data/gemini/LiveReadingVoice.kt` queues the current image's lines. Native PCM streams as it arrives. The opt-in playback export uses the Android audio playhead to retain only the samples that actually played. Android TTS handles local OCR and system feedback.
+- `data/gemini/GeminiLiveTransport.kt` owns the persistent native-audio connection for reading and
+  describing. Reading is cloud-first: the glasses crop goes to Gemini Live at full size and the model
+  reads the print aloud itself, verbatim, in one continuous answer per view. There is no on-device
+  scan feeding phrases to the voice any more — build 85 deleted that hybrid (`LiveReadingVoice`,
+  `LiveReadingPage`, `LineConsensus`, `ReadbackTruncation`, the READBACK turn); do not bring it back.
+  Keep image turns and speech ordered, reject retired generations, and never play output that
+  arrives before the server's boundary after a turn superseded in place.
+- `data/gemini/CloudReading.kt`: the verbatim reading instructions and the continuation rule. Where a
+  moved camera resumes is decided by text: the audio playhead says how much of the answer played, and
+  the last heard words go to the next turn ("continue after these words if it is the same text").
+  A page that was read to its end is not re-sent while the camera stays on it.
+- `data/gemini/NumberCheck.kt`: the phone reads the same pixels in the background only to check the
+  numbers the model reported through `report_visible_text`. It warns, with the system voice, after
+  the reading, and only when it is sure (confident line, print ≥ 18 px). It never speaks the page.
+- Native PCM streams as it arrives. The opt-in playback export uses the Android audio playhead to
+  retain only the samples that actually played. Android TTS handles local OCR and system feedback.
 - `data/network/CellularNetworkManager.kt`: per-request cellular acquisition.
 - `data/security/AndroidKeystoreApiKeyStore.kt`: AES-GCM key storage.
 - `data/speech/BilingualTtsEngine.kt`: Arabic/English speech segmentation and the ordered, lossless

@@ -67,6 +67,8 @@ class MediaProjectionService : Service() {
     private val frameChangeDetector = FrameChangeDetector()
     private val cameraViewport = SharedCameraViewport()
     private val sceneSharpness = SharpFrameGate()
+    /** The cloud reader is sent the sharpest frame of a moment too: blur costs it letters. */
+    private val readingSharpness = SharpFrameGate()
 
     /**
      * One tracker per mode, because a scene and a page tolerate very different amounts of residual
@@ -858,10 +860,11 @@ class MediaProjectionService : Service() {
                 return
             }
 
-            if (scene) {
-                if (smartDecision?.targetChanged == true) sceneSharpness.reset()
+            run {
+                val gateForMode = if (scene) sceneSharpness else readingSharpness
+                if (smartDecision?.targetChanged == true) gateForMode.reset()
                 val sharpness = SharpFrameGate.sharpness(view)
-                if (!sceneSharpness.admit(sharpness, SystemClock.elapsedRealtime())) {
+                if (!gateForMode.admit(sharpness, SystemClock.elapsedRealtime())) {
                     recordDroppedFrame(view, trace, "blurred_waiting_for_sharper", mapOf("sharpness" to sharpness))
                     view.recycle()
                     return

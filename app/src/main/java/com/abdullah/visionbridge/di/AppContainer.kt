@@ -29,7 +29,7 @@ class AppContainer(context: Context) {
     private val liveAudio by lazy { LivePcmAudioPlayer() }
     /**
      * The on-device reader's legible lines of [image], published as they are read. The one way any
-     * part of the app reads print exactly: the reading voice, a description's printed text and the
+     * part of the app reads print exactly: the cloud reading's number check, a description's printed text and the
      * companion's read_text_exactly all go through it.
      */
     suspend fun readOptical(image: android.graphics.Bitmap, onLine: (TextGroundingGate.Evidence) -> Unit = {}): TextGroundingGate.Evidence {
@@ -53,7 +53,11 @@ class AppContainer(context: Context) {
         TextGroundingGate.liveReading(readOptical(image)).lines().map(String::trim).filter(String::isNotEmpty)
 
     val liveTransport by lazy {
-        GeminiLiveTransport(runtime, apiKeyStore, liveAudio, opticalEvidence = { image, onLine -> readOptical(image, onLine) })
+        GeminiLiveTransport(
+            runtime, apiKeyStore, liveAudio,
+            opticalEvidence = { image, onLine -> readOptical(image, onLine) },
+            speakNotice = { warning -> tts.speakUrgentNotice(warning) },
+        )
     }
     val coordinator = FrameBoundCoordinator(FrameTurnTransport(CellularNetworkManager(appContext)),
         localOcrEngine,apiKeyStore,tts,runtime,PaddleOcrEngine(appContext,advisoryProfile=true))
