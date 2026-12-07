@@ -34,13 +34,16 @@ internal class SharedCameraViewport {
         }
         if (glassesSeen) return null
         val region = resolver.resolve(plane, source.width, source.height, settings.viewportMode, settings.mode)
-        // No camera picture found anywhere on the screen: this is the phone's own interface — the
-        // eSight app connecting, its menus, a home screen — not a view of the world. In the build-87
-        // bundle such a screen was sent and read aloud ("Connect to Wi-Fi, Share your view").
-        if (settings.viewportMode != ViewportMode.AUTO && region.strategy.contains("UNRESOLVED")) return null
         if (excludePhoneControls) {
             PhoneCameraControls.textBounds(plane, region.rect)?.let { return Region(it, "PHONE_CAMERA_CONTROLS_EXCLUDED") }
         }
+        // An upright screen with no camera picture found on it and no camera app's controls is the
+        // phone's own interface — the eSight app connecting, its menus, a home screen — not a view
+        // of the world. In the build-87 bundle such a screen was sent and read aloud ("Connect to
+        // Wi-Fi, Share your view"). The glasses' shared view is landscape and is never refused here.
+        if (settings.viewportMode != ViewportMode.AUTO && region.strategy.contains("UNRESOLVED") &&
+            source.height > source.width
+        ) return null
         return Region(region.rect, region.strategy)
     }
 

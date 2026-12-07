@@ -98,20 +98,26 @@ class SightCompanionSessionTest {
             first.message(audio)
             assertEquals("late audio from retired socket", 1, mic.packets)
             resumed.message(audio)
-            assertEquals("a resumed reply must wait for the refreshed glasses frame", 1, mic.packets)
-            session.frame(frame, SystemClock.elapsedRealtime())
-            session.noImage()
-            val fresh = wire().also { it.start() }
-            assertFalse(fresh.sent.first().getJSONObject("setup").getJSONObject("sessionResumption").has("handle"))
-            assertTrue(fresh.sent.any { it.toString().contains("remote by sofa") })
-            resumed.message(audio)
-            assertEquals(1, mic.packets)
-            fresh.message(audio)
+            // A resumed reply goes on being heard on the new socket; nothing waits for a tool call.
             assertEquals(2, mic.packets)
+            session.frame(frame, SystemClock.elapsedRealtime())
+            // A picture that goes missing keeps the conversation open: no new socket.
+            session.noImage()
+            assertNull(wires.poll(1500, TimeUnit.MILLISECONDS))
+            resumed.message(audio)
+            assertEquals(3, mic.packets)
+            // A replaced socket resumes the same conversation; the retired one is never heard again.
+            resumed.message("""{"goAway":{"timeLeft":"1s"}}""")
+            val fresh = wire().also { it.start() }
+            assertEquals("test-handle", fresh.sent.first().getJSONObject("setup").getJSONObject("sessionResumption").getString("handle"))
+            resumed.message(audio)
+            assertEquals(3, mic.packets)
+            fresh.message(audio)
+            assertEquals(4, mic.packets)
             session.close()
             fresh.message(audio)
             assertTrue(mic.closed && fresh.cancelled)
-            assertEquals(2, mic.packets)
+            assertEquals(4, mic.packets)
         } finally { session.close(); frame.recycle() }
     }
 
@@ -133,7 +139,7 @@ class SightCompanionSessionTest {
             before.message("""{"toolCall":{"functionCalls":[{"id":"seen","name":"note_observation",
                 "args":{"item":"بيبسي مشروب غازي","place":"المطعم","observation":"بجوار صندوق المحاسب"}}]}}""")
             assertTrue(recall(before).getBoolean("accepted"))
-            session.noImage()
+            before.message("""{"goAway":{"timeLeft":"1s"}}""")
             val after = connect()
             after.message("""{"toolCall":{"functionCalls":[{"id":"find","name":"recall_observations",
                 "args":{"query":"المشروب","place":"مطعم"}}]}}""")
