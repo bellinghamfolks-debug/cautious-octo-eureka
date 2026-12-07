@@ -56,6 +56,10 @@ class CloudReadingTest {
         assertTrue(CloudReading.foundText("Price 15", null))
         assertFalse(CloudReading.foundText("anything", emptyList()))
         assertTrue(CloudReading.foundText("", listOf("Price 15")))
+        // The model also writes status replies into the tool's lines (build-87 bundle).
+        assertFalse(CloudReading.foundText("لا يوجد نص.", listOf("لا يوجد نص.")))
+        assertFalse(CloudReading.foundText("النص صغير، قرّب قليلًا.", listOf("Capacity")))
+        assertFalse(CloudReading.foundText("", listOf("لا يوجد نص")))
     }
 }
 

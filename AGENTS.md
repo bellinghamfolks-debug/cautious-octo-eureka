@@ -67,7 +67,10 @@ assert on-device behaviour from unit tests alone.
   scan feeding phrases to the voice any more — build 85 deleted that hybrid (`LiveReadingVoice`,
   `LiveReadingPage`, `LineConsensus`, `ReadbackTruncation`, the READBACK turn); do not bring it back.
   Keep image turns and speech ordered, reject retired generations, and never play output that
-  arrives before the server's boundary after a turn superseded in place.
+  arrives before the server's boundary after a turn superseded in place. Describing supersedes in
+  place too (no drain-and-reopen), and "a turn is open" is forgotten whenever the socket goes: a
+  stale flag on a fresh socket dropped the first seconds of every description in build 87. A phone
+  screen with no camera picture (eSight menus, home screen) is never sent to the cloud.
 - `data/gemini/CloudReading.kt`: the verbatim reading instructions and the continuation rule. Where a
   moved camera resumes is decided by text: the audio playhead says how much of the answer played, and
   the last heard words go to the next turn ("continue after these words if it is the same text").
@@ -83,6 +86,9 @@ assert on-device behaviour from unit tests alone.
   the reading, and only when it is sure (confident line, print ≥ 18 px). It never speaks the page.
 - Native PCM streams as it arrives. The opt-in playback export uses the Android audio playhead to
   retain only the samples that actually played. Android TTS handles local OCR and system feedback.
+- `companion/SightCompanion.kt`: a new view never mutes or reconnects the companion; video keeps
+  streaming on the same session. Waiting for an `acknowledge_view` tool call before playing audio
+  left it silent and reconnecting every few seconds while walking (build 87).
 - `data/network/CellularNetworkManager.kt`: per-request cellular acquisition.
 - `data/security/AndroidKeystoreApiKeyStore.kt`: AES-GCM key storage.
 - `data/speech/BilingualTtsEngine.kt`: Arabic/English speech segmentation and the ordered, lossless

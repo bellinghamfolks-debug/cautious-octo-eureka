@@ -104,8 +104,11 @@ class LiveFrameEncoder {
 
     private companion object {
         const val TEXT_EDGE = 1800
-        const val SCENE_BRIEF_EDGE = 640
-        const val SCENE_COMPREHENSIVE_EDGE = 760
+        // The glasses window is about 1930 x 915 on the Xiaomi 14T. At 760 it reached the model as
+        // 760 x 360 in the build-87 bundle: a room described from a thumbnail. Gemini reads an
+        // image at a fixed token cost per tile, so the extra pixels cost upload bytes, not tokens.
+        const val SCENE_BRIEF_EDGE = 1024
+        const val SCENE_COMPREHENSIVE_EDGE = 1280
         /**
          * Lowered from 96 in build 61 (now 92 for reading, which the cloud does itself).
          *
@@ -116,6 +119,6 @@ class LiveFrameEncoder {
          * one remaining lever on that delay.
          */
         const val TEXT_QUALITY = 92
-        const val SCENE_QUALITY = 74
+        const val SCENE_QUALITY = 80
     }
 }

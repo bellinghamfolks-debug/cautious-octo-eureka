@@ -9,6 +9,7 @@ import com.abdullah.visionbridge.data.diagnostics.DiagnosticHub
 import com.abdullah.visionbridge.data.diagnostics.EvidenceStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
@@ -86,6 +87,7 @@ class LivePcmAudioPlayer : LiveAudioOutput {
     }
 
     private suspend fun play(packet: Packet) {
+        flushing?.join()
         synchronized(trackLock) {
             if (packet.epoch != epoch.get()) return
             if (packet.reading != null && packet.reading !in readings) return
@@ -277,22 +279,42 @@ class LivePcmAudioPlayer : LiveAudioOutput {
         if (packets.trySend(Packet(packetEpoch, bytes, rate)).isSuccess) queuedMs += durationMs(bytes, rate)
     }
 
-    override fun interrupt(reason: String) = synchronized(trackLock) {
+    /**
+     * Stops what is playing. The epoch moves at once, so no packet of the old answer is written
+     * again; the track's own pause and flush run off the caller's thread.
+     *
+     * They used to run here, under the player's lock and the caller's: in the build-87 field
+     * bundle a cut took 2 to 5 seconds (4.29 s, 5.18 s), during which the transport could neither
+     * read the socket nor send the next view. Packets of the new epoch wait for the flush before
+     * they are written, so the new answer never lands in a buffer that is about to be emptied.
+     */
+    override fun interrupt(reason: String) {
         val started = SystemClock.elapsedRealtimeNanos()
-        epoch.incrementAndGet()
-        firstPlayedEpoch.set(Long.MIN_VALUE)
-        queuedMs = 0
-        level.reset()
-        observeReadingsLocked(reason)
-        audioTrack?.let { track ->
-            runCatching { track.pause() }
-            runCatching { track.flush() }
+        val track = synchronized(trackLock) {
+            epoch.incrementAndGet()
+            firstPlayedEpoch.set(Long.MIN_VALUE)
+            queuedMs = 0
+            level.reset()
+            observeReadingsLocked(reason)
+            writtenFrames = 0
+            audioTrack
         }
-        writtenFrames = 0
-        // Measured because build 85 showed up to 0.97 s between a cut and the next turn going out.
-        DiagnosticHub.record("LIVE_AUDIO_FLUSHED", mapOf("reason" to reason,
-            "durationMs" to (SystemClock.elapsedRealtimeNanos() - started) / 1_000_000.0))
+        val lockedMs = (SystemClock.elapsedRealtimeNanos() - started) / 1_000_000.0
+        val previous = flushing
+        flushing = scope.launch {
+            previous?.join()
+            val flushStarted = SystemClock.elapsedRealtimeNanos()
+            if (track != null) {
+                runCatching { track.pause() }
+                runCatching { track.flush() }
+            }
+            DiagnosticHub.record("LIVE_AUDIO_FLUSHED", mapOf("reason" to reason, "durationMs" to lockedMs,
+                "trackFlushMs" to (SystemClock.elapsedRealtimeNanos() - flushStarted) / 1_000_000.0))
+        }
     }
+
+    /** The track flush in progress after an interruption; new audio waits for it. */
+    @Volatile private var flushing: Job? = null
 
     override fun currentEpoch(): Long = epoch.get()
 

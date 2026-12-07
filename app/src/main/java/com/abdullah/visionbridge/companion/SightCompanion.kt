@@ -16,7 +16,6 @@ import kotlinx.coroutines.*
 import okhttp3.*
 import okio.ByteString
 import org.json.JSONObject
-import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 /** One microphone, one current view and one bidirectional model session. No frame or transcript goes to diagnostics. */
@@ -66,7 +65,6 @@ internal class SightCompanion(
     private var discardAudio = false
     private var focusToken: String? = null
     private var focusSentAt: Long? = null
-    private var focusRequestedAt = 0L
     private var inlineFocusSupported = true
     private var lastStatus = ""
     private var audioFailures = 0
@@ -102,15 +100,6 @@ internal class SightCompanion(
                             attempt = 0
                             healthySince = null
                         }
-                        if (focusToken != null && focusSentAt == null && now() - focusRequestedAt > 3000) {
-                            // An extended pan has no settled image to acknowledge. Remain available
-                            // for a spoken question in an audio-only session with historical notes.
-                            retireView()
-                        } else if (focusSentAt?.let { now()-it > 5000 } == true && now()-voiceAt > prefs.pauseMs()) {
-                            // An unacknowledged focus is never allowed to leak old audio.
-                            inlineFocusSupported = false
-                            retireView()
-                        }
                         if (ready && viewSeen == null && !waitingNotice && now()-memoryWindowAt >= 5000) {
                             waitingNotice = true
                             inform("الرفيق ينتظر تحديث الصورة. افتح معاينة الكاميرا أو مشاركة المشهد في التطبيق الذي شاركته.")
@@ -142,19 +131,12 @@ internal class SightCompanion(
             if (closed || now() - captured !in 0..CompanionFrames.MAX_FRAME_AGE_MS) return
             obscuredSince = null
             viewSeen = captured
-            val departed = departure.observe(decision.reason, captured)
-            if (sentFrame != null && (changed || departed)) {
-                if (ready && inlineFocusSupported && model == CompanionProtocol.MODEL) {
-                    requireFreshView()
-                } else if (changed) {
-                    retireView()
-                } else {
-                    // While the camera is moving, silence the retired view but leave the
-                    // microphone connected. A settled replacement will retire this socket once.
-                    if (!discardAudio) audio.interrupt()
-                    discardAudio = true
-                }
-            }
+            departure.observe(decision.reason, captured)
+            // A new view neither mutes nor reconnects the companion. The video keeps streaming and
+            // the model sees the change itself. Build 87 muted every answer after a head movement
+            // until the model acknowledged the new view with a tool call, and reopened the session
+            // (losing its history) when it did not: in the field bundle the companion reconnected
+            // fifteen times in sixty seconds of walking, and was silent in between.
             val open = socket ?: return
             if (!ready || decision.reason == "awaiting_target_consensus" || open.queueSize() > 64_000L) return
             if (!frames.admit(luma, captured, now(), now()-voiceAt < 3000, changed)) return
@@ -213,17 +195,9 @@ internal class SightCompanion(
         haptics.signal(CompanionHaptics.Signal.WAITING_FOR_IMAGE)
         tracker.reset()
         departure.reset()
-        if (sentFrame != null || resume != null) retireView()
+        // The conversation stays open while the picture is away; the next frame resumes it.
         waitingNotice = true
         inform("الرفيق ينتظر تحديث الصورة. افتح معاينة الكاميرا أو مشاركة المشهد في التطبيق الذي شاركته.")
-    }
-
-    private fun requireFreshView() {
-        audio.interrupt()
-        outputText.clear()
-        focusToken = UUID.randomUUID().toString()
-        focusRequestedAt = now()
-        focusSentAt = null
     }
 
     private fun retireView() {
@@ -320,11 +294,6 @@ internal class SightCompanion(
         root.optJSONObject("error")?.let { lost(open, it.optInt("code"), it.optString("message")); return }
         if (root.has("setupComplete")) {
             ready = true
-            if (resume != null && viewSeen != null && inlineFocusSupported && model == CompanionProtocol.MODEL) {
-                // The provider may resume an interrupted reply. The current glasses view must
-                // cross the same acknowledgement boundary before that socket can play audio.
-                requireFreshView()
-            }
             healthySince = now()
             handshake?.cancel()
             DiagnosticHub.record("COMPANION_SETUP_COMPLETE", mapOf("model" to model, "resumed" to (resume != null)))

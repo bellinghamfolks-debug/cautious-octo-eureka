@@ -6,6 +6,7 @@ import com.abdullah.visionbridge.capture.vision.PhoneCameraControls
 import com.abdullah.visionbridge.capture.vision.Viewport
 import com.abdullah.visionbridge.capture.vision.ViewportSessionResolver
 import com.abdullah.visionbridge.domain.model.AppSettings
+import com.abdullah.visionbridge.domain.model.ViewportMode
 
 /** The three modes see the same area of the Android-approved surface. After eSight is
  * positively identified, another app can never be mistaken for its camera in this session. */
@@ -33,6 +34,10 @@ internal class SharedCameraViewport {
         }
         if (glassesSeen) return null
         val region = resolver.resolve(plane, source.width, source.height, settings.viewportMode, settings.mode)
+        // No camera picture found anywhere on the screen: this is the phone's own interface — the
+        // eSight app connecting, its menus, a home screen — not a view of the world. In the build-87
+        // bundle such a screen was sent and read aloud ("Connect to Wi-Fi, Share your view").
+        if (settings.viewportMode != ViewportMode.AUTO && region.strategy.contains("UNRESOLVED")) return null
         if (excludePhoneControls) {
             PhoneCameraControls.textBounds(plane, region.rect)?.let { return Region(it, "PHONE_CAMERA_CONTROLS_EXCLUDED") }
         }

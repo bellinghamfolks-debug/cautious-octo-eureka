@@ -136,7 +136,10 @@ class LiveVoiceSessionTest {
         val s = session(audio) { notice.complete(it) }
         val settings = AppSettings(mode = AnalysisMode.TEXT_READING, describeAlongsideText = false)
         val frame = Bitmap.createBitmap(320, 260, Bitmap.Config.ARGB_8888).apply { eraseColor(0xff768584.toInt()) }
-        val crop = checkNotNull(SharedCameraViewport().select(frame, settings)).crop(frame)
+        // A plain frame stands for the glasses window; a phone screen with no camera picture is
+        // never sent (see SharedCameraViewport).
+        assertNull(SharedCameraViewport().select(frame, settings))
+        val crop = frame
         try {
             val wire = s.connect(settings)
             val setup = wire.sent.first().getJSONObject("setup")
@@ -181,7 +184,7 @@ class LiveVoiceSessionTest {
             wire.message(pcm); wire.message(done)
             assertEquals(2, audio.accepted)
             assertTrue(s.wires.isEmpty())
-        } finally { s.live.stop(); if (crop !== frame) crop.recycle(); frame.recycle() }
+        } finally { s.live.stop(); frame.recycle() }
     }
 
     @Test fun aMovedCameraContinuesWhereTheUserLeftOffOnTheSameSocket() = runBlocking {

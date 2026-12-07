@@ -46,7 +46,11 @@ Never read a focus token aloud. Never announce a tool call or a routine status."
             .put("realtimeInputConfig", JSONObject()
                 .put("activityHandling", "START_OF_ACTIVITY_INTERRUPTS")
                 .put("turnCoverage", "TURN_INCLUDES_AUDIO_ACTIVITY_AND_ALL_VIDEO")
+                // Low start sensitivity: the companion was cut off four times in two minutes by
+                // "activity" while the user was silent — its own voice from the phone speaker and
+                // the room's noise. A spoken question still starts a turn.
                 .put("automaticActivityDetection", JSONObject().put("prefixPaddingMs", 300)
+                    .put("startOfSpeechSensitivity", "START_SENSITIVITY_LOW")
                     .put("endOfSpeechSensitivity", "END_SENSITIVITY_LOW").put("silenceDurationMs", patienceMs)))
             .put("inputAudioTranscription", JSONObject()).put("outputAudioTranscription", JSONObject())
             .put("contextWindowCompression", JSONObject().put("triggerTokens", 12000)

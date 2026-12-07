@@ -701,7 +701,6 @@ class GeminiLiveTransport(
         watchdogJob?.cancel()
         opticalJob?.cancel()
         activeTurn?.let { DiagnosticHub.record("LIVE_VISUAL_TURN_RETIRED", it.fields()) }
-        val oldSocket = socket?.takeIf { responseInFlight && wireWaiting }
         if (!interruptSpeech) finishReadbackAudio(generatedFully = false)
         synchronized(stateLock) {
             activeTurn = null
@@ -715,22 +714,11 @@ class GeminiLiveTransport(
             resetTurnOutputLocked()
         }
         if (interruptSpeech) audioPlayer.interrupt("visual_target_changed")
-        // A reading's socket is never drained: its next turn supersedes in place and keeps the
-        // session, which is what lets the model continue the same page.
-        if (oldSocket != null && draining == null && activeMode == AnalysisMode.SCENE_DESCRIPTION) {
-            draining = oldSocket
-            drainJob = watchdogScope.launch {
-                // The old socket remains the only owner of its response. If it cannot
-                // acknowledge retirement promptly, reopen before the next view is submitted.
-                delay(if (activeMode == AnalysisMode.SCENE_DESCRIPTION) 650L else 1500L)
-                synchronized(messageLock) {
-                    if (draining === oldSocket && socket === oldSocket) {
-                        dropResumption()
-                        invalidateSocket("retired_turn_boundary_timeout")
-                    }
-                }
-            }
-        }
+        // No socket is drained any more. A retired answer is superseded in place by the next turn:
+        // the server marks it interrupted, then closes it, and both messages are consumed before
+        // the new answer is played (see handleServerMessage). Describing used to wait 650 ms for
+        // the old answer to end and then reopen the socket; in the build-87 bundle that was a new
+        // handshake, with its history lost, on almost every change of view.
     }
 
     fun stop(reason: String = "capture_stopped") = synchronized(messageLock) {
@@ -1128,6 +1116,7 @@ class GeminiLiveTransport(
             if (server.optBoolean("turnComplete")) {
                 drainJob?.cancel()
                 draining = null
+                serverTurnOpen = false
             }
             return
         }
@@ -1599,7 +1588,7 @@ class GeminiLiveTransport(
                 // Kept in the diagnostic bundle so a playback clip can be matched to what was said.
                 // Same content class as the recognized text already recorded.
                 "text" to said.trim()))
-            if (cloud.opening != CloudReading.Opening.SAME_TEXT) rememberContinuation(cloud, finished = true, reason = "turn_complete")
+            if (cloud.opening == CloudReading.Opening.READING && cloud.foundText) rememberContinuation(cloud, finished = true, reason = "turn_complete")
             finishReading(cloud.foundText)
         }
         DiagnosticHub.record("LIVE_TURN_COMPLETE", turn.fields() + mapOf("mode" to activeMode.name))
@@ -1719,6 +1708,20 @@ class GeminiLiveTransport(
         setupReady = null
         setupSucceeded = false
         socketConfiguration = null
+        forgetServerTurn()
+    }
+
+    /**
+     * A new socket has no generation of its own in flight. Build 87 kept "a turn is still open"
+     * across reconnects, so the first turn on every new socket was treated as superseding one that
+     * no longer existed, and its first four seconds of audio were dropped as the old answer's: in
+     * the field bundle descriptions were heard only from their end, and three turns whose whole
+     * answer fell in that window were scored silent and the socket reopened again.
+     */
+    private fun forgetServerTurn() {
+        serverTurnOpen = false
+        staleOutputUntilElapsedMs = 0L
+        staleTurnCompletePending = false
     }
 
     private fun invalidateSocket(reason: String) {
@@ -1742,6 +1745,7 @@ class GeminiLiveTransport(
                 setupSucceeded = false
                 socketConfiguration = null
                 keyFingerprint = null
+                forgetServerTurn()
             }
         }
         if (wasCurrent) {

@@ -50,8 +50,9 @@ internal object CloudReading {
             "percent signs and units, and never round. Never say a word or number more times than " +
             "it is printed. Pronounce a word written in capital letters as a word (THAMEEN is said " +
             "as one word); spell out only a true abbreviation such as KSA or SASO. On a rating " +
-            "chart, do not read the scale's letter sequence (A, B, C, D…); read the labels, the " +
-            "rated class and the values. " +
+            "chart, do not read the scale's letter sequence, in English (A, B, C, D…) or Arabic " +
+            "(أ، ب، ج، د، هـ…); read the labels, the rated class and the values. Never put «لا يوجد نص» " +
+            "or «النص صغير» in report_visible_text. " +
             "Where part of the text cannot be read with certainty, say «غير واضح» in its place and " +
             "carry on; never guess. If the text is too small or blurred to read reliably, say only " +
             "«النص صغير، قرّب قليلًا». If there is no text at all, say only «لا يوجد نص». " +
@@ -214,12 +215,14 @@ internal object CloudReading {
      * at again a moment later instead of being treated as read.
      */
     fun foundText(transcript: String, reported: List<String>?): Boolean {
-        if (reported != null) return reported.any(String::isNotBlank)
+        // What was said decides first: in the build-87 bundle the model also put «لا يوجد نص» and
+        // «النص صغير» into the tool's lines, which made an empty view count as one that was read.
         when (opening(transcript, final = true)) {
             Opening.NO_TEXT, Opening.COME_CLOSER -> return false
             Opening.SAME_TEXT -> return true
             else -> Unit
         }
+        if (reported != null) return reported.any { opening(it, final = true) == Opening.READING && it.isNotBlank() }
         val said = transcript.trim()
         if (said.isEmpty()) return false
         if (said.length > 40) return true

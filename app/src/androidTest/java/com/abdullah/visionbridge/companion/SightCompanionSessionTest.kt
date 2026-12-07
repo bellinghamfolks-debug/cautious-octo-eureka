@@ -77,6 +77,7 @@ class SightCompanionSessionTest {
             assertTrue(config.getJSONObject("proactivity").getBoolean("proactiveVideo"))
             val vad = config.getJSONObject("realtimeInputConfig").getJSONObject("automaticActivityDetection")
             assertTrue(vad.getInt("silenceDurationMs") >= 2000)
+            assertEquals("START_SENSITIVITY_LOW", vad.getString("startOfSpeechSensitivity"))
             assertFalse(first.request().url.toString().contains("synthetic"))
             session.frame(frame, SystemClock.elapsedRealtime())
             input(ByteArray(1280))
@@ -202,7 +203,7 @@ class SightCompanionSessionTest {
         } finally { session.close(); frame.recycle() }
     }
 
-    @Test fun aConfirmedNewViewMutesOldAnswersWithoutDisconnectingTheMicrophone() {
+    @Test fun aNewViewNeitherMutesTheAnswerNorReopensTheConversation() {
         val wires = LinkedBlockingQueue<Wire>()
         val mic = Mic()
         lateinit var input: (ByteArray) -> Unit
@@ -212,9 +213,6 @@ class SightCompanionSessionTest {
         val first = Bitmap.createBitmap(220, 120, Bitmap.Config.ARGB_8888).apply { eraseColor(android.graphics.Color.RED) }
         val second = Bitmap.createBitmap(220, 120, Bitmap.Config.ARGB_8888).apply { eraseColor(android.graphics.Color.BLUE) }
         val audio = """{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAAAAA=="}}]}}}"""
-        fun acknowledge(wire: Wire, token: String) {
-            wire.message("""{"toolCall":{"functionCalls":[{"id":"focus","name":"acknowledge_view","args":{"token":"$token"}}]}}""")
-        }
         try {
             session.start()
             val wire = requireNotNull(wires.poll(5, TimeUnit.SECONDS)).also { it.start() }
@@ -225,21 +223,14 @@ class SightCompanionSessionTest {
             SystemClock.sleep(1050) // The provider accepts at most one image per second.
             session.frame(second, SystemClock.elapsedRealtime())
             session.frame(second, SystemClock.elapsedRealtime())
-            val parts = wire.sent.mapNotNull {
-                it.optJSONObject("clientContent")?.optJSONArray("turns")?.optJSONObject(0)?.optJSONArray("parts")
-            }.single { it.length() == 2 }
-            assertEquals("image/jpeg", parts.getJSONObject(1).getJSONObject("inlineData").getString("mimeType"))
-            val token = requireNotNull(Regex("token ([0-9a-f-]{36})").find(parts.getJSONObject(0).getString("text"))).groupValues[1]
-            assertTrue(mic.interruptions > initialInterruptions)
-            input(ByteArray(1280))
-            assertTrue(wire.sent.last().getJSONObject("realtimeInput").has("audio"))
-            wire.message(audio)
-            acknowledge(wire, "obsolete")
-            wire.message(audio)
-            assertEquals(1, mic.packets)
-            acknowledge(wire, token)
+            // The answer goes on being heard: no mute, no acknowledgement to wait for.
+            assertEquals(initialInterruptions, mic.interruptions)
             wire.message(audio)
             assertEquals(2, mic.packets)
+            // The new view simply streams on the same connection.
+            assertTrue(wire.sent.any { it.optJSONObject("realtimeInput")?.has("video") == true })
+            input(ByteArray(1280))
+            assertTrue(wire.sent.last().getJSONObject("realtimeInput").has("audio"))
             assertFalse(wire.cancelled)
             assertTrue(wires.isEmpty())
         } finally {
