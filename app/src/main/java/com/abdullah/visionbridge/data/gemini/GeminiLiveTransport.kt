@@ -222,13 +222,16 @@ class GeminiLiveTransport(
     @Volatile private var emptyAnswersOnView = 0
 
     /**
-     * When «لا يوجد نص» and «النص صغير، قرّب» may be heard. Once each until something is read
-     * again, and «لا يوجد نص» at most every [NO_TEXT_MIN_INTERVAL_MS]: in build 85 it was said ten
-     * times in two minutes while the user looked at a floor and a room.
+     * When «لا يوجد نص» and «النص صغير، قرّب» may be heard. «لا يوجد نص» once until something is
+     * read again, and at most every [NO_TEXT_MIN_INTERVAL_MS]: in build 85 it was said ten times in
+     * two minutes while the user looked at a floor and a room. «قرّب» is guidance the user acts
+     * on, so it may come again after [CLOSER_MIN_INTERVAL_MS]: build 88 kept it to once, and in the
+     * build-87 field bundle the second one, about a whole energy label too small to read, was
+     * silenced — the user heard nothing and did not know to come closer.
      */
+    private var closerSpokenAt = 0L
     private var noTextSpokenAt = 0L
     private var noTextSpokenSinceReading = false
-    private var closerSpokenSinceReading = false
 
     /** The server has not yet closed the generation last asked for. */
     @Volatile private var serverTurnOpen = false
@@ -742,7 +745,7 @@ class GeminiLiveTransport(
         emptyAnswersOnView = 0
         noTextSpokenAt = 0L
         noTextSpokenSinceReading = false
-        closerSpokenSinceReading = false
+        closerSpokenAt = 0L
         lastSentAtElapsedMs = 0L
         sessionStartedAtElapsedMs = 0L
         firstFrameSentThisSession = false
@@ -1266,14 +1269,15 @@ class GeminiLiveTransport(
         val heard = when (kind) {
             CloudReading.Opening.READING -> {
                 noTextSpokenSinceReading = false
-                closerSpokenSinceReading = false
                 true
             }
             CloudReading.Opening.NO_TEXT ->
                 (!noTextSpokenSinceReading && now - noTextSpokenAt >= NO_TEXT_MIN_INTERVAL_MS).also {
                     if (it) { noTextSpokenSinceReading = true; noTextSpokenAt = now }
                 }
-            CloudReading.Opening.COME_CLOSER -> (!closerSpokenSinceReading).also { if (it) closerSpokenSinceReading = true }
+            CloudReading.Opening.COME_CLOSER -> (now - closerSpokenAt >= CLOSER_MIN_INTERVAL_MS).also {
+                if (it) closerSpokenAt = now
+            }
             CloudReading.Opening.SAME_TEXT -> false
             CloudReading.Opening.UNDECIDED -> false
         }
@@ -1782,6 +1786,9 @@ class GeminiLiveTransport(
 
         /** A reply's audio waits at most this long for its first words to say what it is. */
         private const val OPENING_HOLD_MAX_MS = 2_000
+
+        /** «قرّب» may be heard again after this long. */
+        private const val CLOSER_MIN_INTERVAL_MS = 8_000L
 
         /** «لا يوجد نص» is heard at most this often. */
         private const val NO_TEXT_MIN_INTERVAL_MS = 20_000L

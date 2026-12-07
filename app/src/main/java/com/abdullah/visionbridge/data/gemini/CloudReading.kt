@@ -56,6 +56,10 @@ internal object CloudReading {
             "Where part of the text cannot be read with certainty, say «غير واضح» in its place and " +
             "carry on; never guess. If the text is too small or blurred to read reliably, say only " +
             "«النص صغير، قرّب قليلًا». If there is no text at all, say only «لا يوجد نص». " +
+            "If a label, page or screen runs off an edge of the image so that part of it is " +
+            "missing, read what is visible, then say in one short Arabic sentence which side is " +
+            "cut off and how to move: «الملصق مقطوع من اليسار، حرّك رأسك يسارًا قليلًا» or " +
+            "«الصفحة أكبر من الصورة، ابتعد قليلًا». Say this only when text is really cut off. " +
             "No introduction, no comments, no description of the image unless asked. " +
             "Ignore the glasses' own on-screen icons, battery and menus. " +
             "When a page of several lines ends, say «انتهى النص». " +
