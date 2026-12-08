@@ -5,6 +5,7 @@ import android.accessibilityservice.AccessibilityService
 import android.content.Intent
 import android.view.accessibility.AccessibilityEvent
 import com.abdullah.visionbridge.VisionBridgeApp
+import com.abdullah.visionbridge.capture.ModeControl
 import com.abdullah.visionbridge.data.diagnostics.DiagnosticHub
 import com.abdullah.visionbridge.di.AppContainer
 import kotlinx.coroutines.CoroutineScope
@@ -22,7 +23,9 @@ import kotlinx.coroutines.launch
  * switch it off, and asking someone who navigates by touch and speech to walk back through the
  * accessibility settings is a worse cost than an inaccurate identifier.
  *
- * What it does now is the cycle in [ShortcutCycle]: describe, read, stop, and round again.
+ * What it does now is one step of [ModeControl]: reading, description, companion, and round again —
+ * the same as the floating mode button. The service also hosts that button and the keep-screen-on
+ * window as accessibility overlays, which need no further permission.
  *
  * The problem it solves is a sequencing one. Screen capture mirrors the display, so eSight's shared
  * view has to stay in front for anything to be captured at all; opening VisionBridge to change the
@@ -67,6 +70,8 @@ class EvidenceCaptureShortcutService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         accessibilityButtonController.registerAccessibilityButtonCallback(buttonCallback)
+        // Lets a running capture keep the display on with an overlay this service may add.
+        com.abdullah.visionbridge.capture.ScreenKeeper.serviceConnected(this)
         DiagnosticHub.record(
             "MODE_SHORTCUT_CONNECTED",
             mapOf(
@@ -86,57 +91,28 @@ class EvidenceCaptureShortcutService : AccessibilityService() {
             accessibilityButtonController.unregisterAccessibilityButtonCallback(buttonCallback)
         }
         DiagnosticHub.record("MODE_SHORTCUT_DISCONNECTED")
+        com.abdullah.visionbridge.capture.ScreenKeeper.serviceGone(this)
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
+        com.abdullah.visionbridge.capture.ScreenKeeper.serviceGone(this)
         scope.cancel()
         super.onDestroy()
     }
 
+    /**
+     * The system accessibility shortcut does what one press of the floating mode button does:
+     * reading, description, companion, and round again. Both go through [ModeControl], so they
+     * always agree on the order and on the current mode.
+     */
     private fun toggle(source: String) {
         val container = container()
-        if (container == null) {
-            DiagnosticHub.record(
-                "MODE_SHORTCUT_PRESSED",
-                mapOf("source" to source, "applied" to false, "reason" to "container_unavailable"),
-            )
-            return
-        }
-        scope.launch {
-            // Screen sharing can only be granted from an activity, so a press before it exists has
-            // nothing to cycle. Saying which one press is still needed is more use than silence.
-            if (!container.runtime.state.value.isRunning) {
-                DiagnosticHub.record(
-                    "MODE_SHORTCUT_PRESSED",
-                    mapOf("source" to source, "applied" to false, "reason" to "capture_not_running"),
-                )
-                container.tts.speakUrgentNotice(ShortcutCycle.NO_CAPTURE_ANNOUNCEMENT)
-                container.runtime.notice(ShortcutCycle.NO_CAPTURE_ANNOUNCEMENT)
-                return@launch
-            }
-            val settings = container.settingsRepository.settings.first()
-            val current = ShortcutCycle.stateOf(settings.mode, container.runtime.analysing.value)
-            val step = ShortcutCycle.next(current)
-
-            // Analysis is suspended in memory first so the very next frame already obeys the press,
-            // and the mode is persisted second so it survives a restart.
-            container.runtime.setAnalysing(step.analysing)
-            step.mode?.let { container.settingsRepository.setMode(it) }
-            if (!step.analysing) container.tts.stop()
-
-            DiagnosticHub.record(
-                "MODE_SHORTCUT_PRESSED",
-                mapOf(
-                    "source" to source,
-                    "applied" to true,
-                    "from" to current.name,
-                    "to" to step.state.name,
-                    "mode" to step.mode?.name,
-                ),
-            )
-            container.tts.speakUrgentNotice(step.announcement)
-            container.runtime.notice(step.announcement)
+        val moved = ModeControl.advance()
+        DiagnosticHub.record("MODE_SHORTCUT_PRESSED", mapOf("source" to source, "applied" to moved))
+        if (!moved) {
+            container?.tts?.speakUrgentNotice(ModeControl.NOT_SHARING)
+            container?.runtime?.notice(ModeControl.NOT_SHARING)
         }
     }
 

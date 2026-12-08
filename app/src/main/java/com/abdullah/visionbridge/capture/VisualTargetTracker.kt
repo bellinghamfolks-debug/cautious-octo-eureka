@@ -71,6 +71,9 @@ class VisualTargetTracker(
     private var deadline = Long.MAX_VALUE
     private fun withinBudget() = clockNanos() < deadline
     private var reference: TrackedFrame? = null
+    private var visitAnchor: TrackedFrame? = null
+    private var anchorCheck = 0
+    private var anchorMisses = 0
     private var candidate: TrackedFrame? = null
     private var candidateStreak = 0
     private var trackId = 0L
@@ -111,6 +114,23 @@ class VisualTargetTracker(
             // The same subject, wherever it has drifted, turned or zoomed to. The reference moves
             // with it, and the estimated warp seeds the next search, so continuous motion is
             // followed rather than accumulated into a false replacement.
+            // Consecutive frames can match perfectly during a slow pan from shelf A to shelf B.
+            // Occasionally register against the original subject as well. Three settled misses
+            // are needed, so a single bad alignment or a passing hand cannot retire a reading.
+            anchorCheck++
+            val anchor = visitAnchor
+            if (anchor != null && (anchorCheck >= 4 || anchorMisses > 0)) {
+                anchorCheck = 0
+                val match = register(anchor, frame)
+                if (match != null && !isDifferentSubject(match)) anchorMisses = 0
+                else if (++anchorMisses >= 3) {
+                    val residual = StructuralResidual.measure(anchor.plane, frame.plane, Warp.identity())
+                    val evidence = match ?: Registration(Warp.identity(), residual, "anchor_unaligned", null)
+                    motionPrior = Warp.identity()
+                    adopt(frame, advance = true)
+                    return decide(true, "new_target_after_gradual_pan", evidence, residual)
+                }
+            }
             motionPrior = registration.warp
             adopt(frame, advance = false)
             return decide(false, trackedReason(registration), registration, unaligned)
@@ -142,6 +162,9 @@ class VisualTargetTracker(
     @Synchronized
     fun reset() {
         reference = null
+        visitAnchor = null
+        anchorCheck = 0
+        anchorMisses = 0
         candidate = null
         candidateStreak = 0
         motionPrior = Warp.identity()
@@ -151,7 +174,12 @@ class VisualTargetTracker(
     fun currentTrackId(): Long = trackId
 
     private fun adopt(frame: TrackedFrame, advance: Boolean) {
-        if (advance) trackId++
+        if (advance) {
+            trackId++
+            visitAnchor = frame
+            anchorMisses = 0
+            anchorCheck = 0
+        }
         reference = frame
         candidate = null
         candidateStreak = 0
@@ -173,6 +201,18 @@ class VisualTargetTracker(
         val identity = Registration(Warp.identity(),
             StructuralResidual.measure(from.plane,to.plane,Warp.identity()),"identity_structural",null)
         if (!isDifferentSubject(identity)) return identity
+        // SSIM has no voting windows on a plain painted wall or an unprinted package. Two
+        // uniformly coloured views can still corroborate one another across samples.
+        if (!identity.residual.usable && identity.residual.coverage > .90 &&
+            isFlat(from.plane.luma) && isFlat(to.plane.luma)) {
+            val a = from.plane
+            val b = to.plane
+            val brightness = kotlin.math.abs(a.luma.average() - b.luma.average()) / 255
+            val chroma = (kotlin.math.abs(a.chromaBlue.average() - b.chromaBlue.average()) +
+                kotlin.math.abs(a.chromaRed.average() - b.chromaRed.average())) / 2
+            return Registration(Warp.identity(), identity.residual.copy(
+                dissimilarity = brightness, chromaDifference = chroma), "flat_appearance", null)
+        }
         if(!withinBudget()) return Registration(Warp.identity(),identity.residual,"budget_structural",null)
         val level = from.analysisLevel
         val direct = LucasKanade.align(from.pyramid, to.pyramid, motionPrior, finestLevel = level, continueWork = ::withinBudget)
@@ -212,11 +252,16 @@ class VisualTargetTracker(
         }
     }
 
+    private fun isFlat(samples: FloatArray): Boolean {
+        val mean = samples.average()
+        return samples.sumOf { (it - mean) * (it - mean) } / samples.size < 36
+    }
+
     private fun isDifferentSubject(registration: Registration): Boolean {
         val residual = registration.residual
         // Too little overlap left to judge: the subject moved further than any transform could
         // follow, which is itself evidence the user has swept away from it.
-        if (!residual.usable) return true
+        if (!residual.usable && registration.method != "flat_appearance") return true
         return residual.dissimilarity >= maximumDissimilarity ||
             residual.chromaDifference >= maximumChromaDifference
     }

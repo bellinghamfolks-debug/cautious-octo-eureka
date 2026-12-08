@@ -5,7 +5,36 @@ import java.util.Locale
 
 /** Optical evidence is independent of the model's self-reported confidence. */
 object TextGroundingGate {
-    data class Evidence(val text: String, val confidence: Float, val detectedBoxes: Int)
+    data class Evidence(
+        val text: String, val confidence: Float, val detectedBoxes: Int,
+        val recognizedLines: List<OpticalLine> = emptyList(),
+        /** Whole lines of print the reader found but could not read legibly. */
+        val unreadableLines: Int = 0,
+    )
+
+    /** [heightPx]: the line's height in the captured frame, 0 when unknown. */
+    data class OpticalLine(val text: String, val confidence: Float, val heightPx: Int = 0)
+
+    /** The recognizer's legible lines can speak on the current frame, in either script. */
+    fun liveReading(evidence: Evidence): String {
+        if (evidence.detectedBoxes < 1) return ""
+        return evidence.recognizedLines.mapNotNull { line ->
+            val lexical = literalTokens(line.text)
+            val letters = lexical.sumOf { token -> token.count(Char::isLetter) }
+            val digits = lexical.sumOf { token -> token.count(Char::isDigit) }
+            if (!line.confidence.isFinite() || (letters == 0 && digits == 0) || line.text.contains("[؟]")) {
+                return@mapNotNull null
+            }
+            val minimum = when {
+                digits > 0 -> .92f
+                letters >= 6 && lexical.count { word -> word.any(Char::isLetter) } >= 2 -> .76f
+                letters >= 4 -> .85f
+                letters >= 2 -> .91f
+                else -> .98f
+            }
+            line.text.trim().takeIf { line.confidence >= minimum }
+        }.joinToString("\n")
+    }
     data class Decision(val accepted: Boolean, val retry: Boolean, val reason: String)
 
     fun modelOnly(text: String, confidence: Int, legible: Boolean, inferred: Boolean): Decision {
@@ -31,6 +60,14 @@ object TextGroundingGate {
             remaining[word] = available - 1
         }
         return Decision(true, false, "all_tokens_optically_supported")
+    }
+
+    internal fun literalTokens(text: String): List<String> {
+        val normalized = Normalizer.normalize(text, Normalizer.Form.NFKC).lowercase(Locale.ROOT)
+            .replace(Regex("[\\p{M}ـ]"), "").replace('٫', '.').replace('٬', ',').replace('٪', '%')
+            .map { if (it.isDigit()) ('0'.code + Character.digit(it, 10)).toChar() else it }.joinToString("")
+        return Regex("""[+-]?[0-9]+(?:[.,][0-9]+)*|[\p{L}]+|(?<=[0-9])[/:-](?=[0-9])|[%\p{Sc}]""")
+            .findAll(normalized).map { it.value }.toList()
     }
 
     fun canonical(text: String): String = tokens(text).joinToString("\u001f")

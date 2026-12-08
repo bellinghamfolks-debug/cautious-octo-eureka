@@ -6,9 +6,8 @@ import kotlin.math.min
 /**
  * One detected text region, in source-image pixel coordinates.
  *
- * PP-OCR's detector emits arbitrary quadrilaterals because text is often photographed at an angle.
- * Only the axis-aligned bounds plus the average vertical position are needed downstream, so the
- * quad is reduced here rather than carried through the whole pipeline.
+ * Axis-aligned bounds preserve page ordering. A reliable tilted baseline can supply a separate
+ * recognition crop for a connected line, without rotating unrelated text on the same frame.
  */
 data class TextBox(
     val left: Int,
@@ -16,20 +15,26 @@ data class TextBox(
     val right: Int,
     val bottom: Int,
     val confidence: Float,
+    val baseline: TextBaseline? = null,
 ) {
     val width: Int get() = right - left
     val height: Int get() = bottom - top
     val centerY: Float get() = (top + bottom) / 2f
     val centerX: Float get() = (left + right) / 2f
 
-    fun expanded(pixels: Int, maxWidth: Int, maxHeight: Int): TextBox = TextBox(
+    fun expanded(pixels: Int, maxWidth: Int, maxHeight: Int, vertical: Int = pixels): TextBox = TextBox(
         left = max(0, left - pixels),
-        top = max(0, top - pixels),
+        top = max(0, top - vertical),
         right = min(maxWidth, right + pixels),
-        bottom = min(maxHeight, bottom + pixels),
+        bottom = min(maxHeight, bottom + vertical),
         confidence = confidence,
     )
 }
+
+/** Coordinates of top-left, top-right and bottom-left in the original image. */
+data class TextBaseline(
+    val x0: Float, val y0: Float, val x1: Float, val y1: Float, val x2: Float, val y2: Float,
+)
 
 /**
  * Groups detected boxes into visual lines and orders them for reading aloud.
@@ -134,6 +139,20 @@ object TextLineOrdering {
         // Overlapping boxes have a negative gap, which is well inside the threshold.
         val gap = right.left - left.right
         return gap <= shorter * SAME_PHRASE_GAP_FRACTION
+    }
+
+    /** An uncertain box in a separate column cannot veto a complete phrase on this row. */
+    fun separateColumns(row: List<TextBox>): List<List<TextBox>> {
+        val groups = mutableListOf<MutableList<TextBox>>()
+        for (box in row.sortedBy { it.left }) {
+            val previous = groups.lastOrNull()?.last()
+            if (previous == null || box.left - previous.right > min(box.height, previous.height) * 3) {
+                groups += mutableListOf(box)
+            } else {
+                groups.last() += box
+            }
+        }
+        return groups
     }
 
     /**

@@ -146,8 +146,11 @@ class FrameBoundCoordinator(private val transport: FrameTurnTransport, private v
                 val evidenceTask=if(requiredGrounding) async(Dispatchers.Default) {
                     val groundingStarted=SystemClock.elapsedRealtimeNanos()
                     local.ensureLoaded().getOrThrow()
-                    val exact=checkNotNull(BitmapFactory.decodeByteArray(encoded.bytes,0,encoded.bytes.size))
-                    val result=try { local.read(exact,LocalReadingQuality.MAXIMUM) } finally { exact.recycle() }
+                    // The captured pixels themselves, not the JPEG made for the wire, read by the live
+                    // reader: oriented page frame, batched recognition, whole viewport in one pass.
+                    val exact=bitmap.copy(Bitmap.Config.ARGB_8888,false)
+                        ?: checkNotNull(BitmapFactory.decodeByteArray(encoded.bytes,0,encoded.bytes.size))
+                    val result=try { local.read(exact,LocalReadingQuality.MAXIMUM,livePreview=true) } finally { exact.recycle() }
                     FrameStages.record(c.trace,"localGrounding",groundingStarted,extra=mapOf("imageHash" to encoded.imageHash))
                     DiagnosticHub.record("LOCAL_GROUNDING_COMPLETED",capture.fields()+mapOf(
                         "durationMs" to (SystemClock.elapsedRealtimeNanos()-groundingStarted)/1e6,
@@ -313,6 +316,7 @@ class FrameBoundCoordinator(private val transport: FrameTurnTransport, private v
         DiagnosticHub.record("VISUAL_GENERATION_CHANGED",mapOf("visualGeneration" to gate.generation(),"interruptPreference" to interruptSpeech))
     }
     suspend fun speakNotice(message:String)=tts.speakFeedback(message)
+    fun imageAvailable() = availability.available()
     fun imageUnavailable(message:String="الصورة غير متاحة") {
         if(!availability.missing())return
         onVisualTargetChanged(true)

@@ -1,0 +1,32 @@
+name: Publish VisionBridge 3.18.7 build 79 candidate
+on:
+  push:
+    branches: [codex/visionbridge-sight-companion]
+    paths: [.github/workflows/publish-visionbridge-3.18.7-build79.yml]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify and publish the signed APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api repos/${{ github.repository }}/actions/artifacts/15968755112/zip > candidate.zip
+          echo '530ba9b9929d082c814d9dc13edc18c80a12374c3b0859ac6113924eceb922af  candidate.zip' | sha256sum --check -
+          unzip -q candidate.zip -d candidate
+          cat candidate/candidate-info.txt
+          grep -Fx 'commit=481ec47' candidate/candidate-info.txt >/dev/null || grep -F 'commit=481ec47' candidate/candidate-info.txt
+          grep -Fx 'signingCertificateSha256=5d3b5d7f4843534bfd537b9d4c0e3234e7a67cfb79ef1c8b4ae40c0c50369dfb' candidate/candidate-info.txt
+          grep -Fx 'stableSigningKey=yes' candidate/candidate-info.txt
+          mv candidate/VisionBridge-3.18.7-stable-signing-test10-arm64.apk VisionBridge-3.18.7-build79.apk
+          sha256sum VisionBridge-3.18.7-build79.apk
+          commit=$(sed -n 's/^commit=//p' candidate/candidate-info.txt)
+          gh release create v3.18.7-build79 VisionBridge-3.18.7-build79.apk --repo ${{ github.repository }} \
+            --target "$commit" --prerelease --latest=false \
+            --title 'VisionBridge 3.18.7 Build 79 — live reading repairs (test candidate)' \
+            --notes 'Signed ARM64 test candidate (stable key, installs over Build 78). Live reading: straight crops on tilted pages, panel reading order, whole phrases with numbers beside their units, no clipped audio at generationComplete, page continuity across target changes, screen-on hold with accessible resume, measured ONNX Runtime set-up. Lint, unit tests, assemble and 35 emulator tests passed. Not yet verified on a physical phone.'

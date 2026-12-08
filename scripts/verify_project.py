@@ -45,7 +45,9 @@ for permission in (
 ):
     if permission not in manifest:
         errors.append(f"Manifest lacks {permission}")
-if 'android:foregroundServiceType="mediaProjection"' not in manifest:
+service = ET.fromstring(manifest).find(".//service[@{http://schemas.android.com/apk/res/android}name='.capture.MediaProjectionService']")
+types = service.get("{http://schemas.android.com/apk/res/android}foregroundServiceType", "") if service is not None else ""
+if "mediaProjection" not in types.split("|"):
     errors.append("MediaProjection service type is not declared")
 
 # Catch accidental committed Google API keys. This pattern is intentionally strict.

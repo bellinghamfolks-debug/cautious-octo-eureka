@@ -64,7 +64,16 @@ object SmartTargetInterruptionPolicy {
                     (decision.method == "none" && unaligned >= SCENE_IMMEDIATE_UNALIGNED)
         }
 
-        return if (strong) {
+        // Reading moves the head along the print. A change the tracker reached only by
+        // accumulating a slow pan, with the subject still in frame, is that motion — in the build-85
+        // bundle it cut a refrigerator label that had not left the frame (58.9 s). A page that is
+        // really replaced arrives fast, or leaves the frame, and is still cut at once.
+        val readingPan = mode == AnalysisMode.TEXT_READING &&
+            decision.reason == "new_target_after_gradual_pan" &&
+            coverage > TEXT_IMMEDIATE_MIN_COVERAGE
+        return if (strong && readingPan) {
+            Result(Action.DEFERRED, "gradual_pan_reading_continues", "CONFIRMED")
+        } else if (strong) {
             Result(Action.IMMEDIATE, strongestReason(decision, mode), "HIGH")
         } else {
             Result(Action.DEFERRED, "confirmed_change_finish_current_phrase", "CONFIRMED")

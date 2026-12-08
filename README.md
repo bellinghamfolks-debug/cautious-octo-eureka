@@ -1,5 +1,34 @@
 # VisionBridge
 
+## Sight Companion · الرفيق المبصر
+
+من شاشة VisionBridge الرئيسية اضغط **بدء الرفيق المبصر**. في أول استخدام، احفظ مفتاح Gemini في الإعدادات وامنح إذن الميكروفون. عندما يطلب Android مشاركة الشاشة، اختر نافذة معاينة الكاميرا أو مشاركة المشهد في تطبيق eSight. يمكنك بعدها التحدث ومقاطعة الرفيق وطلب إعادة القراءة بصوتك. يتذكر الرفيق الملاحظات المفيدة بالاسم والمكان خلال الجلسة حتى أربع ساعات، وتبقى ملاحظاته عند إعادة الاتصال. يمكنك سؤاله «وين كان المشروب اللي شفته في المطعم؟». ينهي زر الإيقاف في الإشعار الجلسة ويمسح ذاكرتها.
+
+القراءة والوصف يستخدمان صوت Gemini المباشر. في القراءة يراجع التطبيق السطور مقابل الصورة نفسها، ثم يشغّل الصوت بعد مطابقة نص العبارة المنطوقة. عند تعذّر الاتصال ينتظر البث عودته. القراءة المحلية متاحة باختيارها في الإعدادات. أزرار الوسائط تضبط صوت القراءة والوصف، وصوت المكالمات يضبط الرفيق أثناء المحادثة.
+
+Choose **Start Sight Companion** on the home screen. A saved Gemini API key and internet connection are required.
+Grant microphone access and Android's screen-sharing consent, then share the camera preview or the eSight **Share Your View** window.
+If VisionBridge already owns a projection, this action reuses it. Stop from the app or the ongoing notification.
+Other modes keep their own settings. The microphone is opened only for Sight Companion.
+
+Talk naturally in Saudi Arabic, Modern Standard Arabic, or English. The companion receives full-duplex audio and
+the shared camera view, and can notice changes while you are silent. It can recall a recently observed location,
+repeat a label, or change how it gives directions. Current and remembered observations are treated separately.
+The app samples up to one image per second while the scene is active and less frequently when still.
+On a confirmed focus change, playback stops. With Gemini 4 Live the microphone and session stay open while the
+new view is acknowledged. A missing or unacknowledged view drops the old session and restores recent notes.
+Once eSight controls identify the source, loss of that window suspends visual input. Android requires fresh consent after it revokes
+a projection. A video connection cannot establish safe footing, traffic clearance or appliance safety.
+
+Gemini receives microphone audio and cropped video. Companion mode writes no recordings, frames or transcripts
+to the app's diagnostic archive. Up to 24 short session notes expire after 15 minutes and are cleared on stop.
+Only explicitly requested language, useful visual cues, level of detail, pause length and direction preferences persist on the device.
+Ask the companion to forget your preferences to clear them. Cloud processing is subject to the Gemini account's data terms.
+
+Reading mode now treats a return to a confirmed subject as a new visit. **إعادة قراءة النص الحالي** also reopens
+the reading while the page is still in view. A confirmed target change retires outstanding responses.
+
+
 تطبيق أندرويد أصلي بلغة Kotlin مخصص للمكفوفين وضعاف البصر. يلتقط، بعد موافقة المستخدم، ما يظهر في نافذة تطبيق النظارة أو على شاشة الهاتف باستخدام `MediaProjection`، ثم يقدّم:
 
 - قراءة نص عربية وإنجليزية تحافظ على ترتيب المقاطع كما تظهر بصرياً.
@@ -17,7 +46,7 @@
 
 ## الإصدار
 
-الإصدار الحالي: `3.1.1`، برقم بناء داخلي `29`.
+إصدار الرفيق المبصر على هذا الفرع هو `3.18.0`، برقم بناء `71`.
 
 ### الجديد في 3.1.1
 
@@ -301,7 +330,7 @@ Lab، وتفاصيله في [`docs/DEVICE_TESTING.md`](docs/DEVICE_TESTING.md).
 
 البرومبت يمنع التصحيح الإملائي، إكمال الكلمات، توقع أسماء العلامات، الترجمة، التلخيص، واستخدام معنى الجملة لتعويض حرف غير ظاهر.
 
-## ترتيب النطق ثنائي اللغة
+## ترتيب النطق ثنائي اللغة في القراءة المحلية
 
 محرك Android TTS يحتفظ باللغة كحالة مشتركة. لذلك ينفذ التطبيق المقاطع بالتسلسل:
 
@@ -312,17 +341,15 @@ Lab، وتفاصيله في [`docs/DEVICE_TESTING.md`](docs/DEVICE_TESTING.md).
 
 لا يوجد مسار نطق مبكر بجانب المسار الأساسي. القراءة تُنطق مرة واحدة من المحرك المختار وحده، سحابياً كان أو محلياً.
 
-## Gemini Streaming دون كلام متقطع
+## صوت Gemini المباشر في القراءة والوصف
 
-يستخدم التطبيق `streamGenerateContent` عبر Server-Sent Events. كل جزء شبكة يضاف إلى مخزن مؤقت، ولا يصل إلى TTS حتى يتحقق أحد الشروط التالية:
+في القراءة السحابية يرسل الهاتف صورة منطقة النظارة فقط، بحجمها الكامل وبأعلى جودة، ويقرأ Gemini Live النص بصوته مباشرة في دفق واحد متصل، حرفيًا وبلغته الأصلية، بلا ترجمة ولا تلخيص ولا تخمين. ما لا يُقرأ بثقة يقول عنه «غير واضح»، وإن كان النص صغيرًا يقول «النص صغير، قرّب قليلًا». إذا تحركت النظارة يعرف التطبيق من مؤشر تشغيل الصوت آخر كلمات سمعها المستخدم، ويطلب من النموذج المتابعة بعدها إن كان النص نفسه، أو البدء من أول النص إن كان مختلفًا. الصفحة التي قُرئت كاملة لا تُعاد ما دامت النظارة عليها.
 
-- اكتمال جملة عند نقطة أو علامة استفهام أو تعجب.
-- اكتمال عبارة طبيعية عند فاصلة أو فاصلة منقوطة بعد طول مناسب.
-- تراكم ثلاث جمل قصيرة مكتملة.
-- بلوغ كتلة طويلة مع وجود مسافة آمنة للقطع.
-- انتهاء البث، وعندها ينطق الذيل المتبقي.
+يقرأ الهاتف الصورة نفسها في الخلفية للتحقق من الأرقام فقط. إذا رأى بثقة رقمًا مختلفًا عمّا قاله Gemini، مثل 2.7 مقابل 27، ينبّه بصوت النظام بعد انتهاء القراءة. هذا التنبيه مساعد وليس ضمانًا.
 
-لا تُقطع كلمة أو رابط طويل في المنتصف بسبب تقسيم الشبكة للرد.
+يبقى مساران واضحان فقط: القراءة السحابية بالكامل، أو القراءة المحلية بالكامل على الهاتف بصوت Android عند اختيار القارئ المحلي، ولا تنتقل القراءة المحلية إلى السحابة تلقائيًا أبدًا.
+
+في وصف المشهد يُشغَّل صوت النموذج أثناء وصوله. عند الانتقال إلى هدف جديد يتجاهل التطبيق الردود المتأخرة الخاصة بالصورة السابقة. إذا انقطع الاتصال يعيد إنشاء جلسة البث تلقائيًا وينتظر صورة حديثة.
 
 ## وصف المشهد الحي
 

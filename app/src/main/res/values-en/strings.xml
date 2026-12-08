@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">VisionBridge</string>
+    <string name="notification_channel_name">Screen sharing and analysis</string>
+    <string name="notification_channel_description">Ongoing notification for screen sharing, reading, or scene description</string>
+    <string name="notification_title">VisionBridge is running</string>
+    <string name="notification_text">Sharing and analysing the screen</string>
+    <string name="notification_mark_problem">Mark a problem</string>
+    <string name="notification_stop">Stop</string>
+    <string name="notification_evidence_on">Enable diagnostic images</string>
+    <string name="notification_evidence_off">Disable diagnostic images</string>
+    <string name="evidence_shortcut_label">VisionBridge mode switch</string>
+    <string name="evidence_shortcut_summary">A floating mode button that moves between reading, description and the companion from any app</string>
+    <string name="evidence_shortcut_description">With this service on, the VisionBridge floating button appears while the screen is shared, with no further permission, and the screen stays on while reading. A press moves between reading, description and the companion, and the new mode is spoken. The system accessibility button does the same. This service reads no screen content and receives no events.</string>
+    <string name="companion_start">Start Sight Companion</string>
+    <string name="companion_stop">Stop Sight Companion</string>
+    <string name="companion_privacy">While active, the companion sends your microphone audio and glasses view to Gemini. You can stop it from the notification.</string>
+    <string name="companion_notification">Sight Companion is using your microphone and glasses view</string>
+    <string name="repeat_reading">Read the current text again</string>
+</resources>

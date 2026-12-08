@@ -40,6 +40,16 @@ The four PP-OCR models are not committed. `scripts/fetch_ocr_models.py` fetches 
 so the first build of a fresh clone needs network access. Never commit the fetched assets, and never
 relax the checksum check — it is what stops a mirror serving a model that reads plausible nonsense.
 
+`scripts/derive_npu_models.py` (run by the fetch script) derives AI-processor (NNAPI) variants of
+the detector and both recognizers: HardSigmoid, HardSwish and the 2x2 ConvTranspose are rewritten
+into exactly equivalent operators NNAPI accepts, and each result is checked against its own pinned
+checksum, produced with onnx 1.23.2 (CI installs exactly that). Without onnx the variants are
+skipped and the app runs on CPU/GPU. The app fixes their shapes when it opens them: the detector at
+the frame's own size (padding a frame changes the detection), the recognizers at padded widths.
+Never enable NNAPI FP16 — it changed the detector's text mask on field frames. Any runtime set-up,
+accelerated or not, is used only after it reproduces the CPU reference on drawn text
+(`BenchmarkInputs`).
+
 Pure logic is covered by `testDebugUnitTest`, which runs on a workstation. Anything that depends on
 ONNX Runtime actually executing — model loading, arm64, XNNPACK, memory, end-to-end accuracy — is
 covered by `app/src/androidTest/.../PaddleOcrOnDeviceTest.kt`, which needs a real device. The
@@ -51,14 +61,34 @@ assert on-device behaviour from unit tests alone.
   place that chooses a lane for each frame.
 - `capture/FrameBoundCoordinator.kt`: the single analysis lane. One turn is active at a time and a
   superseding turn cancels it.
-- `data/gemini/GeminiLiveTransport.kt`: the persistent Live WebSocket, to one pinned model. Scene
-  description is answered in the model's own voice; a reading is answered by a `report_visible_text`
-  function call whose arguments carry the page's exact characters, and the app speaks them — the
-  model's voice is never played while reading. Read `LiveTurnPolicy` and `LiveCloseVerdict` before
-  changing which model is used, what counts as an answer, who speaks, or how a refusal is judged —
-  each rule there encodes a failure measured on a real device, and `LiveTurnPolicyTest` replays it.
-- `data/speech/LiveReadingSpeaker.kt`: the one voice of a live reading. Every page goes through
-  `ReadingLedger` and the engine's reading queue, and a page still being spoken counts as heard.
+- `data/gemini/GeminiLiveTransport.kt` owns the persistent native-audio connection for reading and
+  describing. Reading is cloud-first: the glasses crop goes to Gemini Live at full size and the model
+  reads the print aloud itself, verbatim, in one continuous answer per view. There is no on-device
+  scan feeding phrases to the voice any more — build 85 deleted that hybrid (`LiveReadingVoice`,
+  `LiveReadingPage`, `LineConsensus`, `ReadbackTruncation`, the READBACK turn); do not bring it back.
+  Keep image turns and speech ordered, reject retired generations, and never play output that
+  arrives before the server's boundary after a turn superseded in place. Describing supersedes in
+  place too (no drain-and-reopen), and "a turn is open" is forgotten whenever the socket goes: a
+  stale flag on a fresh socket dropped the first seconds of every description in build 87. A phone
+  screen with no camera picture (eSight menus, home screen) is never sent to the cloud.
+- `data/gemini/CloudReading.kt`: the verbatim reading instructions and the continuation rule. Where a
+  moved camera resumes is decided by text: the audio playhead says how much of the answer played, and
+  the last heard words go to the next turn ("continue after these words if it is the same text").
+  A page that was read to its end is not re-sent while the camera stays on it. A reply's audio waits
+  for its first words: «نفس النص» is never played, «لا يوجد نص» and «قرّب» once until something is
+  read again. A slow pan with the page still in frame never cuts a reading, and the model's
+  `interrupted > turnComplete` pair after a superseded turn is consumed whole. A reply that loops
+  ("200 200 200 200") stops being played. Continuation is never offered after an empty view.
+  Session history is kept small (`LiveTurnPolicy.compressionTriggerTokens`): neither cloud mode reads
+  from memory, history may be billed again every turn, and old pages in it invite recitation.
+- `data/gemini/NumberCheck.kt`: the phone reads the same pixels in the background only to check the
+  numbers the model reported through `report_visible_text`. It warns, with the system voice, after
+  the reading, and only when it is sure (confident line, print ≥ 18 px). It never speaks the page.
+- Native PCM streams as it arrives. The opt-in playback export uses the Android audio playhead to
+  retain only the samples that actually played. Android TTS handles local OCR and system feedback.
+- `companion/SightCompanion.kt`: a new view never mutes or reconnects the companion; video keeps
+  streaming on the same session. Waiting for an `acknowledge_view` tool call before playing audio
+  left it silent and reconnecting every few seconds while walking (build 87).
 - `data/network/CellularNetworkManager.kt`: per-request cellular acquisition.
 - `data/security/AndroidKeystoreApiKeyStore.kt`: AES-GCM key storage.
 - `data/speech/BilingualTtsEngine.kt`: Arabic/English speech segmentation and the ordered, lossless

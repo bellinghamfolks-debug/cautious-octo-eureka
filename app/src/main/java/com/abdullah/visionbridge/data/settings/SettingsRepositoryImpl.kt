@@ -10,7 +10,6 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.abdullah.visionbridge.domain.model.AnalysisMode
 import com.abdullah.visionbridge.domain.model.AppSettings
 import com.abdullah.visionbridge.domain.model.CaptureProfile
-import com.abdullah.visionbridge.domain.model.LocalReadingQuality
 import com.abdullah.visionbridge.domain.model.SceneDescriptionStyle
 import com.abdullah.visionbridge.domain.model.ViewportMode
 import com.abdullah.visionbridge.domain.repository.SettingsRepository
@@ -36,7 +35,6 @@ class SettingsRepositoryImpl(private val context: Context) : SettingsRepository 
             sceneDescriptionStyle = SceneDescriptionStyle.fromStored(values[Keys.SCENE_DESCRIPTION_STYLE]),
             useLocalOcr = values[Keys.USE_LOCAL_OCR] ?: false,
             describeAlongsideText = values[Keys.DESCRIBE_ALONGSIDE_TEXT] ?: false,
-            localReadingQuality = LocalReadingQuality.fromStored(values[Keys.LOCAL_READING_QUALITY]),
             viewportMode = ViewportMode.fromStored(values[Keys.VIEWPORT_MODE]),
             captureFailureEvidence = values[Keys.CAPTURE_FAILURE_EVIDENCE] ?: false,
             speechRate = (values[Keys.SPEECH_RATE] ?: 1.0f)
@@ -56,8 +54,6 @@ class SettingsRepositoryImpl(private val context: Context) : SettingsRepository 
     override suspend fun setUseLocalOcr(enabled: Boolean) = update(Keys.USE_LOCAL_OCR, enabled)
     override suspend fun setDescribeAlongsideText(enabled: Boolean) =
         update(Keys.DESCRIBE_ALONGSIDE_TEXT, enabled)
-    override suspend fun setLocalReadingQuality(quality: LocalReadingQuality) =
-        update(Keys.LOCAL_READING_QUALITY, quality.name)
     override suspend fun setViewportMode(mode: ViewportMode) = update(Keys.VIEWPORT_MODE, mode.name)
     override suspend fun setCaptureFailureEvidence(enabled: Boolean) =
         update(Keys.CAPTURE_FAILURE_EVIDENCE, enabled)
@@ -76,7 +72,6 @@ class SettingsRepositoryImpl(private val context: Context) : SettingsRepository 
         val SCENE_DESCRIPTION_STYLE = stringPreferencesKey("scene_description_style")
         val USE_LOCAL_OCR = booleanPreferencesKey("use_local_ocr")
         val DESCRIBE_ALONGSIDE_TEXT = booleanPreferencesKey("describe_alongside_text")
-        val LOCAL_READING_QUALITY = stringPreferencesKey("local_reading_quality")
         val VIEWPORT_MODE = stringPreferencesKey("viewport_mode_v1")
         val CAPTURE_FAILURE_EVIDENCE = booleanPreferencesKey("capture_failure_evidence")
         val SPEECH_RATE = floatPreferencesKey("speech_rate")

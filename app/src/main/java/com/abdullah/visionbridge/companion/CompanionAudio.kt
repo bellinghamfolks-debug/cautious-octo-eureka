@@ -1,0 +1,226 @@
+package com.abdullah.visionbridge.companion
+
+import com.abdullah.visionbridge.data.speech.SpeechLevel
+import com.abdullah.visionbridge.data.diagnostics.DiagnosticHub
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.media.*
+import android.media.audiofx.AcousticEchoCanceler
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import androidx.core.content.ContextCompat
+import java.util.ArrayDeque
+import kotlin.concurrent.thread
+
+internal interface DuplexAudio {
+    fun start()
+    fun interrupt()
+    fun offer(bytes: ByteArray): Boolean
+    fun close()
+}
+
+/** A session owns the communication route, recorder, playback queue and echo canceller together. */
+@Suppress("DEPRECATION")
+internal class CompanionAudio(
+    private val context: Context,
+    private val input: (ByteArray) -> Unit,
+    private val failed: () -> Unit,
+) : DuplexAudio {
+    private val manager = context.getSystemService(AudioManager::class.java)
+    private val queue = ArrayDeque<ByteArray>()
+    private val lock = Object()
+    private val level = SpeechLevel()
+    private var originalSpeaker = false
+    private var changedSpeaker = false
+    private var queued = 0
+    private var generation = 0L
+    @Volatile private var running = false
+    @Volatile private var sessionId = 0L
+    private var failedSessionId = -1L
+    private var recorder: AudioRecord? = null
+    private var player: AudioTrack? = null
+    private var echo: AcousticEchoCanceler? = null
+    private var previousMode = AudioManager.MODE_NORMAL
+    private var previousRoute: AudioDeviceInfo? = null
+    private var ownRoute: AudioDeviceInfo? = null
+    private var scoStarted = false
+    private var registered = false
+    private var ownsMode = false
+    private val devices = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<AudioDeviceInfo>) = route()
+        override fun onAudioDevicesRemoved(removedDevices: Array<AudioDeviceInfo>) = route()
+    }
+
+    @Synchronized private fun route() {
+        if (!running) return
+        if (Build.VERSION.SDK_INT >= 31) {
+            val available = manager.availableCommunicationDevices
+            val headset = available.firstOrNull {
+                it.type == AudioDeviceInfo.TYPE_BLE_HEADSET || it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET || it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES || it.type == AudioDeviceInfo.TYPE_USB_HEADSET || it.type == AudioDeviceInfo.TYPE_HEARING_AID
+            }
+            val output = headset ?: available.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+            if (output != null && output.id != manager.communicationDevice?.id) {
+                if (manager.setCommunicationDevice(output)) ownRoute = output
+            }
+        } else {
+            val available = manager.isBluetoothScoAvailableOffCall &&
+                manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
+                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+                }
+            if (available && !scoStarted && !manager.isBluetoothScoOn) {
+                manager.startBluetoothSco()
+                manager.isBluetoothScoOn = true
+                scoStarted = true
+            } else if (!available && scoStarted) {
+                manager.stopBluetoothSco()
+                manager.isBluetoothScoOn = false
+                scoStarted = false
+            }
+            val wired = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
+                it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET || it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                    it.type == AudioDeviceInfo.TYPE_USB_HEADSET }
+            val speaker = !wired && !available
+            if (manager.isSpeakerphoneOn != speaker) {
+                manager.isSpeakerphoneOn = speaker
+                changedSpeaker = true
+            }
+        }
+    }
+
+    @Synchronized override fun start() {
+        check(ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
+        previousMode = manager.mode
+        if (Build.VERSION.SDK_INT < 31) originalSpeaker = manager.isSpeakerphoneOn
+        if (Build.VERSION.SDK_INT >= 31) previousRoute = manager.communicationDevice
+        manager.mode = AudioManager.MODE_IN_COMMUNICATION
+        ownsMode = true
+        val id = ++sessionId
+        running = true
+        route()
+        manager.registerAudioDeviceCallback(devices, Handler(Looper.getMainLooper()))
+        registered = true
+        val minIn = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        val record = AudioRecord.Builder().setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+            .setAudioFormat(format(16000, AudioFormat.CHANNEL_IN_MONO)).setBufferSizeInBytes(maxOf(6400, minIn * 2)).build()
+        recorder = record
+        check(record.state == AudioRecord.STATE_INITIALIZED)
+        if (AcousticEchoCanceler.isAvailable()) {
+            echo = runCatching { AcousticEchoCanceler.create(record.audioSessionId)?.apply { enabled = true } }.getOrNull()
+        }
+        val minOut = AudioTrack.getMinBufferSize(24000, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        val track = AudioTrack.Builder().setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+            .setAudioFormat(format(24000, AudioFormat.CHANNEL_OUT_MONO)).setBufferSizeInBytes(maxOf(4800,minOut * 2))
+            .setTransferMode(AudioTrack.MODE_STREAM).build()
+        player = track
+        check(track.state == AudioTrack.STATE_INITIALIZED)
+        track.play()
+        record.startRecording()
+        check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING)
+        DiagnosticHub.record("COMPANION_AUDIO_CONFIGURED", mapOf(
+            "echoCancellation" to (echo?.enabled == true),
+            "inputRateHz" to record.sampleRate, "outputRateHz" to track.sampleRate,
+            "routeType" to if (Build.VERSION.SDK_INT >= 31) manager.communicationDevice?.type else null))
+        thread(name = "sight-companion-mic", isDaemon = true) {
+            val buffer = ByteArray(1280) // 40 ms at 16 kHz. Never replay microphone history after a network outage.
+            try {
+                while (running && sessionId == id) {
+                    val count = record.read(buffer, 0, buffer.size, AudioRecord.READ_BLOCKING)
+                    if (count < 0) { reportFailure(id); break }
+                    if (count > 0 && running && sessionId == id) input(buffer.copyOf(count))
+                }
+            } catch (_: RuntimeException) { reportFailure(id) }
+        }
+        thread(name = "sight-companion-voice", isDaemon = true) {
+            try { play(track, id) } catch (_: RuntimeException) { reportFailure(id) }
+        }
+    }
+
+    private fun format(rate: Int, channel: Int) = AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+        .setSampleRate(rate).setChannelMask(channel).build()
+
+    @Synchronized private fun reportFailure(id: Long) {
+        if (running && sessionId == id && failedSessionId != id) {
+            failedSessionId = id
+            failed()
+        }
+    }
+
+    private fun play(track: AudioTrack, id: Long) {
+        var reportedGeneration = -1L
+        while (running && sessionId == id) {
+            val (epoch, bytes) = synchronized(lock) {
+                while (running && sessionId == id && queue.isEmpty()) lock.wait()
+                if (!running || sessionId != id) return
+                val bytes = queue.removeFirst()
+                queued -= bytes.size
+                generation to bytes
+            }
+            var offset = 0
+            while (offset < bytes.size && running && sessionId == id) {
+                val n = synchronized(lock) {
+                    if (!running || sessionId != id || epoch != generation) return@synchronized null
+                    track.write(bytes, offset, bytes.size - offset, AudioTrack.WRITE_NON_BLOCKING)
+                } ?: break
+                if (n < 0) { reportFailure(id); return }
+                if (n == 0) Thread.sleep(8)
+                else {
+                    offset += n
+                    if (reportedGeneration != epoch) {
+                        reportedGeneration = epoch
+                        DiagnosticHub.record("COMPANION_AUDIO_OUTPUT_WRITTEN", mapOf(
+                            "routeType" to track.routedDevice?.type, "generation" to epoch))
+                    }
+                }
+            }
+        }
+    }
+
+    override fun offer(bytes: ByteArray): Boolean = synchronized(lock) {
+        if (!running || bytes.size + queued > 48000 * 10) return false
+        level.adjust(bytes, 24000)
+        queue.addLast(bytes)
+        queued += bytes.size
+        lock.notifyAll()
+        true
+    }
+
+    override fun interrupt() = synchronized(lock) {
+        level.reset()
+        generation++
+        queue.clear()
+        queued = 0
+        player?.let { track ->
+            runCatching { track.pause(); track.flush(); if (running) track.play() }
+        }
+        Unit
+    }
+
+    @Synchronized override fun close() {
+        sessionId++
+        running = false
+        synchronized(lock) { interrupt(); lock.notifyAll(); player?.release(); player = null }
+        runCatching { recorder?.stop() }
+        recorder?.release()
+        recorder = null
+        echo?.release()
+        echo = null
+        if (registered) manager.unregisterAudioDeviceCallback(devices)
+        registered = false
+        if (Build.VERSION.SDK_INT >= 31) {
+            if (ownRoute != null && manager.communicationDevice?.id == ownRoute?.id) {
+                manager.clearCommunicationDevice()
+                previousRoute?.let { old -> manager.availableCommunicationDevices.firstOrNull { it.id == old.id }?.let(manager::setCommunicationDevice) }
+            }
+        } else if (scoStarted) { manager.stopBluetoothSco(); manager.isBluetoothScoOn = false }
+        if (Build.VERSION.SDK_INT < 31 && changedSpeaker) manager.isSpeakerphoneOn = originalSpeaker
+        changedSpeaker = false
+        ownRoute = null
+        scoStarted = false
+        if (ownsMode && manager.mode == AudioManager.MODE_IN_COMMUNICATION) manager.mode = previousMode
+        ownsMode = false
+    }
+}

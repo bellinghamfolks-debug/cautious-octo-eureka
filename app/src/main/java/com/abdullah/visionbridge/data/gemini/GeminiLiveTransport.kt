@@ -6,18 +6,19 @@ import android.util.Base64
 import com.abdullah.visionbridge.capture.CaptureRuntime
 import com.abdullah.visionbridge.data.diagnostics.DiagnosticHub
 import com.abdullah.visionbridge.data.diagnostics.DiagnosticTrace
+import com.abdullah.visionbridge.data.speech.LiveAudioOutput
 import com.abdullah.visionbridge.data.speech.LivePcmAudioPlayer
-import com.abdullah.visionbridge.data.speech.LiveReadingSpeaker
+import com.abdullah.visionbridge.data.speech.ReadingPlayout
+import com.abdullah.visionbridge.data.vision.TextGroundingGate
 import com.abdullah.visionbridge.domain.model.AnalysisMode
 import com.abdullah.visionbridge.domain.model.AnalysisResult
 import com.abdullah.visionbridge.domain.model.AnalysisSource
 import com.abdullah.visionbridge.domain.model.AnalysisTurn
 import com.abdullah.visionbridge.domain.model.AppSettings
-import com.abdullah.visionbridge.domain.model.CaptureProfile
-import com.abdullah.visionbridge.domain.model.SceneDescriptionStyle
 import com.abdullah.visionbridge.domain.repository.ApiKeyStore
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -45,29 +46,28 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * The live lane: one WebSocket to one pinned model, one frame per turn, one voice per mode.
+ * One native-audio WebSocket per active mode.
  *
- * Both modes ask for AUDIO, because that is the only modality this account's Live models answer.
- * Describing plays the model's own speech, which is what makes a description live. Reading does
- * not: the page's exact characters come back as the arguments of `report_visible_text`, and the
- * app speaks them through [LiveReadingSpeaker] — the model's voice is never played while reading,
- * because in the 2026-09-26 16:33 session it read a 23-character summary and thereby stopped a
- * 747-character page from being spoken at all.
- *
- * Every decision about which model, what counts as an answer, who speaks and when a frame may go
- * out lives in [LiveTurnPolicy], where it is tested against the session that exposed it. This class
- * carries those decisions out and records what it did.
+ * Reading and describing both stream Gemini's own voice. In reading the model looks at the glasses'
+ * view and reads the print aloud, verbatim, in one continuous answer (see [CloudReading]); the phone
+ * reads the same pixels in the background only to check the numbers it hears (see [NumberCheck]).
  */
 class GeminiLiveTransport(
     private val runtime: CaptureRuntime,
     private val keys: ApiKeyStore,
-    private val audioPlayer: LivePcmAudioPlayer,
-    private val readingSpeaker: LiveReadingSpeaker,
+    private val audioPlayer: LiveAudioOutput,
+    private val opticalEvidence: suspend (
+        Bitmap, (TextGroundingGate.Evidence) -> Unit,
+    ) -> TextGroundingGate.Evidence,
+    private val socketFactory: WebSocket.Factory? = null,
+    /** The system voice, for the short number warning after a reading. */
+    private val speakNotice: (String) -> Unit = {},
 ) {
     private val gate = runtime.turnGate
     private val encoder = LiveFrameEncoder()
     private val submitMutex = Mutex()
     private val socketLock = Any()
+    private val messageLock = Any()
     private val stateLock = Any()
 
     private val client = OkHttpClient.Builder()
@@ -124,6 +124,12 @@ class GeminiLiveTransport(
     // region model
 
     @Volatile private var activeModel = LiveTurnPolicy.PRIMARY_MODEL
+
+    /** The model the open socket was set up with: [activeModel], or the reading model on trial. */
+    @Volatile private var socketModel = LiveTurnPolicy.PRIMARY_MODEL
+
+    /** Set once the newest model has failed to serve reading in this process; see [LiveTurnPolicy.READING_MODEL]. */
+    private val readingModelRefused = AtomicBoolean(false)
     @Volatile private var onModelSinceElapsedMs = SystemClock.elapsedRealtime()
 
     /** Consecutive failures to hold a session open on [activeModel]; reset by `setupComplete`. */
@@ -151,18 +157,105 @@ class GeminiLiveTransport(
     @Volatile private var firstAudioSeen = false
     @Volatile private var firstTextSeen = false
     @Volatile private var toolCallSeen = false
-    @Volatile private var toolTextForTurn = false
-    @Volatile private var modelAudioSuppressed = false
     @Volatile private var speechEnabled = true
-    @Volatile private var speechRate = 1f
-    @Volatile private var interruptOnChange = true
-    @Volatile private var describeAlongside = false
 
     /** Whether the last finished reading turn found any text, which decides when to look again. */
     @Volatile private var lastAnswerHadText = false
-    @Volatile private var consecutiveSilentTurns = 0
 
     private var transcript = StringBuilder()
+
+    /** One played cue of a reading; a long reading is carried by several. */
+    private class Segment(val playout: ReadingPlayout) {
+        var frames = 0
+        var closed = false
+        var ended = false
+        var fullyPlayed = false
+    }
+
+    /** Everything about one reading turn: its audio, what it said, and the phone's check of it. */
+    private class CloudTurn(val turn: AnalysisTurn) {
+        val segments = mutableListOf<Segment>()
+        var queuedFrames = 0L
+        var packets = 0
+        var framesRefused = 0
+        var inputEnded = false
+        var playedOut = false
+        var transcript = ""
+        var foundText = false
+        var reported: List<String>? = null
+        var device: List<TextGroundingGate.OpticalLine> = emptyList()
+        var deviceDone = false
+        var warned = false
+        /** What the reply's first words turned out to be; audio waits until this is known. */
+        var opening = CloudReading.Opening.UNDECIDED
+        val held = mutableListOf<Pair<ByteArray, Int>>()
+        var heldFrames = 0
+        /** A status reply kept quiet: none of its audio is played. */
+        var suppressed = false
+        /** The reply fell into repeating itself and stopped being played. */
+        var looped = false
+    }
+
+    private var reading: CloudTurn? = null
+
+    /** What the user heard of the last reading, offered to the next turn; see [CloudReading]. */
+    @Volatile private var continuation: Pair<CloudReading.Continuation, Long>? = null
+
+    /**
+     * When the camera first drifted during a reading without the change being strong enough to cut
+     * it, and how many such changes there have been since. The reading carries on; only a camera
+     * that keeps moving away ([READING_DRIFT_CHANGES] changes over [READING_DRIFT_GRACE_MS]) lets a
+     * new view replace it. Build 85 replaced it after one change and six seconds: twice in the
+     * bundle, on a label still in front of the camera, each time costing a restart and a repeat.
+     */
+    @Volatile private var driftedAtElapsedMs = 0L
+    @Volatile private var driftChanges = 0
+
+    /**
+     * After the server marks a superseded generation `interrupted`, its `turnComplete` follows
+     * ("interrupted > turn_complete" in the Live API's own description). It closes the old turn,
+     * not the new one; build 85 took it for the new turn's end at 72.06 s and lost that answer.
+     */
+    @Volatile private var staleTurnCompletePending = false
+
+    /** Answers on the current view that found nothing to read; see [LiveTurnPolicy.emptyRetryMs]. */
+    @Volatile private var emptyAnswersOnView = 0
+
+    /**
+     * When «لا يوجد نص» and «النص صغير، قرّب» may be heard. «لا يوجد نص» once until something is
+     * read again, and at most every [NO_TEXT_MIN_INTERVAL_MS]: in build 85 it was said ten times in
+     * two minutes while the user looked at a floor and a room. «قرّب» is guidance the user acts
+     * on, so it may come again after [CLOSER_MIN_INTERVAL_MS]: build 88 kept it to once, and in the
+     * build-87 field bundle the second one, about a whole energy label too small to read, was
+     * silenced — the user heard nothing and did not know to come closer.
+     */
+    private var closerSpokenAt = 0L
+    private var noTextSpokenAt = 0L
+    private var noTextSpokenSinceReading = false
+
+    /** The server has not yet closed the generation last asked for. */
+    @Volatile private var serverTurnOpen = false
+
+    /**
+     * Until when output on the socket still belongs to a reading that a newer turn superseded in
+     * place. The server answers a new turn by interrupting the old generation; what arrives before
+     * that boundary is the old page and is not played.
+     */
+    @Volatile private var staleOutputUntilElapsedMs = 0L
+
+    private var opticalJob: Job? = null
+
+    /** The last description of the current view, so the next one says only what is new. */
+    private data class SceneMemory(val generation: Long, val text: String, val atMs: Long)
+    @Volatile private var lastScene: SceneMemory? = null
+    /** Print the on-device reader found in the current view, for describing it exactly. */
+    @Volatile private var sceneLines: Pair<Long, List<String>>? = null
+    private var sceneTextJob: Deferred<List<String>>? = null
+    private var sceneTextStartedAt = 0L
+    @Volatile private var wireWaiting = false
+    private var lastProgressAt = 0L
+    @Volatile private var draining: WebSocket? = null
+    private var drainJob: Job? = null
 
     // endregion
 
@@ -185,8 +278,6 @@ class GeminiLiveTransport(
 
     fun supports(settings: AppSettings): Boolean = LiveTransportRouting.carriedByLive(settings)
 
-    /** Whether this capture session has put a frame on the socket yet; see [onVisualTargetChanged]. */
-    fun hasSentFrameThisSession(): Boolean = firstFrameSentThisSession
 
     /**
      * Opens the socket before the first frame needs it.
@@ -197,6 +288,7 @@ class GeminiLiveTransport(
     suspend fun preconnect(settings: AppSettings) {
         if (sessionStartedAtElapsedMs == 0L) sessionStartedAtElapsedMs = SystemClock.elapsedRealtime()
         if (!supports(settings)) return
+        runtime.liveStatus(streaming = false, exactText = false)
         val apiKey = keys.get()?.takeIf { it.isNotBlank() } ?: return
         val started = SystemClock.elapsedRealtimeNanos()
         val connected = ensureConnected(apiKey, settings.mode)
@@ -219,47 +311,20 @@ class GeminiLiveTransport(
      * newest of them is sent when the socket is free.
      */
     fun reserveFrame(settings: AppSettings): Long? {
-        if (!supports(settings)) return null
+        if (!supports(settings) || draining != null) return null
+        if (responseInFlight && !readingMaySupersede(settings)) return null
+        if (settings.mode == AnalysisMode.SCENE_DESCRIPTION && audioPlayer.pendingMs() > 220L) return null
         val now = SystemClock.elapsedRealtime()
         synchronized(stateLock) {
             val currentGeneration = gate.generation()
             val sameGeneration = activeTurn?.visualGeneration == currentGeneration
             val lastSent = lastSentAtElapsedMs.takeIf { it > 0L }
 
-            if (
-                sameGeneration &&
-                !LiveTurnPolicy.resendsSameView(
-                    mode = settings.mode,
-                    inFlight = responseInFlight,
-                    lastAnswerHadText = lastAnswerHadText,
-                    sinceLastSentMs = lastSent?.let { now - it } ?: Long.MAX_VALUE,
-                )
-            ) {
-                return null
-            }
-
-            // The target changed, but the policy that judged it said not to cut the reading.
-            // Sending anyway would supersede the turn in flight and the user would hear half a
-            // label. The bound stops a turn that never completes from holding the lane forever.
-            if (
-                settings.mode == AnalysisMode.TEXT_READING &&
-                responseInFlight &&
-                !interruptRequested &&
-                lastSent != null &&
-                now - lastSent < READING_COMPLETION_GRACE_MS
-            ) {
-                DiagnosticHub.record(
-                    "LIVE_FRAME_DEFERRED",
-                    mapOf(
-                        "reason" to "reading_in_flight_and_change_did_not_request_interrupt",
-                        "activeTurnId" to activeTurn?.turnId,
-                        "activeGeneration" to activeTurn?.visualGeneration,
-                        "currentGeneration" to currentGeneration,
-                        "inFlightForMs" to (now - lastSent),
-                    ),
-                )
-                return null
-            }
+            // A page that has been read is not read again while the camera stays on it. Only a
+            // view that came back with nothing to read is looked at again, after a moment.
+            if (sameGeneration && settings.mode == AnalysisMode.TEXT_READING && lastSent != null &&
+                !LiveTurnPolicy.resendsSameView(settings.mode, false, lastAnswerHadText, now - lastSent, emptyAnswersOnView)
+            ) return null
 
             if (lastReservedAtElapsedMs > 0L && now - lastReservedAtElapsedMs < LIVE_VIDEO_INTERVAL_MS) {
                 return null
@@ -271,30 +336,43 @@ class GeminiLiveTransport(
     }
 
     /**
+     * Whether a reading still in flight may be superseded by the view now in front of the camera:
+     * only after the camera kept drifting away from it; see [driftedAtElapsedMs].
+     * A strong change has already retired the reading by then; a weak one lets it finish a label.
+     */
+    private fun readingMaySupersede(settings: AppSettings): Boolean {
+        if (settings.mode != AnalysisMode.TEXT_READING || reading == null) return false
+        val drifted = driftedAtElapsedMs.takeIf { it > 0L } ?: return false
+        return driftChanges >= READING_DRIFT_CHANGES &&
+            SystemClock.elapsedRealtime() - drifted >= READING_DRIFT_GRACE_MS
+    }
+
+    /**
      * true = handled by Live (sent, or dropped as superseded or obsolete).
-     * false = caller should use the frame-bound SSE fallback.
+     * false = the live session is unavailable. Wait for reconnection and a fresh frame.
      */
     suspend fun submitFrame(
         bitmap: Bitmap,
         trace: DiagnosticTrace,
         settings: AppSettings,
         ticket: Long,
+        expectedGeneration: Long = gate.generation(),
     ): Boolean = submitMutex.withLock {
         if (!supports(settings)) return@withLock false
         // Checked again after every wait: a frame that queued behind the handshake or behind the
         // previous frame is no longer worth sending once a newer one is waiting behind it.
         if (dropIfSuperseded(ticket, trace, "before_connect")) return@withLock true
-        val expectedGeneration = gate.generation()
         val apiKey = keys.get()?.takeIf { it.isNotBlank() } ?: return@withLock false
 
         return@withLock coroutineScope {
             val connection = async(Dispatchers.IO) { ensureConnected(apiKey, settings.mode) }
             val encodedTask = async(Dispatchers.Default) { encoder.encode(bitmap, settings) }
+            val sceneText = if (settings.mode == AnalysisMode.SCENE_DESCRIPTION) sceneTextFor(bitmap, expectedGeneration) else null
             val connected = connection.await()
             val encoded = encodedTask.await()
 
             if (!connected) {
-                DiagnosticHub.record("LIVE_FRAME_FALLBACK", trace.fields(mapOf("reason" to "setup_not_ready")))
+                DiagnosticHub.record("LIVE_FRAME_RETRY", trace.fields(mapOf("reason" to "setup_not_ready")))
                 return@coroutineScope false
             }
             if (dropIfSuperseded(ticket, trace, "during_setup")) return@coroutineScope true
@@ -313,7 +391,12 @@ class GeminiLiveTransport(
                 return@coroutineScope true
             }
 
-            val model = activeModel
+            if (SystemClock.elapsedRealtimeNanos() - trace.capturedAtElapsedNanos > 2_000_000_000L) {
+                DiagnosticHub.record("LIVE_FRAME_DROPPED", trace.fields(mapOf("reason" to "expired_before_send")))
+                return@coroutineScope true
+            }
+
+            val model = socketModel
             val capture = AnalysisTurn(
                 turnId = "LIVE-" + trace.traceId,
                 traceId = trace.traceId,
@@ -326,23 +409,12 @@ class GeminiLiveTransport(
                 promptVersion = PROMPT_VERSION,
                 sessionId = transportSessionId,
             )
+            // Prepared before any lock: it may wait briefly for the device's read of the print.
+            val instruction = if (settings.mode == AnalysisMode.SCENE_DESCRIPTION) {
+                sceneInstruction(settings, expectedGeneration, sceneText)
+            } else readingInstruction(settings)
             val submittedAt = SystemClock.elapsedRealtimeNanos()
             val bound = capture.copy(submittedAtNanos = submittedAt, imageHash = encoded.imageHash)
-
-            if (!gate.activate(capture) { runtime.clearVisualResult() }) {
-                DiagnosticHub.record(
-                    "LIVE_FRAME_DROPPED",
-                    capture.fields() + mapOf("reason" to "turn_activation_rejected"),
-                )
-                return@coroutineScope true
-            }
-            if (!gate.bindSubmission(bound)) {
-                gate.invalidate {
-                    runtime.clearVisualResult()
-                    audioPlayer.interrupt("live_bind_failed")
-                }
-                return@coroutineScope false
-            }
 
             val currentSocket = socket
             if (currentSocket == null) {
@@ -350,87 +422,193 @@ class GeminiLiveTransport(
                 return@coroutineScope false
             }
 
-            val superseding: Boolean
-            val epoch: Long
-            synchronized(stateLock) {
-                superseding = responseInFlight
-                interruptRequested = false
-                activeTurn = bound
-                activeEpoch = audioPlayer.beginTurn(
-                    if (superseding) "live_turn_superseded" else "live_turn_started"
-                )
-                epoch = activeEpoch
-                activeMode = settings.mode
-                speechEnabled = settings.speechEnabled
-                speechRate = settings.speechRate
-                interruptOnChange = settings.interruptSpeechOnVisualChange
-                describeAlongside = settings.describeAlongsideText
-                // What arrives next answers this frame. The model answers a burst of frames once,
-                // from the newest image, and never closes the turn it abandoned: in the 17:28
-                // session no superseded turn produced an `interrupted` or a turnComplete of its
-                // own, so waiting for that boundary threw away the only answer that came.
-                resetTurnOutputLocked()
-                responseInFlight = true
-            }
+            synchronized(messageLock) {
+                val readingMode = settings.mode == AnalysisMode.TEXT_READING
+                val supersedesReading = responseInFlight && readingMaySupersede(settings)
+                if (socket !== currentSocket || draining != null || (responseInFlight && !supersedesReading) ||
+                    gate.generation() != expectedGeneration || ticket != latestTicket.get()) return@coroutineScope true
+                if (!gate.activate(capture) { runtime.clearVisualResult() }) {
+                    DiagnosticHub.record(
+                        "LIVE_FRAME_DROPPED",
+                        capture.fields() + mapOf("reason" to "turn_activation_rejected"),
+                    )
+                    return@coroutineScope true
+                }
+                if (!gate.bindSubmission(bound)) {
+                    gate.invalidate {
+                        runtime.clearVisualResult()
+                        audioPlayer.interrupt("live_bind_failed")
+                    }
+                    return@coroutineScope false
+                }
+                if (supersedesReading) supersedeReading("drifted_reading_superseded")
+                val superseding: Boolean
+                val epoch: Long
+                synchronized(stateLock) {
+                    superseding = responseInFlight
+                    interruptRequested = false
+                    activeTurn = bound
+                    activeEpoch = audioPlayer.currentEpoch()
+                    epoch = activeEpoch
+                    activeMode = settings.mode
+                    speechEnabled = settings.speechEnabled
+                    // What arrives next answers this frame. The model answers a burst of frames once,
+                    // from the newest image, and never closes the turn it abandoned: in the 17:28
+                    // session no superseded turn produced an `interrupted` or a turnComplete of its
+                    // own, so waiting for that boundary threw away the only answer that came.
+                    resetTurnOutputLocked()
+                    responseInFlight = true
+                    wireWaiting = true
+                    driftedAtElapsedMs = 0L
+                    driftChanges = 0
+                    staleTurnCompletePending = false
+                    reading = if (readingMode) CloudTurn(bound) else null
+                }
 
-            val base64Started = SystemClock.elapsedRealtimeNanos()
-            val imageBase64 = Base64.encodeToString(encoded.bytes, Base64.NO_WRAP)
-            val base64Ms = (SystemClock.elapsedRealtimeNanos() - base64Started) / 1_000_000.0
+                val base64Started = SystemClock.elapsedRealtimeNanos()
+                val imageBase64 = Base64.encodeToString(encoded.bytes, Base64.NO_WRAP)
+                val base64Ms = (SystemClock.elapsedRealtimeNanos() - base64Started) / 1_000_000.0
 
-            val videoSent = currentSocket.send(videoMessage(imageBase64))
-            val turnSent = currentSocket.send(clientTurnMessage(instructionFor(settings)))
-            if (!videoSent || !turnSent) {
+                // A generation still open on the socket is interrupted by this turn; its last
+                // packets, until the server marks the boundary, are not this turn's.
+                if (serverTurnOpen) staleOutputUntilElapsedMs = SystemClock.elapsedRealtime() + STALE_OUTPUT_WINDOW_MS
+                val turnSent = currentSocket.send(LiveFrameMessages.turn(instruction, imageBase64))
+                if (!turnSent) {
+                    DiagnosticHub.record(
+                        "LIVE_FRAME_RETRY",
+                        bound.fields() + mapOf(
+                            "reason" to "websocket_send_failed",
+                            "orderedImage" to true,
+                            "turnSent" to turnSent,
+                        ),
+                    )
+                    invalidateSocket("send_failed")
+                    gate.invalidate {
+                        runtime.clearVisualResult()
+                        audioPlayer.interrupt("live_send_failed")
+                    }
+                    return@coroutineScope false
+                }
+
+                serverTurnOpen = true
+                val sentAt = SystemClock.elapsedRealtime()
+                val previousSentAt = lastSentAtElapsedMs
+                lastSentAtElapsedMs = sentAt
+                val firstOfSession = !firstFrameSentThisSession
+                firstFrameSentThisSession = true
                 DiagnosticHub.record(
-                    "LIVE_FRAME_FALLBACK",
+                    "LIVE_FRAME_SENT",
                     bound.fields() + mapOf(
-                        "reason" to "websocket_send_failed",
-                        "videoSent" to videoSent,
-                        "turnSent" to turnSent,
+                        "model" to model,
+                        "ticket" to ticket,
+                        "encodedBytes" to encoded.bytes.size,
+                        "outputWidth" to encoded.width,
+                        "outputHeight" to encoded.height,
+                        "quality" to encoded.quality,
+                        "encodeTotalMs" to encoded.totalMs,
+                        "base64Ms" to base64Ms,
+                        "modelAudioPlayed" to
+                            (LiveTurnPolicy.playsModelAudio(settings.mode) && settings.speechEnabled),
+                        "readingTool" to LiveTurnPolicy.declaresReadingTool(settings.mode),
+                        "continuation" to (readingMode && instruction.contains("previous")),
+                        "supersedingActiveResponse" to superseding,
+                        "firstFrameOfSession" to firstOfSession,
+                        "sinceLastSentMs" to previousSentAt.takeIf { it > 0L }?.let { sentAt - it },
+                        "sinceSessionStartMs" to
+                            sessionStartedAtElapsedMs.takeIf { it > 0L }?.let { sentAt - it },
+                        "epoch" to epoch,
                     ),
                 )
-                invalidateSocket("send_failed")
-                gate.invalidate {
-                    runtime.clearVisualResult()
-                    audioPlayer.interrupt("live_send_failed")
+                runtime.beginLiveFrame(model)
+                watchFirstAnswer(bound, epoch, model)
+                reading?.let { cloud ->
+                    // The phone reads the captured pixels themselves, not the JPEG made for the wire.
+                    // A copy, because the caller recycles the frame when this returns.
+                    startNumberCheck(cloud, runCatching { bitmap.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull())
                 }
-                return@coroutineScope false
+                true
             }
-
-            val sentAt = SystemClock.elapsedRealtime()
-            val previousSentAt = lastSentAtElapsedMs
-            lastSentAtElapsedMs = sentAt
-            val firstOfSession = !firstFrameSentThisSession
-            firstFrameSentThisSession = true
-            DiagnosticHub.record(
-                "LIVE_FRAME_SENT",
-                bound.fields() + mapOf(
-                    "model" to model,
-                    "ticket" to ticket,
-                    "encodedBytes" to encoded.bytes.size,
-                    "outputWidth" to encoded.width,
-                    "outputHeight" to encoded.height,
-                    "quality" to encoded.quality,
-                    "encodeTotalMs" to encoded.totalMs,
-                    "base64Ms" to base64Ms,
-                    "modelAudioPlayed" to
-                        (LiveTurnPolicy.playsModelAudio(settings.mode) && settings.speechEnabled),
-                    "readingTool" to LiveTurnPolicy.declaresReadingTool(settings.mode),
-                    "supersedingActiveResponse" to superseding,
-                    "firstFrameOfSession" to firstOfSession,
-                    "sinceLastSentMs" to previousSentAt.takeIf { it > 0L }?.let { sentAt - it },
-                    "sinceSessionStartMs" to
-                        sessionStartedAtElapsedMs.takeIf { it > 0L }?.let { sentAt - it },
-                    "epoch" to epoch,
-                ),
-            )
-            runtime.liveStatus(
-                model = model,
-                streaming = true,
-                exactText = if (settings.mode == AnalysisMode.TEXT_READING) null else false,
-            )
-            watchFirstAnswer(bound, epoch, model)
-            true
         }
+    }
+
+    /** The reading request for the next image, with where the user left off when there is a place. */
+    private fun readingInstruction(settings: AppSettings): String {
+        val offered = continuation?.takeIf { SystemClock.elapsedRealtime() - it.second < CloudReading.CONTINUATION_MAX_AGE_MS }?.first
+        return CloudReading.instruction(offered, settings.describeAlongsideText)
+    }
+
+    /**
+     * Retires the reading in flight so a newer turn can take its place on the same socket: what was
+     * heard becomes the next turn's starting point and the rest of its audio is dropped.
+     */
+    private fun supersedeReading(reason: String) {
+        val cloud = reading ?: return
+        rememberContinuation(cloud, finished = false, reason = reason)
+        cloud.transcript = transcript.toString().trim()
+        endReadingInput(cloud, generatedFully = false)
+        opticalJob?.cancel()
+        audioPlayer.interrupt(reason)
+        synchronized(stateLock) {
+            activeEpoch = audioPlayer.currentEpoch()
+            activeTurn = null
+            reading = null
+            responseInFlight = false
+            wireWaiting = false
+            driftedAtElapsedMs = 0L
+            resetTurnOutputLocked()
+        }
+    }
+
+    /**
+     * Reads the print in a description frame on the device, in parallel with encoding and sending.
+     * One read at a time, at most every [SCENE_TEXT_INTERVAL_MS] for the same view, on a copy of the
+     * frame because the caller recycles it. Its lines also serve the next frames of the same view.
+     */
+    private fun sceneTextFor(bitmap: Bitmap, generation: Long): Deferred<List<String>>? {
+        val now = SystemClock.elapsedRealtime()
+        val running = sceneTextJob
+        if (running?.isActive == true) return null
+        if (sceneLines?.first == generation && now - sceneTextStartedAt < SCENE_TEXT_INTERVAL_MS) return null
+        val copy = runCatching { bitmap.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull() ?: return null
+        sceneTextStartedAt = now
+        return watchdogScope.async(Dispatchers.Default) {
+            try {
+                val evidence = opticalEvidence(copy) {}
+                TextGroundingGate.liveReading(evidence).lines().map(String::trim).filter(String::isNotEmpty)
+                    .also { lines -> sceneLines = generation to lines }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                emptyList()
+            } finally {
+                copy.recycle()
+            }
+        }.also { sceneTextJob = it }
+    }
+
+    /** The description request for [generation]: new or changed only, with the view's exact print. */
+    private suspend fun sceneInstruction(settings: AppSettings, generation: Long, reading: Deferred<List<String>>?): String {
+        val fresh = reading?.let { withTimeoutOrNull(SCENE_TEXT_WAIT_MS) { it.await() } }
+        val lines = fresh ?: sceneLines?.takeIf { it.first == generation }?.second.orEmpty()
+        val now = SystemClock.elapsedRealtime()
+        val previous = lastScene?.takeIf { it.generation == generation && now - it.atMs < SCENE_MEMORY_MS }?.text
+        DiagnosticHub.record("LIVE_SCENE_CONTEXT", mapOf(
+            "visualGeneration" to generation, "onlyWhatIsNew" to (previous != null),
+            "groundedLines" to lines.size, "groundedFromThisFrame" to (fresh != null)))
+        return SceneInstruction.build(settings.sceneDescriptionStyle, previous, lines)
+    }
+
+    /** Keeps what was said about this view; "same scene" adds nothing, a new view starts over. */
+    private fun rememberScene(turn: AnalysisTurn, said: String) {
+        val text = said.trim()
+        if (text.isEmpty()) return
+        val current = lastScene?.takeIf { it.generation == turn.visualGeneration }
+        val merged = when {
+            current == null -> text
+            text.contains("نفس المشهد") && text.length < 30 -> current.text
+            else -> "${current.text} $text".takeLast(SceneInstruction.MAX_PREVIOUS_CHARACTERS)
+        }
+        lastScene = SceneMemory(turn.visualGeneration, merged, SystemClock.elapsedRealtime())
     }
 
     private fun dropIfSuperseded(ticket: Long, trace: DiagnosticTrace, stage: String): Boolean {
@@ -455,8 +633,6 @@ class GeminiLiveTransport(
         firstAudioSeen = false
         firstTextSeen = false
         toolCallSeen = false
-        toolTextForTurn = false
-        modelAudioSuppressed = false
         transcript = StringBuilder()
     }
 
@@ -469,80 +645,87 @@ class GeminiLiveTransport(
      */
     private fun watchFirstAnswer(turn: AnalysisTurn, epoch: Long, model: String) {
         watchdogJob?.cancel()
+        lastProgressAt = SystemClock.elapsedRealtime()
         watchdogJob = watchdogScope.launch {
-            delay(LiveTurnPolicy.FIRST_ANSWER_DEADLINE_MS)
-            val silentTurns: Int
-            synchronized(stateLock) {
-                if (activeEpoch != epoch) return@launch
-                val answered = LiveTurnPolicy.answered(
-                    audio = firstAudioSeen,
-                    transcript = firstTextSeen || transcript.isNotEmpty(),
-                    toolCall = toolCallSeen,
-                )
-                if (answered) return@launch
-                consecutiveSilentTurns += 1
-                silentTurns = consecutiveSilentTurns
-                responseInFlight = false
-                lastAnswerHadText = false
-            }
-            val action = LiveTurnPolicy.afterSilentTurn(silentTurns)
-            DiagnosticHub.record(
-                "LIVE_TURN_SILENT",
-                turn.fields() + mapOf(
-                    "model" to model,
-                    "deadlineMs" to LiveTurnPolicy.FIRST_ANSWER_DEADLINE_MS,
-                    "epoch" to epoch,
-                    "consecutiveSilentTurns" to silentTurns,
-                    "action" to action.name,
-                    "ruledOut" to false,
-                ),
-            )
-            if (action == LiveTurnPolicy.AfterSilence.RECONNECT_SAME_MODEL) {
-                synchronized(stateLock) { consecutiveSilentTurns = 0 }
-                DiagnosticHub.record(
-                    "LIVE_RECONNECT_AFTER_SILENCE",
-                    mapOf("model" to model, "silentTurns" to silentTurns),
-                )
-                invalidateSocket("silent_turns")
+            while (true) {
+                delay(LiveTurnPolicy.FIRST_ANSWER_DEADLINE_MS)
+                synchronized(messageLock) {
+                    if (activeEpoch != epoch || activeTurn !== turn || !responseInFlight || !wireWaiting) return@launch
+                    val answered = LiveTurnPolicy.answered(firstAudioSeen, firstTextSeen, toolCallSeen)
+                    val deadline = if (answered) 12_000L else LiveTurnPolicy.FIRST_ANSWER_DEADLINE_MS
+                    if (SystemClock.elapsedRealtime() - lastProgressAt >= deadline) {
+                        DiagnosticHub.record(if (answered) "LIVE_TURN_BOUNDARY_TIMEOUT" else "LIVE_TURN_SILENT",
+                            turn.fields() + mapOf("model" to model, "deadlineMs" to deadline, "ruledOut" to false))
+                        if (!answered) refuseReadingModel(model, "silent_turn")
+                        dropResumption()
+                        invalidateSocket("incomplete_live_turn")
+                        return@launch
+                    }
+                }
             }
         }
     }
 
     /** Records that the turn in flight was answered, on whichever channel. */
     private fun markAnswered(channel: String) {
-        synchronized(stateLock) { consecutiveSilentTurns = 0 }
-        val model = activeModel
+        val model = socketModel
         if (answeringModels.add(model)) {
             DiagnosticHub.record("LIVE_MODEL_ANSWERED", mapOf("model" to model, "channel" to channel))
         }
     }
 
-    /**
-     * A target change, acted on only once the session has a view to change from.
-     *
-     * Before the first frame the tracker has no settled reference, and in the 16:33 session it
-     * declared three strong changes in the first half second — before any socket existed —
-     * interrupting nothing but the start-up announcement.
-     */
-    fun onVisualTargetChanged(interruptSpeech: Boolean) {
-        if (!LiveTurnPolicy.honoursTargetChange(firstFrameSentThisSession)) {
-            DiagnosticHub.record(
-                "LIVE_VISUAL_TARGET_CHANGE_IGNORED_WARMUP",
-                mapOf("visualGeneration" to gate.generation(), "interruptSpeech" to interruptSpeech),
-            )
-            return
+    /** A confirmed replacement starts a new reading visit, including when the user returns to A. */
+    fun onVisualTargetChanged(interruptSpeech: Boolean) = synchronized(messageLock) {
+        latestTicket.incrementAndGet()
+        if (!LiveTurnPolicy.honoursTargetChange(firstFrameSentThisSession)) return@synchronized
+        val cloud = reading
+        if (cloud != null && responseInFlight) {
+            if (!interruptSpeech) {
+                // A slight movement: the label still says what it said, so the reading goes on.
+                if (driftedAtElapsedMs == 0L) driftedAtElapsedMs = SystemClock.elapsedRealtime()
+                driftChanges++
+                lastReservedAtElapsedMs = 0L
+                DiagnosticHub.record("LIVE_READING_DRIFT", cloud.turn.fields() + mapOf(
+                    "graceMs" to READING_DRIFT_GRACE_MS, "changes" to driftChanges))
+                return@synchronized
+            }
+            watchdogJob?.cancel()
+            DiagnosticHub.record("LIVE_VISUAL_TURN_RETIRED", cloud.turn.fields() + mapOf(
+                "packets" to cloud.packets, "spoken" to transcript.toString().trim()))
+            supersedeReading("visual_target_changed")
+            synchronized(stateLock) {
+                interruptRequested = true
+                lastAnswerHadText = false
+                emptyAnswersOnView = 0
+                lastReservedAtElapsedMs = 0L
+            }
+            return@synchronized
         }
+        watchdogJob?.cancel()
+        opticalJob?.cancel()
+        activeTurn?.let { DiagnosticHub.record("LIVE_VISUAL_TURN_RETIRED", it.fields()) }
+        if (!interruptSpeech) finishReadbackAudio(generatedFully = false)
         synchronized(stateLock) {
-            if (interruptSpeech) audioPlayer.interrupt("visual_target_changed")
+            activeTurn = null
+            responseInFlight = false
+            wireWaiting = false
+            reading = null
             interruptRequested = interruptSpeech
+            lastAnswerHadText = false
+            emptyAnswersOnView = 0
+            lastReservedAtElapsedMs = 0L
+            resetTurnOutputLocked()
         }
-        DiagnosticHub.record(
-            "LIVE_VISUAL_TARGET_CHANGED",
-            mapOf("visualGeneration" to gate.generation(), "interruptSpeech" to interruptSpeech),
-        )
+        if (interruptSpeech) audioPlayer.interrupt("visual_target_changed")
+        // No socket is drained any more. A retired answer is superseded in place by the next turn:
+        // the server marks it interrupted, then closes it, and both messages are consumed before
+        // the new answer is played (see handleServerMessage). Describing used to wait 650 ms for
+        // the old answer to end and then reopen the socket; in the build-87 bundle that was a new
+        // handshake, with its history lost, on almost every change of view.
     }
 
-    fun stop(reason: String = "capture_stopped") {
+    fun stop(reason: String = "capture_stopped") = synchronized(messageLock) {
+        latestTicket.incrementAndGet()
         watchdogJob?.cancel()
         watchdogJob = null
         synchronized(stateLock) {
@@ -551,14 +734,27 @@ class GeminiLiveTransport(
             responseInFlight = false
             interruptRequested = false
             lastAnswerHadText = false
-            consecutiveSilentTurns = 0
             resetTurnOutputLocked()
         }
+        continuation = null
+        driftedAtElapsedMs = 0L
+        driftChanges = 0
+        serverTurnOpen = false
+        staleOutputUntilElapsedMs = 0L
+        staleTurnCompletePending = false
+        emptyAnswersOnView = 0
+        noTextSpokenAt = 0L
+        noTextSpokenSinceReading = false
+        closerSpokenAt = 0L
         lastSentAtElapsedMs = 0L
         sessionStartedAtElapsedMs = 0L
         firstFrameSentThisSession = false
-        audioPlayer.interrupt(reason)
-        readingSpeaker.reset()
+        audioPlayer.stopSession(reason)
+        opticalJob?.cancel()
+        reading = null
+        wireWaiting = false
+        drainJob?.cancel()
+        draining = null
         invalidateSocket(reason)
         resumptionHandle = null
         resumptionOwner = null
@@ -604,7 +800,8 @@ class GeminiLiveTransport(
         val model: String
         synchronized(socketLock) {
             val now = SystemClock.elapsedRealtime()
-            model = chooseModelLocked(now)
+            val pinned = chooseModelLocked(now)
+            model = if (mode == AnalysisMode.TEXT_READING && !readingModelRefused.get()) LiveTurnPolicy.READING_MODEL else pinned
             val profile = socketProfile(model, mode)
             if (socket != null && socketConfiguration != null && socketConfiguration != profile) {
                 DiagnosticHub.record(
@@ -637,11 +834,12 @@ class GeminiLiveTransport(
                 setupReady = deferred
                 setupSucceeded = false
                 socketConfiguration = profile
+                socketModel = model
                 keyFingerprint = fingerprint
                 transportSessionId = UUID.randomUUID().toString()
                 val attempt = Attempt()
-                val request = Request.Builder().url("$LIVE_ENDPOINT?key=$apiKey").build()
-                socket = client.newWebSocket(request, listener(fingerprint, model, mode, deferred, attempt))
+                val request = Request.Builder().url(LIVE_ENDPOINT).header("x-goog-api-key", apiKey).build()
+                socket = (socketFactory ?: client).newWebSocket(request, listener(fingerprint, model, mode, deferred, attempt))
                 DiagnosticHub.record(
                     "LIVE_SOCKET_CONNECTING",
                     mapOf(
@@ -658,6 +856,7 @@ class GeminiLiveTransport(
         if (!connected) {
             if (!ready.isCompleted) ready.complete(false)
             synchronized(socketLock) { lastSetupFailureAtElapsedMs = SystemClock.elapsedRealtime() }
+            refuseReadingModel(model, "setup_failed")
             // The server's close frame, when there was one, already judged this attempt.
             currentAttempt?.failed(1)
             DiagnosticHub.record(
@@ -706,7 +905,7 @@ class GeminiLiveTransport(
             )
         }
 
-        override fun onMessage(webSocket: WebSocket, text: String) {
+        override fun onMessage(webSocket: WebSocket, text: String) = synchronized(messageLock) {
             if (isCurrent(webSocket, expectedFingerprint)) handleServerMessage(text, ready, attempt)
         }
 
@@ -714,7 +913,7 @@ class GeminiLiveTransport(
          * Gemini Live answers in binary frames. Without this override OkHttp hands every server
          * message to the no-op default and the session is deaf while looking healthy.
          */
-        override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+        override fun onMessage(webSocket: WebSocket, bytes: ByteString) = synchronized(messageLock) {
             if (isCurrent(webSocket, expectedFingerprint)) {
                 handleServerMessage(bytes.string(Charsets.UTF_8), ready, attempt)
             }
@@ -762,7 +961,7 @@ class GeminiLiveTransport(
 
     /** Messages from a socket that has been replaced belong to a session nobody is listening to. */
     private fun isCurrent(webSocket: WebSocket, expectedFingerprint: String): Boolean =
-        socket === webSocket && keyFingerprint == expectedFingerprint
+        synchronized(socketLock) { socket === webSocket && keyFingerprint == expectedFingerprint }
 
     /**
      * Acts on what the server said when it closed a session this app did not close.
@@ -773,7 +972,13 @@ class GeminiLiveTransport(
      */
     private fun interpretClose(model: String, code: Int, reason: String, attempt: Attempt) {
         val verdict = LiveCloseVerdict.of(code, reason)
+        if (verdict.provesIncapable || !setupSucceeded) refuseReadingModel(model, "closed_$code")
         when {
+            reason.contains("client inactivity", ignoreCase = true) -> {
+                attempt.excused()
+                dropResumption()
+                retryImmediately = true
+            }
             verdict == LiveCloseVerdict.LANGUAGE_UNSUPPORTED && languageUnsupported.add(model) -> {
                 attempt.excused()
                 dropResumption()
@@ -817,6 +1022,19 @@ class GeminiLiveTransport(
         }
     }
 
+    /**
+     * Gives up the newest model for reading in this process, and goes back to the pinned pair. It
+     * is on trial: it has never been measured reading on this account, and a model that cannot hold
+     * a reading session must not cost the user more than one attempt.
+     */
+    private fun refuseReadingModel(model: String, reason: String) {
+        if (model != LiveTurnPolicy.READING_MODEL || model in answeringModels) return
+        if (!readingModelRefused.compareAndSet(false, true)) return
+        retryImmediately = true
+        DiagnosticHub.record("LIVE_READING_MODEL_REFUSED", mapOf("model" to model, "reason" to reason,
+            "fallback" to activeModel))
+    }
+
     private fun dropResumption() {
         resumptionHandle = null
         resumptionOwner = null
@@ -840,7 +1058,7 @@ class GeminiLiveTransport(
             if (!ready.isCompleted) ready.complete(true)
             DiagnosticHub.record(
                 "LIVE_SETUP_COMPLETE",
-                mapOf("model" to activeModel, "transportSessionId" to transportSessionId),
+                mapOf("model" to socketModel, "transportSessionId" to transportSessionId),
             )
         }
         if (root.has("error")) {
@@ -886,7 +1104,7 @@ class GeminiLiveTransport(
             retryImmediately = true
         }
 
-        root.optJSONObject("toolCall")?.let { handleToolCall(it) }
+        root.optJSONObject("toolCall")?.let { lastProgressAt = SystemClock.elapsedRealtime(); handleToolCall(it) }
 
         root.optJSONObject("toolCallCancellation")?.let { cancellation ->
             DiagnosticHub.record(
@@ -897,8 +1115,59 @@ class GeminiLiveTransport(
 
         val server = root.optJSONObject("serverContent") ?: return
 
+        if (draining != null) {
+            if (server.optBoolean("turnComplete")) {
+                drainJob?.cancel()
+                draining = null
+                serverTurnOpen = false
+            }
+            return
+        }
+        val wasInterrupted = server.optBoolean("interrupted", false)
+        val turnClosed = server.optBoolean("turnComplete", false)
+        val boundary = wasInterrupted || turnClosed
+        if (staleTurnCompletePending && turnClosed) {
+            staleTurnCompletePending = false
+            DiagnosticHub.record("LIVE_SUPERSEDED_TURN_CLOSED", activeTurn?.fields().orEmpty())
+            return
+        }
+        if (staleOutputUntilElapsedMs > 0L) {
+            val expired = SystemClock.elapsedRealtime() > staleOutputUntilElapsedMs
+            if (boundary || expired) {
+                staleOutputUntilElapsedMs = 0L
+                // The old turn's turnComplete follows its interruption; it is not this turn's end.
+                if (wasInterrupted && !turnClosed) staleTurnCompletePending = true
+                DiagnosticHub.record("LIVE_SUPERSEDED_BOUNDARY", mapOf("seen" to boundary, "expired" to expired,
+                    "interrupted" to wasInterrupted, "turnComplete" to turnClosed))
+                if (boundary) return
+            } else {
+                // The superseded page's last packets; the new turn's answer comes after the boundary.
+                return
+            }
+        }
+        // Output of the new turn means the old one's closing message is no longer coming.
+        if (staleTurnCompletePending && (server.has("modelTurn") || server.has("outputTranscription"))) {
+            staleTurnCompletePending = false
+        }
+        if (boundary) serverTurnOpen = false
+        if (!responseInFlight || !wireWaiting) return
+        lastProgressAt = SystemClock.elapsedRealtime()
+        if (server.optBoolean("interrupted", false) && reading != null) {
+            val cloud = reading
+            DiagnosticHub.record("LIVE_TURN_INTERRUPTED", activeTurn?.fields().orEmpty() + mapOf(
+                "epoch" to activeEpoch, "cloudReading" to true, "packets" to cloud?.packets))
+            if (cloud != null) {
+                cloud.transcript = transcript.toString().trim()
+                cloud.foundText = CloudReading.foundText(cloud.transcript, cloud.reported)
+                rememberContinuation(cloud, finished = false, reason = "server_interrupted")
+                endReadingInput(cloud, generatedFully = false)
+                finishReading(cloud.foundText)
+            }
+            return
+        }
         if (server.optBoolean("interrupted", false)) {
-            synchronized(stateLock) { resetTurnOutputLocked() }
+            onVisualTargetChanged(true)
+            if (server.optBoolean("turnComplete")) { drainJob?.cancel(); draining = null }
             DiagnosticHub.record(
                 "LIVE_TURN_INTERRUPTED",
                 activeTurn?.fields().orEmpty() + mapOf("epoch" to activeEpoch),
@@ -907,12 +1176,23 @@ class GeminiLiveTransport(
             return
         }
 
-        server.optJSONObject("modelTurn")?.optJSONArray("parts")?.let { handleAudio(it) }
-
+        // The words first: whether a reply's audio is played can depend on its opening words, and
+        // they often travel in the same message as the audio they describe.
         server.optJSONObject("outputTranscription")?.optString("text").orEmpty().let { delta ->
-            if (delta.isNotBlank()) publishTranscript(delta)
+            if (delta.isNotEmpty()) publishTranscript(delta)
         }
 
+        server.optJSONObject("modelTurn")?.optJSONArray("parts")?.let { handleAudio(it) }
+
+        // generationComplete is not the end of the audio. The native voice keeps streaming the
+        // last packets of a phrase after it, and ending the cue here dropped them: five of the
+        // thirty-one clips in the 06 Dec 2026 bundle stop mid-word at about 0.75 s ("سعة المجم…",
+        // "النقي…", "Capacity…", "77", "NIVEA") while Android reported them fully played. The cue
+        // closes at turnComplete, after which the server sends nothing more for it.
+        if (server.optBoolean("generationComplete")) reading?.let { cloud ->
+            DiagnosticHub.record("LIVE_READING_GENERATION_COMPLETE", cloud.turn.fields() + mapOf(
+                "packets" to cloud.packets, "cues" to cloud.segments.size))
+        }
         if (server.optBoolean("turnComplete", false)) completeTurn()
     }
 
@@ -922,13 +1202,18 @@ class GeminiLiveTransport(
             val mime = inline.optString("mimeType")
             val data = inline.optString("data")
             if (!mime.startsWith("audio/pcm") || data.isBlank()) continue
+            val bytes = runCatching { Base64.decode(data, Base64.DEFAULT) }.getOrNull() ?: continue
+            // Some native sessions send a two-byte placeholder instead of real audio.
+            if (bytes.size < 2 || bytes.size % 2 != 0 || (!firstAudioSeen && bytes.size < 32)) continue
 
+            val cloud = reading
             val turn: AnalysisTurn
             val epoch: Long
             val first: Boolean
             synchronized(stateLock) {
                 val current = activeTurn ?: return
-                if (gate.rejection(current) != null) return
+                if (!answerable(current)) return
+                if (cloud != null && (cloud.turn !== current || cloud.inputEnded)) return
                 turn = current
                 epoch = activeEpoch
                 first = !firstAudioSeen
@@ -938,38 +1223,174 @@ class GeminiLiveTransport(
                 markAnswered("audio")
                 val now = SystemClock.elapsedRealtimeNanos()
                 val submitToFirstAudioMs = turn.submittedAtNanos?.let { (now - it) / 1_000_000.0 }
-                if (LiveTurnPolicy.playsModelAudio(activeMode)) {
-                    submitToFirstAudioMs?.let { runtime.liveStatus(firstAnswerMs = it) }
-                }
+                submitToFirstAudioMs?.let { runtime.liveStatus(firstAnswerMs = it) }
                 DiagnosticHub.record(
                     "LIVE_FIRST_AUDIO_PACKET",
                     turn.fields() + mapOf(
                         "receivedAtElapsedNanos" to now,
                         "submitToFirstAudioMs" to submitToFirstAudioMs,
-                        "played" to LiveTurnPolicy.playsModelAudio(activeMode),
+                        "captureToFirstAudioMs" to captureAge(turn),
+                        "scheduledForPlayback" to speechEnabled,
+                        "cloudReading" to (cloud != null),
+                        "model" to socketModel,
                         "epoch" to epoch,
                     ),
                 )
             }
-            if (!LiveTurnPolicy.playsModelAudio(activeMode)) {
-                if (!modelAudioSuppressed) {
-                    modelAudioSuppressed = true
-                    DiagnosticHub.record(
-                        "LIVE_MODEL_AUDIO_SUPPRESSED",
-                        turn.fields() + mapOf(
-                            "reason" to "reading_is_spoken_by_the_app",
-                            "epoch" to epoch,
-                        ),
-                    )
-                }
-                continue
-            }
-            if (speechEnabled) {
-                runCatching { Base64.decode(data, Base64.DEFAULT) }.getOrNull()?.let { bytes ->
-                    audioPlayer.enqueue(epoch, bytes, sampleRateFromMime(mime))
-                }
-            }
+            if (!speechEnabled) continue
+            val rate = sampleRateFromMime(mime)
+            if (cloud == null) audioPlayer.enqueue(epoch, bytes, rate)
+            else routeReadingAudio(turn, cloud, epoch, bytes, rate)
         }
+    }
+
+    /** Holds a reply's audio until its opening words say whether it is a reading or a status. */
+    private fun routeReadingAudio(turn: AnalysisTurn, cloud: CloudTurn, epoch: Long, bytes: ByteArray, rate: Int) {
+        if (cloud.suppressed || cloud.looped) return
+        if (cloud.opening == CloudReading.Opening.UNDECIDED) {
+            cloud.held += bytes to rate
+            cloud.heldFrames += bytes.size / 2
+            settleOpening(cloud, final = cloud.heldFrames >= rate * OPENING_HOLD_MAX_MS / 1000)
+            return
+        }
+        enqueueReading(turn, cloud, epoch, bytes, rate)
+    }
+
+    /**
+     * Decides, from the reply's first words, whether it is heard: a reading always is; «نفس النص»
+     * never is; «لا يوجد نص» and «قرّب» are heard once until something is read again.
+     */
+    private fun settleOpening(cloud: CloudTurn, final: Boolean) {
+        if (cloud.opening != CloudReading.Opening.UNDECIDED) return
+        val kind = CloudReading.opening(transcript.toString(), final)
+        if (kind == CloudReading.Opening.UNDECIDED) return
+        cloud.opening = kind
+        val now = SystemClock.elapsedRealtime()
+        val heard = when (kind) {
+            CloudReading.Opening.READING -> {
+                noTextSpokenSinceReading = false
+                true
+            }
+            CloudReading.Opening.NO_TEXT ->
+                (!noTextSpokenSinceReading && now - noTextSpokenAt >= NO_TEXT_MIN_INTERVAL_MS).also {
+                    if (it) { noTextSpokenSinceReading = true; noTextSpokenAt = now }
+                }
+            CloudReading.Opening.COME_CLOSER -> (now - closerSpokenAt >= CLOSER_MIN_INTERVAL_MS).also {
+                if (it) closerSpokenAt = now
+            }
+            CloudReading.Opening.SAME_TEXT -> false
+            CloudReading.Opening.UNDECIDED -> false
+        }
+        DiagnosticHub.record(if (heard) "LIVE_READING_OPENING" else "LIVE_READING_STATUS_SUPPRESSED",
+            cloud.turn.fields() + mapOf("opening" to kind.name, "heldMs" to cloud.heldFrames * 1000L / LivePcmAudioPlayer.DEFAULT_SAMPLE_RATE_HZ,
+                "decidedBy" to if (final) "limit" else "words"))
+        val held = cloud.held.toList()
+        cloud.held.clear()
+        if (!heard) {
+            cloud.suppressed = true
+            return
+        }
+        if (!speechEnabled) return
+        held.forEach { (bytes, rate) -> enqueueReading(cloud.turn, cloud, activeEpoch, bytes, rate) }
+    }
+
+    /**
+     * Plays one packet of the reading voice and keeps the evidence receipt for it.
+     *
+     * The player tracks a reading cue for at most thirty seconds of audio, which a page read in one
+     * stream easily exceeds, so a long reading is carried by consecutive cues. Each one is a played-
+     * sample receipt (and, with the diagnostics option on, a clip of exactly what played).
+     */
+    private fun enqueueReading(turn: AnalysisTurn, cloud: CloudTurn, epoch: Long, bytes: ByteArray, rate: Int) {
+        val frames = bytes.size / 2
+        var segment = cloud.segments.lastOrNull()?.takeIf { !it.closed && it.frames + frames <= rate * CUE_MAX_SECONDS }
+        if (segment == null) {
+            cloud.segments.lastOrNull()?.let { closeSegment(it, generatedFully = true) }
+            segment = openSegment(turn, cloud)
+        }
+        if (audioPlayer.enqueueReading(epoch, bytes, rate, segment.playout)) {
+            segment.frames += frames
+            cloud.queuedFrames += frames
+            if (cloud.packets++ == 0) DiagnosticHub.record("LIVE_READING_FIRST_PCM_QUEUED",
+                turn.fields() + mapOf("cueId" to segment.playout.id, "source" to "GEMINI_PCM"))
+        } else {
+            cloud.framesRefused += frames
+        }
+    }
+
+    private fun openSegment(turn: AnalysisTurn, cloud: CloudTurn): Segment {
+        val id = UUID.randomUUID().toString()
+        lateinit var segment: Segment
+        segment = Segment(ReadingPlayout(
+            id = id,
+            trace = turn.fields() + mapOf("segment" to cloud.segments.size),
+            requestedAtNanos = turn.submittedAtNanos ?: SystemClock.elapsedRealtimeNanos(),
+            finished = { fullyPlayed ->
+                synchronized(messageLock) {
+                    segment.fullyPlayed = fullyPlayed
+                    segment.ended = true
+                    if (fullyPlayed && cloud.inputEnded && cloud.segments.all { it.ended }) onReadingPlayed(cloud)
+                }
+            },
+        ))
+        cloud.segments += segment
+        return segment
+    }
+
+    private fun closeSegment(segment: Segment, generatedFully: Boolean) {
+        if (segment.closed) return
+        segment.closed = true
+        if (segment.frames == 0) segment.ended = true
+        else audioPlayer.finishReading(activeEpoch, segment.playout.id, generatedFully)
+    }
+
+    /** Ends the reading's audio input; whatever was queued keeps playing. */
+    private fun endReadingInput(cloud: CloudTurn, generatedFully: Boolean) {
+        if (cloud.inputEnded) return
+        cloud.inputEnded = true
+        cloud.segments.forEach { closeSegment(it, generatedFully) }
+        if (cloud.segments.all { it.ended }) onReadingPlayed(cloud)
+    }
+
+    /** How much of a reading's audio has been played so far, from 0 to 1. */
+    private fun playedFraction(cloud: CloudTurn): Double {
+        if (cloud.queuedFrames <= 0) return 0.0
+        val played = cloud.segments.sumOf { segment ->
+            when {
+                segment.fullyPlayed -> segment.frames
+                else -> audioPlayer.playedFrames(segment.playout.id) ?: 0
+            }.toLong()
+        }
+        return (played.toDouble() / cloud.queuedFrames).coerceIn(0.0, 1.0)
+    }
+
+    /** What the user heard of [cloud], for the next turn to continue from. */
+    private fun continuationOf(cloud: CloudTurn, finished: Boolean): CloudReading.Continuation? {
+        val said = transcriptOf(cloud)
+        if (said.isBlank() || !(cloud.foundText || CloudReading.foundText(said, cloud.reported))) return null
+        val fraction = if (finished) 1.0 else playedFraction(cloud)
+        val tail = CloudReading.heardTail(CloudReading.withoutLoop(said), fraction)
+        if (tail.isBlank()) return null
+        return CloudReading.Continuation(tail, finished && fraction >= 1.0)
+    }
+
+    private fun transcriptOf(cloud: CloudTurn): String =
+        if (activeTurn === cloud.turn) transcript.toString() else cloud.transcript
+
+    private fun rememberContinuation(cloud: CloudTurn, finished: Boolean, reason: String) {
+        val next = continuationOf(cloud, finished) ?: return
+        continuation = next to SystemClock.elapsedRealtime()
+        DiagnosticHub.record("LIVE_READING_CONTINUATION", cloud.turn.fields() + mapOf(
+            "reason" to reason, "finished" to next.finished, "heardCharacters" to next.heardTail.length,
+            "heardTail" to next.heardTail,
+            "playedFraction" to (if (finished) 1.0 else playedFraction(cloud))))
+    }
+
+    /** The whole reading reached the speaker; this is the moment to say what the phone disagrees with. */
+    private fun onReadingPlayed(cloud: CloudTurn) {
+        if (cloud.playedOut) return
+        cloud.playedOut = true
+        maybeWarnNumbers(cloud)
     }
 
     /**
@@ -993,89 +1414,88 @@ class GeminiLiveTransport(
             }
             val args = call.optJSONObject("args")
             val text = LiveReadingTool.textFrom(args)
-            val scene = LiveReadingTool.sceneFrom(args)
-            val turn: AnalysisTurn?
-            synchronized(stateLock) {
-                val current = activeTurn
-                turn = current?.takeIf(::stillAnswerable)
-                if (turn != null) toolCallSeen = true
-            }
+            val cloud = reading
+            val fresh = cloud != null && activeTurn === cloud.turn && answerable(cloud.turn)
+            if (fresh) toolCallSeen = true
             DiagnosticHub.record(
                 "LIVE_TOOL_TEXT_REPORTED",
                 (activeTurn?.fields() ?: emptyMap()) + mapOf(
-                    "model" to activeModel,
+                    "model" to socketModel,
                     "characters" to text.length,
                     "lines" to (args?.optJSONArray(LiveReadingTool.LINES)?.length() ?: 0),
                     "unreadable" to (args?.optBoolean(LiveReadingTool.UNREADABLE) ?: false),
-                    "sceneCharacters" to scene.length,
+                    "numbers" to NumberCheck.numbers(text).size,
                     "hasId" to (id != null),
-                    "stale" to (turn == null),
+                    "stale" to !fresh,
                 ),
             )
-            if (turn == null) continue
+            if (!fresh || cloud == null) continue
             markAnswered("tool")
-            if (text.isNotBlank()) publishReportedText(turn, text, scene)
+            cloud.reported = text.lines().map(String::trim).filter(String::isNotEmpty)
+            if (text.isNotBlank()) {
+                runtime.result(AnalysisResult(text = text, source = AnalysisSource.GEMINI,
+                    language = languageOf(text), turn = cloud.turn))
+                runtime.liveStatus(exactText = true)
+            }
+            maybeWarnNumbers(cloud)
         }
     }
 
     /**
-     * Publishes and speaks a reading that came back as tool arguments — the authoritative text of
-     * the frame, which replaces anything the transcript had so far and is the only thing spoken.
+     * Reads the same pixels on the phone, in the background, only to check the numbers Gemini says.
+     * The phone never speaks the page; it raises its hand only when it is sure a number differs.
      */
-    private fun publishReportedText(turn: AnalysisTurn, text: String, scene: String) {
-        val first: Boolean
-        synchronized(stateLock) {
-            if (activeTurn !== turn) return
-            transcript = StringBuilder(text)
-            toolTextForTurn = true
-            first = !firstTextSeen
-            firstTextSeen = true
-        }
-        runtime.liveStatus(exactText = true)
-        if (first) recordFirstText(turn, "tool")
-        val sceneTail = if (describeAlongside) scene else ""
-        runtime.result(
-            AnalysisResult(
-                text = text,
-                source = AnalysisSource.GEMINI,
-                language = languageOf(text),
-                sceneTail = sceneTail,
-                turn = turn,
-            )
-        )
-        if (speechEnabled) {
-            readingSpeaker.speak(
-                text = text,
-                rate = speechRate,
-                interruptPrevious = interruptOnChange,
-                scene = sceneTail,
-                fields = turn.fields() + mapOf("channel" to "tool", "model" to activeModel),
-            )
-        } else {
-            DiagnosticHub.record(
-                "LIVE_READING_SKIPPED",
-                turn.fields() + mapOf("reason" to "speech_disabled", "characters" to text.length),
-            )
+    private fun startNumberCheck(cloud: CloudTurn, frame: Bitmap?) {
+        opticalJob?.cancel()
+        if (frame == null) return
+        opticalJob = watchdogScope.launch {
+            val started = SystemClock.elapsedRealtime()
+            val evidence = try {
+                withTimeoutOrNull(NUMBER_CHECK_BUDGET_MS) { opticalEvidence(frame) {} }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            } finally {
+                frame.recycle()
+            }
+            synchronized(messageLock) {
+                DiagnosticHub.record("LIVE_NUMBER_CHECK_READ", cloud.turn.fields() + mapOf(
+                    "elapsedMs" to SystemClock.elapsedRealtime() - started,
+                    "completed" to (evidence != null),
+                    "deviceLines" to (evidence?.recognizedLines?.size ?: 0)))
+                cloud.device = evidence?.recognizedLines.orEmpty()
+                cloud.deviceDone = true
+                maybeWarnNumbers(cloud)
+            }
         }
     }
 
-    /**
-     * Publishes the transcript of the model's speech as it grows.
-     *
-     * In a description this is the record of audio already playing. In a reading it is shown only
-     * until the tool's exact text arrives, and spoken only if the tool never delivers — see
-     * [completeTurn].
-     */
+    /** Speaks a number warning once, after the reading has played, when both readings are in. */
+    private fun maybeWarnNumbers(cloud: CloudTurn) {
+        if (cloud.warned || !cloud.deviceDone || !cloud.playedOut) return
+        val reported = cloud.reported ?: return
+        cloud.warned = true
+        val found = NumberCheck.contradictions(reported, cloud.device)
+        DiagnosticHub.record("LIVE_NUMBER_CHECK", cloud.turn.fields() + mapOf(
+            "cloudNumbers" to reported.sumOf { NumberCheck.numbers(it).size },
+            "deviceLines" to cloud.device.size, "contradictions" to found.size))
+        val warning = NumberCheck.warning(found) ?: return
+        if (!speechEnabled || gate.generation() != cloud.turn.visualGeneration) return
+        speakNotice(warning)
+    }
+
     private fun publishTranscript(delta: String) {
+        if (delta.isBlank()) return
         val turn: AnalysisTurn
         val fullText: String
         val first: Boolean
         synchronized(stateLock) {
             val current = activeTurn ?: return
-            if (!stillAnswerable(current)) return
-            if (toolTextForTurn) return
+            if (!answerable(current)) return
             transcript.append(delta)
             fullText = transcript.toString().trim()
+            reading?.takeIf { it.turn === current }?.transcript = fullText
             turn = current
             first = !firstTextSeen && fullText.isNotBlank()
             if (first) firstTextSeen = true
@@ -1085,69 +1505,126 @@ class GeminiLiveTransport(
             markAnswered("transcript")
             recordFirstText(turn, "transcript")
         }
-        runtime.result(
-            AnalysisResult(
-                text = fullText,
-                source = AnalysisSource.GEMINI,
-                language = languageOf(fullText),
-                turn = turn,
+        reading?.takeIf { it.turn === turn }?.let { cloud ->
+            settleOpening(cloud, final = false)
+            if (!cloud.looped && CloudReading.loopStart(fullText) >= 0) stopLoop(cloud)
+        }
+        // A reading's exact characters come from the tool; until they do, the transcript shows
+        // the user's helper what is being said.
+        if (reading?.reported == null) {
+            runtime.result(
+                AnalysisResult(
+                    text = fullText,
+                    source = AnalysisSource.GEMINI,
+                    language = languageOf(fullText),
+                    turn = turn,
+                )
             )
-        )
+        }
         DiagnosticHub.record(
             "LIVE_OUTPUT_TRANSCRIPTION",
             turn.fields() + mapOf("characters" to fullText.length, "deltaCharacters" to delta.length),
         )
     }
 
+    /**
+     * Stops playing a reply that has fallen into repeating itself, and frees the lane. The server
+     * may go on generating the loop; nothing more of it is played, and its closing message is
+     * absorbed by the next turn's boundary.
+     */
+    private fun stopLoop(cloud: CloudTurn) {
+        cloud.looped = true
+        cloud.transcript = CloudReading.withoutLoop(transcript.toString()).trim()
+        cloud.foundText = true
+        DiagnosticHub.record("LIVE_READING_LOOP_STOPPED", cloud.turn.fields() + mapOf(
+            "spoken" to transcript.toString().trim()))
+        watchdogJob?.cancel()
+        endReadingInput(cloud, generatedFully = true)
+        rememberContinuation(cloud, finished = true, reason = "loop_stopped")
+        finishReading(true)
+    }
+
     private fun completeTurn() {
-        val turn: AnalysisTurn?
-        val fullText: String
-        val toolText: Boolean
-        val mode: AnalysisMode
-        synchronized(stateLock) {
-            fullText = transcript.toString().trim()
-            toolText = toolTextForTurn
-            mode = activeMode
-            turn = activeTurn
+        val turn = activeTurn ?: return
+        watchdogJob?.cancel()
+        wireWaiting = false
+        serverTurnOpen = false
+        val cloud = reading
+        if (!answerable(turn)) {
+            cloud?.let { endReadingInput(it, generatedFully = false) }
+            finishReading(false)
+            return
+        }
+        if (cloud == null) {
+            if (activeMode == AnalysisMode.SCENE_DESCRIPTION) rememberScene(turn, transcript.toString())
             responseInFlight = false
-            lastAnswerHadText = toolText || fullText.isNotBlank()
+        } else if (cloud.packets == 0 && cloud.held.isEmpty() && !firstTextSeen && !toolCallSeen &&
+            turn.submittedAtNanos?.let { SystemClock.elapsedRealtimeNanos() - it < STALE_BOUNDARY_NANOS } == true
+        ) {
+            // A boundary with nothing before it, moments after the turn went out: the superseded
+            // generation closing late, not this turn's answer. Keep waiting for the real one.
+            wireWaiting = true
+            serverTurnOpen = true
+            watchFirstAnswer(turn, activeEpoch, socketModel)
+            DiagnosticHub.record("LIVE_LATE_BOUNDARY_IGNORED", turn.fields())
+            return
+        } else {
+            val said = transcript.toString()
+            settleOpening(cloud, final = true)
+            cloud.transcript = said.trim()
+            cloud.foundText = CloudReading.foundText(said, cloud.reported)
+            endReadingInput(cloud, generatedFully = true)
+            if (cloud.foundText) {
+                emptyAnswersOnView = 0
+            } else {
+                emptyAnswersOnView++
+                // Nothing on this view to continue from: a later turn must not be told to carry on
+                // a page that is no longer in front of the camera.
+                continuation = null
+            }
+            DiagnosticHub.record("LIVE_READING_SPOKEN", turn.fields() + mapOf(
+                "model" to socketModel, "packets" to cloud.packets,
+                "audioMs" to cloud.segments.sumOf { it.frames.toLong() } * 1000 / LivePcmAudioPlayer.DEFAULT_SAMPLE_RATE_HZ,
+                "cues" to cloud.segments.size, "framesRefusedByPlayer" to cloud.framesRefused,
+                "foundText" to cloud.foundText, "reportedLines" to cloud.reported?.size,
+                "opening" to cloud.opening.name, "suppressed" to cloud.suppressed,
+                "emptyAnswersOnView" to emptyAnswersOnView,
+                // Kept in the diagnostic bundle so a playback clip can be matched to what was said.
+                // Same content class as the recognized text already recorded.
+                "text" to said.trim()))
+            if (cloud.opening == CloudReading.Opening.READING && cloud.foundText) rememberContinuation(cloud, finished = true, reason = "turn_complete")
+            finishReading(cloud.foundText)
         }
-        if (turn == null) return
-        val fallback = LiveTurnPolicy.speaksTranscriptAtTurnEnd(mode, toolText, fullText.isNotBlank())
-        if (fallback && speechEnabled && stillAnswerable(turn)) {
-            DiagnosticHub.record(
-                "LIVE_READING_FELL_BACK_TO_TRANSCRIPT",
-                turn.fields() + mapOf("characters" to fullText.length, "model" to activeModel),
-            )
-            readingSpeaker.speak(
-                text = fullText,
-                rate = speechRate,
-                interruptPrevious = interruptOnChange,
-                fields = turn.fields() + mapOf("channel" to "transcript", "model" to activeModel),
-            )
-        }
-        DiagnosticHub.record(
-            "LIVE_TURN_COMPLETE",
-            turn.fields() + mapOf(
-                "epoch" to activeEpoch,
-                "mode" to mode.name,
-                "toolText" to toolText,
-                "transcriptCharacters" to fullText.length,
-            ),
-        )
+        DiagnosticHub.record("LIVE_TURN_COMPLETE", turn.fields() + mapOf("mode" to activeMode.name))
+    }
+
+    private fun finishReading(delivered: Boolean) {
+        wireWaiting = false
+        lastAnswerHadText = delivered
+        responseInFlight = false
+        driftedAtElapsedMs = 0L
+        driftChanges = 0
+    }
+
+    /** The reading's audio stops being fed; the cues already queued finish or are cut by the player. */
+    private fun finishReadbackAudio(generatedFully: Boolean) {
+        reading?.let { endReadingInput(it, generatedFully) }
     }
 
     /**
-     * Whether output for [turn] may still be used. A description expires the moment the view moves;
-     * a reading does not — see [LiveTurnPolicy.keepsAnswerAfterViewMoved].
+     * New output must still belong to the turn it answers. A reading is checked against the
+     * transport's own turn rather than the visual generation: a slight head movement starts a new
+     * generation, and the label still says what it said when the frame was taken.
      */
-    private fun stillAnswerable(turn: AnalysisTurn): Boolean =
-        LiveTurnPolicy.keepsAnswerAfterViewMoved(turn.mode) || gate.rejection(turn) == null
+    private fun answerable(turn: AnalysisTurn): Boolean =
+        if (reading?.turn === turn) activeTurn === turn else gate.rejection(turn) == null
+
+    private fun captureAge(turn: AnalysisTurn): Long =
+        (SystemClock.elapsedRealtimeNanos() - turn.capturedAtNanos) / 1_000_000
 
     private fun recordFirstText(turn: AnalysisTurn, channel: String) {
         val now = SystemClock.elapsedRealtimeNanos()
         val elapsed = turn.submittedAtNanos?.let { (now - it) / 1_000_000.0 }
-        if (!LiveTurnPolicy.playsModelAudio(activeMode)) elapsed?.let { runtime.liveStatus(firstAnswerMs = it) }
         DiagnosticHub.record(
             "LIVE_FIRST_TEXT",
             turn.fields() + mapOf(
@@ -1177,7 +1654,7 @@ class GeminiLiveTransport(
             .put("mediaResolution", MEDIA_RESOLUTION)
             .put("temperature", 0)
             .put("maxOutputTokens", MAX_OUTPUT_TOKENS)
-        if (model !in languageUnsupported) {
+        if (mode != AnalysisMode.TEXT_READING && model !in languageUnsupported) {
             generationConfig.put("speechConfig", JSONObject().put("languageCode", SPOKEN_LANGUAGE))
         }
         val reading = LiveTurnPolicy.declaresReadingTool(mode)
@@ -1191,7 +1668,7 @@ class GeminiLiveTransport(
                     JSONArray().put(
                         JSONObject().put(
                             "text",
-                            if (reading) READING_SYSTEM_INSTRUCTION else SYSTEM_INSTRUCTION,
+                            if (reading) CloudReading.SYSTEM_INSTRUCTION else SYSTEM_INSTRUCTION,
                         ),
                     ),
                 ),
@@ -1201,12 +1678,12 @@ class GeminiLiveTransport(
             .put(
                 "contextWindowCompression",
                 JSONObject()
-                    .put("triggerTokens", COMPRESSION_TRIGGER_TOKENS)
-                    .put("slidingWindow", JSONObject().put("targetTokens", COMPRESSION_TARGET_TOKENS)),
+                    .put("triggerTokens", LiveTurnPolicy.compressionTriggerTokens(mode))
+                    .put("slidingWindow", JSONObject().put("targetTokens", LiveTurnPolicy.compressionTargetTokens(mode))),
             )
             // Must be present or the server never sends a resumption update at all.
             .put("sessionResumption", resumption)
-            // The description's text, and the reading's fallback when the tool never delivers.
+            // The description's text, and the words of a reading, which say where a moved camera resumes.
             .put("outputAudioTranscription", JSONObject())
         if (reading) setup.put("tools", LiveReadingTool.declaration())
         return JSONObject().put("setup", setup).toString()
@@ -1214,69 +1691,6 @@ class GeminiLiveTransport(
 
     /** Everything fixed at the handshake: a change to any of it is a new socket. */
     private fun socketProfile(model: String, mode: AnalysisMode): String = "$model/${mode.name}"
-
-    private fun videoMessage(base64: String): String =
-        JSONObject()
-            .put(
-                "realtimeInput",
-                JSONObject().put(
-                    "video",
-                    JSONObject().put("data", base64).put("mimeType", "image/jpeg"),
-                ),
-            )
-            .toString()
-
-    private fun clientTurnMessage(instruction: String): String =
-        JSONObject()
-            .put(
-                "clientContent",
-                JSONObject()
-                    .put(
-                        "turns",
-                        JSONArray().put(
-                            JSONObject()
-                                .put("role", "user")
-                                .put("parts", JSONArray().put(JSONObject().put("text", instruction))),
-                        ),
-                    )
-                    .put("turnComplete", true),
-            )
-            .toString()
-
-    private fun instructionFor(settings: AppSettings): String = when (settings.mode) {
-        AnalysisMode.TEXT_READING -> {
-            // Asked for as a real description, because "one very short sentence" produced exactly
-            // that: every scene in the 17:28 session was 11 to 30 characters — "غرفة مظلمة" — and
-            // the user's verdict was that the description was far too brief.
-            val scene = if (settings.describeAlongsideText) {
-                " Also set scene to a useful Arabic description in two or three sentences: what " +
-                    "the object or document is, its colours, shape and layout, where the text " +
-                    "sits on it, and anything around it that matters. Do not repeat the text itself."
-            } else {
-                ""
-            }
-            if (settings.captureProfile == CaptureProfile.FAST_TEXT) {
-                "Call report_visible_text now with the text visible in this image, starting with " +
-                    "the first clear line. Preserve Arabic, English and numbers exactly as " +
-                    "written; do not translate, transliterate, repair or infer. If nothing is " +
-                    "legible, call it with an empty lines array.$scene"
-            } else {
-                "Call report_visible_text with all of the literal text visible in this image, in " +
-                    "reading order, one entry per line. Preserve Arabic, English and numbers " +
-                    "exactly as written. Never infer missing characters. If nothing is legible, " +
-                    "call it with an empty lines array.$scene"
-            }
-        }
-        AnalysisMode.SCENE_DESCRIPTION -> when (settings.sceneDescriptionStyle) {
-            SceneDescriptionStyle.BRIEF ->
-                "Describe the current visible scene in Arabic immediately, one short useful sentence. " +
-                    "Put hazards, obstacles or important direction changes first. Do not guess."
-            SceneDescriptionStyle.COMPREHENSIVE ->
-                "Describe the current visible scene in Arabic. Start immediately with the most " +
-                    "important visible fact, then objects, relative positions, paths and obstacles. " +
-                    "Be concise and do not guess identity or exact distance."
-        }
-    }
 
     // endregion
 
@@ -1298,31 +1712,49 @@ class GeminiLiveTransport(
         setupReady = null
         setupSucceeded = false
         socketConfiguration = null
+        forgetServerTurn()
+    }
+
+    /**
+     * A new socket has no generation of its own in flight. Build 87 kept "a turn is still open"
+     * across reconnects, so the first turn on every new socket was treated as superseding one that
+     * no longer existed, and its first four seconds of audio were dropped as the old answer's: in
+     * the field bundle descriptions were heard only from their end, and three turns whose whole
+     * answer fell in that window were scored silent and the socket reopened again.
+     */
+    private fun forgetServerTurn() {
+        serverTurnOpen = false
+        staleOutputUntilElapsedMs = 0L
+        staleTurnCompletePending = false
     }
 
     private fun invalidateSocket(reason: String) {
+        finishReadbackAudio(generatedFully = false)
         synchronized(socketLock) {
             closeSocketLocked(reason)
             keyFingerprint = null
         }
-        synchronized(stateLock) { responseInFlight = false }
+        synchronized(stateLock) { responseInFlight = false; wireWaiting = false; draining = null }
         DiagnosticHub.record("LIVE_SOCKET_INVALIDATED", mapOf("reason" to reason))
     }
 
-    private fun clearSocketIfCurrent(webSocket: WebSocket) {
+    private fun clearSocketIfCurrent(webSocket: WebSocket): Unit = synchronized(messageLock) {
         val wasCurrent: Boolean
         synchronized(socketLock) {
             wasCurrent = socket === webSocket
             if (wasCurrent) {
+                if (responseInFlight || draining === webSocket) dropResumption()
                 socket = null
                 setupReady = null
                 setupSucceeded = false
                 socketConfiguration = null
                 keyFingerprint = null
+                forgetServerTurn()
             }
         }
         if (wasCurrent) {
-            synchronized(stateLock) { responseInFlight = false }
+            finishReadbackAudio(generatedFully = false)
+            synchronized(stateLock) { responseInFlight = false; wireWaiting = false; draining = null }
         }
     }
 
@@ -1333,7 +1765,7 @@ class GeminiLiveTransport(
             .joinToString("") { "%02x".format(it) }
 
     companion object {
-        const val PROMPT_VERSION = "live-frame-bound-v2"
+        const val PROMPT_VERSION = "live-cloud-reading-v1"
 
         /** The only modality this account's Live models answer; see [LiveTurnPolicy.playsModelAudio]. */
         private const val RESPONSE_MODALITY = "AUDIO"
@@ -1344,17 +1776,40 @@ class GeminiLiveTransport(
          * ceiling truncates the page — build 48 lost every scene response to exactly that.
          */
         private const val MAX_OUTPUT_TOKENS = 8192
-        private const val COMPRESSION_TRIGGER_TOKENS = 32_000
-        private const val COMPRESSION_TARGET_TOKENS = 12_000
 
         private const val LIVE_ENDPOINT =
             "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 
-        /**
-         * How long a reading may hold the lane after the target moved on: long enough for a label
-         * to finish, short enough that a turn which never completes cannot stall the session.
-         */
-        private const val READING_COMPLETION_GRACE_MS = 12_000L
+        /** A drifting camera may replace a reading only after this long and this many weak changes. */
+        private const val READING_DRIFT_GRACE_MS = 10_000L
+        private const val READING_DRIFT_CHANGES = 3
+
+        /** A reply's audio waits at most this long for its first words to say what it is. */
+        private const val OPENING_HOLD_MAX_MS = 2_000
+
+        /** «قرّب» may be heard again after this long. */
+        private const val CLOSER_MIN_INTERVAL_MS = 8_000L
+
+        /** «لا يوجد نص» is heard at most this often. */
+        private const val NO_TEXT_MIN_INTERVAL_MS = 20_000L
+
+        /** How long output may still belong to a reading superseded in place, absent a boundary. */
+        private const val STALE_OUTPUT_WINDOW_MS = 4_000L
+
+        /** A turnComplete with no output this soon after sending closes the superseded generation. */
+        private const val STALE_BOUNDARY_NANOS = 2_000_000_000L
+
+        /** The player tracks a reading cue for at most 30 s of audio; a long reading opens the next cue first. */
+        private const val CUE_MAX_SECONDS = 28
+
+        /** The phone's background read for the number check stops here; a page longer than that is not checked. */
+        private const val NUMBER_CHECK_BUDGET_MS = 30_000L
+
+        /** A description waits at most this long for the device's read of its print. */
+        private const val SCENE_TEXT_WAIT_MS = 700L
+        private const val SCENE_TEXT_INTERVAL_MS = 4_000L
+        /** A remembered description older than this is not "the same view" any more. */
+        private const val SCENE_MEMORY_MS = 60_000L
 
         /** A first handshake can be slow; four seconds abandoned a model mid-handshake on 2026-09-25. */
         private const val LIVE_SETUP_TIMEOUT_MS = 8_000L
@@ -1375,30 +1830,5 @@ class GeminiLiveTransport(
                 "Use only what is visibly supported by the current image. Never invent text, " +
                 "identity, distance, or hidden details. Spoken output must be concise and clear."
 
-        /**
-         * Reading: the tool carries the page and the app speaks it, so nothing here asks the model
-         * to say anything. Build 64 asked for "one very short sentence" first, and that sentence
-         * is what kept the 747-character page from ever being read.
-         */
-        private const val READING_SYSTEM_INSTRUCTION =
-            "You are VisionBridge, a reading assistant for a blind or low-vision user who speaks " +
-                "Arabic. Your voice is not played to the user: the app reads aloud exactly the text " +
-                "you pass to the function report_visible_text, and nothing else. " +
-                "For every image, call report_visible_text exactly once, before saying anything. " +
-                "In lines, reproduce all of the visible text — the whole page, not a sample — " +
-                "character for character in its original script: never translate, never " +
-                "transliterate Latin words into Arabic letters or Arabic words into Latin letters, " +
-                "keep every digit in the form printed whether Arabic-Indic or Latin, keep the " +
-                "punctuation, and give one array entry per visual line from top to bottom. Where a " +
-                "span is illegible write [؟] in its place rather than guessing, and set unreadable " +
-                "to true. If no text is legible, call the function with an empty lines array. " +
-                // The glasses draw their own indicators into the mirrored image — a zoom level
-                // "1x" and a "0.6" at the edge — and in the 17:28 session they were read out as a
-                // page of their own and tacked onto the end of a fridge label.
-                "Ignore the viewing device's own on-screen indicators drawn over the camera image, " +
-                "such as a zoom level like 1x or a lone small number at the edge of the frame. " +
-                "Do not read the text aloud and do not summarise it; when the turn asks for a " +
-                "description, it goes in the function's scene field, never in speech. After the " +
-                "call, say nothing."
     }
 }

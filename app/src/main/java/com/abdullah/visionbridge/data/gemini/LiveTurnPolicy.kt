@@ -33,6 +33,13 @@ object LiveTurnPolicy {
     const val FALLBACK_MODEL = "gemini-3.1-flash-live-preview"
     val PINNED_MODELS = listOf(PRIMARY_MODEL, FALLBACK_MODEL)
 
+    /**
+     * The newest Live model, tried first for reading only. The companion already runs on it. It has
+     * not been measured reading on this account, so one failed handshake, refusal or silent first
+     * turn sends reading back to [PINNED_MODELS] for the rest of the process.
+     */
+    const val READING_MODEL = "gemini-4-live"
+
     /** Consecutive connection failures on one model before the other is tried. */
     const val CONNECT_FAILURES_BEFORE_SWITCH = 3
 
@@ -89,7 +96,7 @@ object LiveTurnPolicy {
         audio || transcript || toolCall
 
     /** How long a turn may go without any sign of an answer before the lane is freed. */
-    const val FIRST_ANSWER_DEADLINE_MS = 6_000L
+    const val FIRST_ANSWER_DEADLINE_MS = 9_000L
 
     /**
      * Quiet turns in a row on one socket before it is reopened, to the same model.
@@ -126,62 +133,42 @@ object LiveTurnPolicy {
 
     // endregion
 
-    // region who speaks
+    // region how much the session remembers
 
     /**
-     * Whether the model's own voice reaches the user in [mode].
+     * When the server trims a session's history, and what it trims it to.
      *
-     * Describing: yes — native speech is what makes a description live, and its sentence is the
-     * model's own, so nothing is lost by hearing it.
+     * Small, because neither mode reads its answers out of memory any more. Reading is handed the
+     * words the user last heard as text (see [CloudReading]); describing is handed its previous
+     * description of the view as text (see SceneInstruction). Old images and old speech in the
+     * context only cost money and invite the model to recite them: in the build-85 bundle a receipt
+     * read at 161 s was "continued" over a bare room at 197 s.
      *
-     * Reading: never. At 79.59 s the model's voice read a 23-character summary; at 79.64 s the
-     * function call delivered the page itself, 747 characters over 35 lines; and because the voice
-     * had started first, the page was published but never spoken. The rule that let the first voice
-     * win contradicted the instruction that asked the model to speak a short line first. In reading
-     * the exact text is the product, so the app speaks it and the model's audio is not played.
+     * A Live session's history may be processed again on each turn, so the window bounds the cost
+     * of every turn as well. Build 85 trimmed at 32k tokens down to 12k; this keeps about a quarter
+     * of that. The trigger still holds a whole turn: one image is about 1.1k tokens and three
+     * minutes of a page read aloud about 4.5k.
      */
-    fun playsModelAudio(mode: AnalysisMode): Boolean = mode == AnalysisMode.SCENE_DESCRIPTION
+    fun compressionTriggerTokens(mode: AnalysisMode): Int = when (mode) {
+        AnalysisMode.TEXT_READING -> 10_000
+        AnalysisMode.SCENE_DESCRIPTION -> 8_000
+    }
+
+    fun compressionTargetTokens(mode: AnalysisMode): Int = when (mode) {
+        AnalysisMode.TEXT_READING -> 3_000
+        AnalysisMode.SCENE_DESCRIPTION -> 3_000
+    }
+
+    // endregion
+
+    // region who speaks
+
+    /** Both cloud modes play the model's own voice; in reading it reads the print aloud itself. */
+    fun playsModelAudio(mode: AnalysisMode): Boolean =
+        mode == AnalysisMode.SCENE_DESCRIPTION || mode == AnalysisMode.TEXT_READING
 
     /** Whether the session is set up with the reading tool. */
     fun declaresReadingTool(mode: AnalysisMode): Boolean = mode == AnalysisMode.TEXT_READING
-
-    /**
-     * Whether the transcript of the model's speech should be read out when the turn ends.
-     *
-     * Only in reading, only when the function never delivered text, and only when there is a
-     * transcript to read. It is the one fallback that stops a reading turn from ending in silence,
-     * and it is spoken by the app for the same reason the tool's text is.
-     */
-    fun speaksTranscriptAtTurnEnd(
-        mode: AnalysisMode,
-        toolTextArrived: Boolean,
-        transcriptNonBlank: Boolean,
-    ): Boolean = mode == AnalysisMode.TEXT_READING && !toolTextArrived && transcriptNonBlank
-
-    /**
-     * Whether an answer still counts after the view moved on while it was being generated.
-     *
-     * In a reading, yes. A page says what it said when the frame was taken, and in the 17:28
-     * session a small head movement arrived during nearly every long answer: the answer was
-     * thrown away as stale, the next frame was deferred waiting for it, and the user waited two
-     * to six seconds for a page that had already arrived. Whether the view really changed is
-     * decided by the next answer — a different page replaces this one, the same page is skipped.
-     *
-     * In a description, no: a room is only true about the moment it was seen.
-     */
-    fun keepsAnswerAfterViewMoved(mode: AnalysisMode): Boolean = mode == AnalysisMode.TEXT_READING
-
-    /**
-     * Whether a target change should cut the speech that is playing.
-     *
-     * Not in a reading. The tracker sees the camera, not the page: in the 17:28 session it
-     * declared an immediate change every few seconds while the user held one chemistry summary,
-     * and the page was cut and restarted from its first line four times without a line of it
-     * finishing. What replaces a reading is a different page, and that is known only when the next
-     * answer arrives — [com.abdullah.visionbridge.data.speech.LiveReadingSpeaker] cuts it then.
-     */
-    fun cutsSpeechOnTargetChange(mode: AnalysisMode, immediateAndAllowed: Boolean): Boolean =
-        immediateAndAllowed && mode != AnalysisMode.TEXT_READING
 
     // endregion
 
@@ -222,6 +209,19 @@ object LiveTurnPolicy {
     /** How long a view that came back with no legible text waits before it is looked at again. */
     const val EMPTY_READING_RETRY_MS = 3_000L
 
+    /** The longest a view with nothing to read waits between looks. */
+    const val EMPTY_READING_RETRY_MAX_MS = 12_000L
+
+    /**
+     * The wait before looking again at a view that has come back empty [emptyAnswers] times.
+     *
+     * Doubling, from three seconds to twelve. In the build-85 bundle a bare floor was sent every
+     * 3.8 to 4.7 s, and every look was answered aloud. The first retry stays quick, because a held
+     * page takes a moment to come into focus; a wall that stays a wall is asked about less and less.
+     */
+    fun emptyRetryMs(emptyAnswers: Int): Long =
+        (EMPTY_READING_RETRY_MS shl (emptyAnswers - 1).coerceIn(0, 2)).coerceAtMost(EMPTY_READING_RETRY_MAX_MS)
+
     /**
      * Whether the view already answered may be sent again, before the tracker has seen it change.
      *
@@ -235,10 +235,11 @@ object LiveTurnPolicy {
         inFlight: Boolean,
         lastAnswerHadText: Boolean,
         sinceLastSentMs: Long,
+        emptyAnswers: Int = 1,
     ): Boolean = when {
         inFlight -> false
         mode == AnalysisMode.SCENE_DESCRIPTION -> true
-        else -> !lastAnswerHadText && sinceLastSentMs >= EMPTY_READING_RETRY_MS
+        else -> !lastAnswerHadText && sinceLastSentMs >= emptyRetryMs(emptyAnswers)
     }
 
     // endregion

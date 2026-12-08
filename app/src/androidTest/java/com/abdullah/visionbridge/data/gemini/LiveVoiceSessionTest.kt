@@ -1,0 +1,251 @@
+package com.abdullah.visionbridge.data.gemini
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.os.SystemClock
+import android.util.Base64
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.abdullah.visionbridge.capture.CaptureRuntime
+import com.abdullah.visionbridge.capture.SharedCameraViewport
+import com.abdullah.visionbridge.data.diagnostics.DiagnosticTrace
+import com.abdullah.visionbridge.data.speech.LiveAudioOutput
+import com.abdullah.visionbridge.data.speech.ReadingPlayout
+import com.abdullah.visionbridge.data.vision.TextGroundingGate
+import com.abdullah.visionbridge.domain.model.AnalysisMode
+import com.abdullah.visionbridge.domain.model.AppSettings
+import com.abdullah.visionbridge.domain.repository.ApiKeyStore
+import kotlinx.coroutines.*
+import okhttp3.*
+import okio.ByteString
+import okio.ByteString.Companion.encodeUtf8
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+
+/** The cloud reading path on a real ART runtime, against a scripted socket. */
+@RunWith(AndroidJUnit4::class)
+class LiveVoiceSessionTest {
+    private class Output : LiveAudioOutput {
+        var epoch = 0L
+        /** Every packet accepted for playback, across interruptions. */
+        var accepted = 0
+        private val active = mutableMapOf<String, ReadingPlayout>()
+        private val frames = mutableMapOf<String, Int>()
+        override fun currentEpoch() = epoch
+        override fun interrupt(reason: String) {
+            epoch++
+            active.values.toList().forEach { it.finished(false) }
+            active.clear()
+        }
+        override fun pendingMs() = 0L
+        override fun enqueue(packetEpoch: Long, bytes: ByteArray, sampleRateHz: Int) {
+            if (packetEpoch == epoch) accepted++
+        }
+        override fun enqueueReading(
+            packetEpoch: Long, bytes: ByteArray, sampleRateHz: Int, reading: ReadingPlayout,
+        ): Boolean {
+            if (packetEpoch != epoch) return false
+            active[reading.id] = reading
+            frames[reading.id] = (frames[reading.id] ?: 0) + bytes.size / 2
+            accepted++
+            return true
+        }
+        override fun finishReading(packetEpoch: Long, cueId: String, generatedFully: Boolean) {
+            if (packetEpoch == epoch) active.remove(cueId)?.finished?.invoke(generatedFully)
+        }
+        /** Everything queued counts as heard, as on a device that keeps up. */
+        override fun playedFrames(cueId: String): Int? = frames[cueId]
+    }
+    private class Wire(val req: Request, val listener: WebSocketListener) : WebSocket {
+        val sent = CopyOnWriteArrayList<JSONObject>()
+        override fun request() = req
+        override fun queueSize() = 0L
+        override fun send(text: String): Boolean { sent.add(JSONObject(text)); return true }
+        override fun send(bytes: ByteString) = send(bytes.utf8())
+        override fun close(code: Int, reason: String?) = true
+        override fun cancel() = Unit
+        fun message(text: String) = listener.onMessage(this, text.encodeUtf8())
+        fun ready() {
+            listener.onOpen(this, Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                .code(101).message("OK").build())
+            message("""{"setupComplete":{}}""")
+        }
+        fun turns() = sent.filter { it.has("clientContent") }
+        fun lastInstruction(): String = turns().last().getJSONObject("clientContent").getJSONArray("turns")
+            .getJSONObject(0).getJSONArray("parts").let { it.getJSONObject(it.length() - 1).getString("text") }
+    }
+    private val keys = object : ApiKeyStore {
+        override suspend fun get() = "test-session"
+        override suspend fun hasKey() = true
+        override suspend fun save(apiKey: String) = Unit
+        override suspend fun clear() = Unit
+    }
+    private val sample = ByteArray(96) { it.toByte() }
+    private val pcm = """{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"${Base64.encodeToString(sample, Base64.NO_WRAP)}"}}]}}}"""
+    private val done = """{"serverContent":{"turnComplete":true}}"""
+    private val interrupted = """{"serverContent":{"interrupted":true}}"""
+    private fun words(text: String) = """{"serverContent":{"outputTranscription":{"text":${JSONObject.quote(text)}}}}"""
+    private val report = """{"toolCall":{"functionCalls":[{"id":"fixture","name":"report_visible_text","args":{"lines":["Dose 27 mg","Free delivery"]}}]}}"""
+
+    private class Session(val live: GeminiLiveTransport, val runtime: CaptureRuntime, val wires: LinkedBlockingQueue<Wire>)
+
+    private fun session(audio: Output, onNotice: (String) -> Unit = {}): Session {
+        val wires = LinkedBlockingQueue<Wire>()
+        val runtime = CaptureRuntime()
+        val live = GeminiLiveTransport(runtime, keys, audio, opticalEvidence = { image, _ ->
+            assertTrue(image.width > 0 && image.height > 0)
+            TextGroundingGate.Evidence("", 0f, 2, listOf(
+                TextGroundingGate.OpticalLine("Dose 2.7 mg", .98f, 26),
+                TextGroundingGate.OpticalLine("Free delivery", .98f, 26),
+            ))
+        }, socketFactory = WebSocket.Factory { request, listener -> Wire(request, listener).also { wires.put(it) } },
+            speakNotice = onNotice)
+        return Session(live, runtime, wires)
+    }
+
+    private suspend fun Session.connect(settings: AppSettings): Wire = coroutineScope {
+        val setup = launch(Dispatchers.Default) { live.preconnect(settings) }
+        val wire = checkNotNull(wires.poll(4, TimeUnit.SECONDS))
+        wire.ready(); setup.join(); wire
+    }
+
+    private var id = 0
+    private suspend fun Session.submit(frame: Bitmap, settings: AppSettings) {
+        val seq = (++id).toString()
+        val ticket = withTimeout(8000) {
+            var reserved = live.reserveFrame(settings)
+            while (reserved == null) { delay(25); reserved = live.reserveFrame(settings) }
+            reserved
+        }
+        assertTrue(live.submitFrame(frame, DiagnosticTrace(seq, seq, System.currentTimeMillis(),
+            SystemClock.elapsedRealtimeNanos()), settings, ticket))
+    }
+
+    private fun Session.retire(interrupt: Boolean) {
+        runtime.turnGate.invalidate { runtime.clearVisualResult() }
+        live.onVisualTargetChanged(interrupt)
+    }
+
+    @Test fun theCloudReadsAloudDirectlyAndThePhoneChecksItsNumbers() = runBlocking {
+        val audio = Output()
+        val notice = CompletableDeferred<String>()
+        val s = session(audio) { notice.complete(it) }
+        val settings = AppSettings(mode = AnalysisMode.TEXT_READING, describeAlongsideText = false)
+        val frame = Bitmap.createBitmap(320, 260, Bitmap.Config.ARGB_8888).apply { eraseColor(0xff768584.toInt()) }
+        val crop = checkNotNull(SharedCameraViewport().select(frame, settings)).crop(frame)
+        try {
+            val wire = s.connect(settings)
+            val setup = wire.sent.first().getJSONObject("setup")
+            assertTrue(setup.has("tools"))
+            assertTrue(setup.toString().contains("reading voice"))
+
+            s.submit(crop, settings)
+            val parts = wire.turns().last().getJSONObject("clientContent").getJSONArray("turns")
+                .getJSONObject(0).getJSONArray("parts")
+            val jpeg = Base64.decode(parts.getJSONObject(0).getJSONObject("inlineData").getString("data"), Base64.DEFAULT)
+            BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size).also { assertTrue(it.width > 0) }.recycle()
+            assertTrue(wire.lastInstruction().contains("from the beginning"))
+
+            // The model's own voice plays as it arrives once its first words show it is reading:
+            // no phrase-by-phrase readback.
+            wire.message(words("Dose twenty seven milligrams. Free delivery."))
+            wire.message(pcm)
+            assertEquals(1, audio.accepted)
+            wire.message(pcm)
+            wire.message(report)
+            wire.message(done)
+            assertEquals(2, audio.accepted)
+            assertEquals("Dose 27 mg\nFree delivery", s.runtime.state.value.lastResult?.text)
+            assertTrue(wire.turns().none { it.toString().contains("READBACK") })
+
+            // The phone saw 2.7 where the cloud said 27, on large confident print.
+            val warning = withTimeout(4000) { notice.await() }
+            assertTrue(warning.contains("27") && warning.contains("2.7"))
+
+            // The page was read to its end: on the same view nothing is sent again.
+            delay(3200)
+            assertNull(s.live.reserveFrame(settings))
+
+            // A new view is told what was heard, so the same page is not read twice.
+            s.retire(interrupt = true)
+            s.submit(crop, settings)
+            assertTrue(wire.lastInstruction().contains("«نفس النص»"))
+            assertTrue(wire.lastInstruction().contains("Free delivery"))
+
+            // Late output of a retired view is never played.
+            s.retire(interrupt = true)
+            wire.message(pcm); wire.message(done)
+            assertEquals(2, audio.accepted)
+            assertTrue(s.wires.isEmpty())
+        } finally { s.live.stop(); if (crop !== frame) crop.recycle(); frame.recycle() }
+    }
+
+    @Test fun aMovedCameraContinuesWhereTheUserLeftOffOnTheSameSocket() = runBlocking {
+        val audio = Output()
+        val s = session(audio)
+        val settings = AppSettings(mode = AnalysisMode.TEXT_READING, describeAlongsideText = false)
+        val frame = Bitmap.createBitmap(320, 260, Bitmap.Config.ARGB_8888)
+        try {
+            val wire = s.connect(settings)
+            s.submit(frame, settings)
+            wire.message(pcm)
+            // Audio waits for the opening words, which arrive with it, then plays.
+            assertEquals(0, audio.accepted)
+            wire.message(words("Premium cream 77 litres"))
+            assertEquals(1, audio.accepted)
+
+            // Slight movements do not cut the reading, and the next view waits for it.
+            s.retire(interrupt = false)
+            s.retire(interrupt = false)
+            wire.message(pcm)
+            assertEquals(2, audio.accepted)
+            assertNull(s.live.reserveFrame(settings))
+
+            // A strong change supersedes it in place, with where the user left off.
+            s.retire(interrupt = true)
+            s.submit(frame, settings)
+            assertTrue(wire.lastInstruction().contains("only up to these words"))
+            assertTrue(wire.lastInstruction().contains("Premium cream 77 litres"))
+
+            // The old generation's last packets, before the server's boundary, are not played.
+            wire.message(pcm)
+            assertEquals(2, audio.accepted)
+            wire.message(interrupted)
+            // The old turn's own turnComplete follows its interruption, and does not end this one.
+            wire.message(done)
+            wire.message(words("Price 15"))
+            wire.message(pcm)
+            assertEquals(3, audio.accepted)
+            wire.message(done)
+            assertTrue(s.wires.isEmpty())
+
+            // «لا يوجد نص» is heard once until something is read again; «نفس النص» never.
+            suspend fun statusTurn(reply: String) {
+                s.retire(interrupt = true)
+                s.submit(frame, settings)
+                wire.message(words(reply)); wire.message(pcm); wire.message(done)
+            }
+            statusTurn("لا يوجد نص.")
+            assertEquals(4, audio.accepted)
+            // Nothing to continue from after an empty view.
+            statusTurn("لا يوجد نص.")
+            assertTrue(wire.lastInstruction().contains("from the beginning"))
+            assertEquals(4, audio.accepted)
+            statusTurn("نفس النص.")
+            assertEquals(4, audio.accepted)
+
+            // Describing still streams its own voice.
+            s.live.stop(); s.runtime.turnGate.invalidate()
+            val scene = AppSettings(mode = AnalysisMode.SCENE_DESCRIPTION)
+            val sceneWire = s.connect(scene)
+            s.submit(frame, scene)
+            sceneWire.message(pcm); sceneWire.message(words("وصف")); sceneWire.message(done)
+            assertEquals(5, audio.accepted)
+            assertEquals("وصف", s.runtime.state.value.lastResult?.text)
+        } finally { s.live.stop(); frame.recycle() }
+    }
+}

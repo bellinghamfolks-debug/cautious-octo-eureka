@@ -59,6 +59,8 @@ class EvidenceStore(val directory: File) {
     private val bytes = AtomicLong(0L)
     private val segmentsFinished = AtomicInteger(0)
     private val segmentsLost = AtomicInteger(0)
+    private val playbackConsent = AtomicLong(0L)
+    private var playbackBytes = 0L
 
     private class OpenSegment(
         val sessionId: String,
@@ -95,6 +97,10 @@ class EvidenceStore(val directory: File) {
             part.delete()
         }
         // Persisted evidence survives process death; its privacy declaration must survive too.
+        directory.walkTopDown().filter { it.isFile && it.name.endsWith(".wav.part") }.forEach { it.delete() }
+        val earliest = System.currentTimeMillis() - 14L * 24L * 60L * 60L * 1_000
+        playbackFiles().forEach { file -> if (file.lastModified() < earliest) file.delete() }
+        playbackBytes = playbackFiles().sumOf { it.length() }
         mediaFiles().forEach { bytes.addAndGet(it.length()) }
         directory.walkTopDown().filter { it.isFile && it.extension.equals("jpg", true) }.forEach { count(roleOf(it.name)) }
         directory.walkTopDown().filter { it.isFile && it.name == INDEX_FILE }.forEach { index ->
@@ -122,6 +128,46 @@ class EvidenceStore(val directory: File) {
     fun files(): List<File> = directory.walkTopDown()
         .filter { it.isFile && !it.name.endsWith(".part") }
         .toList()
+
+    fun playbackFiles(): List<File> = directory.walkTopDown()
+        .filter { it.isFile && it.extension == "wav" }.toList()
+
+    data class PlaybackPermit(val epoch: Long, val sessionId: String)
+
+    /** Odd epochs permit capture. Changing consent invalidates already queued saves. */
+    fun setPlaybackCapture(enabled: Boolean) {
+        playbackConsent.updateAndGet { old -> if ((old % 2L == 1L) == enabled) old else old + 1 }
+    }
+
+    fun playbackPermit(): PlaybackPermit? =
+        playbackConsent.get().takeIf { it % 2L == 1L }?.let { PlaybackPermit(it, currentSessionId) }
+
+    fun savePlayback(
+        permit: PlaybackPermit, id: String, pcm: ByteArray, playedFrames: Int, rate: Int,
+    ): String? = synchronized(lock) {
+        val size = PlaybackWav.HEADER_BYTES + playedFrames.toLong() * 2
+        if (playbackPermit() != permit || size + playbackBytes > PLAYBACK_BYTE_CAP) return null
+        if (!PLAYBACK_ID.matches(id)) return null
+        val folder = File(directory, permit.sessionId.replace(UNSAFE, "_"))
+        if (!folder.isDirectory && !folder.mkdirs()) return null
+        val file = File(folder, "reading-$id.wav")
+        val partial = File(folder, "${file.name}.part")
+        try {
+            partial.outputStream().use { PlaybackWav.write(it, pcm, playedFrames, rate) }
+            if (playbackPermit() != permit || !partial.renameTo(file)) return null
+            playbackBytes += size
+            file.relativeTo(directory).invariantSeparatorsPath
+        } finally {
+            partial.delete()
+        }
+    }
+
+    fun clearPlayback() = synchronized(lock) {
+        // Keep the current choice but invalidate the permits already handed to the player.
+        playbackConsent.addAndGet(2)
+        check(playbackFiles().all { it.delete() }) { "تعذر حذف بعض عينات صوت القراءة" }
+        playbackBytes = 0
+    }
 
     /** References that are gone for a reason the bundle can state, with that reason. */
     fun absentReferences(): Map<String, String> = synchronized(lock) {
@@ -226,7 +272,12 @@ class EvidenceStore(val directory: File) {
         } else {
             absentLedger.delete()
         }
-        check(directory.listFiles()?.all { it.deleteRecursively() } != false) { "تعذر حذف بعض صور التشخيص" }
+        if (recordAsDiscarded && playbackFiles().isNotEmpty()) {
+            check(files().filterNot { it.extension == "wav" }.all { it.delete() }) { "تعذر حذف بعض صور التشخيص" }
+        } else {
+            clearPlayback()
+            check(directory.listFiles()?.all { it.deleteRecursively() } != false) { "تعذر حذف بعض صور التشخيص" }
+        }
         listOf(written, timelineWritten, analysisInputWritten, supplementalWritten, analysisInputSkipped,
             skipped, segmentsFinished, segmentsLost).forEach { it.set(0) }
         bytes.set(0L)
@@ -503,5 +554,7 @@ class EvidenceStore(val directory: File) {
         private const val JPEG_FALLBACK_EDGE = 720
         private const val JPEG_FALLBACK_QUALITY = 35
         private val UNSAFE = Regex("[^A-Za-z0-9_-]")
+        private val PLAYBACK_ID = Regex("[a-f0-9-]{36}")
+        internal const val PLAYBACK_BYTE_CAP = 4_000_000L
     }
 }

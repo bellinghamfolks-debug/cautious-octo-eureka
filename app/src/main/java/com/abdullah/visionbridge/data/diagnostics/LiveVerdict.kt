@@ -16,8 +16,9 @@ object LiveVerdict {
 
     fun analyse(events: List<Event>): List<Finding> = listOfNotNull(
         modelStruckAfterAnswering(events),
-        readingSpokenByModelVoice(events),
+        readingLooped(events),
         exactTextNeverSpoken(events),
+        readingAudioDidNotPlay(events),
         answerDiscarded(events),
         frameBurst(events),
         pageReadTwice(events),
@@ -53,21 +54,19 @@ object LiveVerdict {
         )
     }
 
-    /** The model's own voice was played, or took the page's place, during a reading. */
-    private fun readingSpokenByModelVoice(events: List<Event>): Finding? {
-        val played = events.count {
-            it.type == "LIVE_FIRST_AUDIO_PACKET" &&
-                it.text("mode") == READING &&
-                it.flag("played") != false
-        }
-        val displaced = events.count { it.type == "LIVE_TOOL_TEXT_NOT_SPOKEN" }
-        if (played + displaced == 0) return null
+    /**
+     * The reading voice fell into repeating itself. Since build 85 the model's own voice is the
+     * reader, so its voice in reading mode is expected; a loop ("200 200 200 200") is not.
+     */
+    private fun readingLooped(events: List<Event>): Finding? {
+        val loops = events.count { it.type == "LIVE_READING_LOOP_STOPPED" }
+        if (loops == 0) return null
         return Finding(
-            code = "READING_SPOKEN_BY_MODEL_VOICE",
-            severity = Severity.FATAL,
-            headline = "صوت النموذج قرأ في وضع القراءة بدل النص الحرفي.",
-            measurement = "$played دوراً شُغِّل فيه صوت النموذج، و$displaced نصاً حرفياً لم يُنطق بسببه.",
-            evidence = listOf("LIVE_FIRST_AUDIO_PACKET", "LIVE_TOOL_TEXT_NOT_SPOKEN"),
+            code = "READING_LOOP_STOPPED",
+            severity = Severity.MAJOR,
+            headline = "صوت القراءة كرر الكلمات نفسها في حلقة، فأوقف التطبيق تشغيلها.",
+            measurement = "$loops حلقة تكرار أوقفت.",
+            evidence = listOf("LIVE_READING_LOOP_STOPPED"),
         )
     }
 
@@ -80,7 +79,9 @@ object LiveVerdict {
         }
         if (reported.isEmpty()) return null
         val handled = events
-            .filter { it.type == "LIVE_READING_ACCEPTED" || it.type == "LIVE_READING_SKIPPED" }
+            .filter { it.type in setOf("LIVE_READING_ACCEPTED", "LIVE_NATIVE_READING_AUDIO",
+                "LIVE_READING_FIRST_PCM_QUEUED", "LIVE_READING_SKIPPED", "LIVE_READBACK_REJECTED",
+                "LIVE_READBACK_NO_AUDIO", "LIVE_VISUAL_TURN_RETIRED") }
             .mapNotNull { it.text("turnId") }
             .toSet()
         val lost = reported.count { it.text("turnId") !in handled }
@@ -91,6 +92,22 @@ object LiveVerdict {
             headline = "النص الحرفي وصل من النموذج ولم يُقرأ ولم يُتخطَّ عمداً.",
             measurement = "$lost من ${reported.size} نصاً حرفياً بلا قراءة.",
             evidence = listOf("LIVE_TOOL_TEXT_REPORTED", "LIVE_READING_ACCEPTED", "LIVE_READING_SKIPPED"),
+        )
+    }
+
+    private fun readingAudioDidNotPlay(events: List<Event>): Finding? {
+        val withoutAudio = events.count { it.type == "LIVE_READBACK_NO_AUDIO" }
+        val writtenButUnplayed = events.count {
+            it.type == "READING_PLAYOUT_FINISHED" && it.text("outcome") == "not_played" &&
+                (it.number("writtenFrames") ?: 0.0) > 0 &&
+                it.text("stopReason") != "visual_target_changed"
+        }
+        if (withoutAudio + writtenButUnplayed == 0) return null
+        return Finding(
+            "LIVE_READING_AUDIO_NOT_DELIVERED", Severity.MAJOR,
+            "بعض طلبات القراءة بلا صوت أو بلا تقدّم في مؤشر التشغيل.",
+            "noProviderAudio=$withoutAudio writtenButUnplayed=$writtenButUnplayed",
+            listOf("LIVE_READBACK_NO_AUDIO", "READING_PLAYOUT_FINISHED"),
         )
     }
 
@@ -136,7 +153,8 @@ object LiveVerdict {
         var repeats = 0
         for (event in events) {
             if (event.type != "LIVE_READING_ACCEPTED" || event.flag("continuation") == true) continue
-            val hash = event.text("contentHash") ?: continue
+            val content = event.text("contentHash") ?: continue
+            val hash = "${event.text("visualGeneration").orEmpty()}:$content"
             val previous = lastFullReading[hash]
             if (previous != null && event.epochMs - previous < REPEAT_WINDOW_MS) repeats += 1
             lastFullReading[hash] = event.epochMs
