@@ -41,7 +41,7 @@ android {
         applicationId = "com.abdullah.visionbridge"
         minSdk = 26
         targetSdk = 36
-        versionCode = 90
+        versionCode = 91
         versionName = "3.18.7"
 
         ndk {
@@ -63,7 +63,7 @@ android {
         create("validation") {
             initWith(getByName("debug"))
             applicationIdSuffix = ".stable"
-            versionNameSuffix = "-stable-signing-test21"
+            versionNameSuffix = "-stable-signing-test22"
             // Prefer the stable key. The debug keystore is generated per machine, and on a CI
             // runner that means a new key for every build: Android then refuses to install one
             // candidate over the previous one, and the only way forward is to uninstall and lose
@@ -151,6 +151,8 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp-sse:5.4.0")
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.28.0")
     testImplementation("junit:junit:4.13.2")
+    // A real org.json on the JVM: Android's copy is a stub in local unit tests.
+    testImplementation("org.json:json:20240303")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     androidTestImplementation("androidx.test:runner:1.6.2")

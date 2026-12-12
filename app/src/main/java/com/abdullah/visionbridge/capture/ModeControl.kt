@@ -22,6 +22,9 @@ object ModeControl {
     /** What the capture service does when asked to change mode. */
     interface Switcher {
         fun switchTo(mode: Mode)
+
+        /** A long press: silence what is being said; in the companion, also close or open the microphone. */
+        fun hush()
     }
 
     private val current = MutableStateFlow<Mode?>(null)
@@ -59,6 +62,13 @@ object ModeControl {
         val target = switcher ?: return false
         val from = current.value ?: return false
         target.switchTo(next(from))
+        return true
+    }
+
+    /** Silences the running capture; false when nothing is being shared. */
+    fun hush(): Boolean {
+        val target = switcher ?: return false
+        target.hush()
         return true
     }
 

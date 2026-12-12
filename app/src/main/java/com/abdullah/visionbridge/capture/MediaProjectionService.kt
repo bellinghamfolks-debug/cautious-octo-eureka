@@ -541,6 +541,21 @@ class MediaProjectionService : Service() {
             container.runtime.notice(mode.announcement)
             container.tts.speakUrgentNotice(mode.announcement)
         }
+
+        override fun hush() {
+            val companion = companionSession
+            val message = if (companionCapture && companion != null) {
+                if (companion.toggleMicrophone()) "الميكروفون مغلق. اضغط مطوّلًا لفتحه." else "الميكروفون مفتوح."
+            } else {
+                // Stops what is being said and does not read the same view again.
+                container.coordinator.stopSpeech()
+                container.liveTransport.silence()
+                "تم الإسكات."
+            }
+            DiagnosticHub.record("MODE_BUTTON_HUSH", mapOf("companion" to companionCapture))
+            container.runtime.notice(message)
+            container.tts.speakUrgentNotice(message)
+        }
     }
 
     private fun startCompanionSession() {

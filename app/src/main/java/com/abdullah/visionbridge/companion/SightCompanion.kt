@@ -38,6 +38,18 @@ internal class SightCompanion(
     /** Sightings between sessions, sealed under a Keystore key, only when the user asked for it. */
     private val storedSightings = com.abdullah.visionbridge.data.security.KeystoreSealedText(
         context, "vision_bridge_companion_sightings_v1", "sight_companion_sightings")
+    /** The user's own items, medicines and places, sealed under a Keystore key; see [CompanionRegistry]. */
+    private val sealedRegistry = com.abdullah.visionbridge.data.security.KeystoreSealedText(
+        context, "vision_bridge_companion_registry_v1", "sight_companion_registry")
+    private val registry = CompanionRegistry(load = { sealedRegistry.read() }, save = { text ->
+        if (text.isBlank()) sealedRegistry.clear() else sealedRegistry.write(text)
+    })
+    private val guidance = GuidanceTone { SystemClock.elapsedRealtime() }
+    /** A find or finger task in progress: frames go at the detailed size, once a second. */
+    private var guiding: String? = null
+    private var guidingSince = 0L
+    /** Muted by a long press on the mode button: nothing from the microphone is sent. */
+    @Volatile private var microphoneMuted = false
     private val haptics = CompanionHaptics(context) { SystemClock.elapsedRealtime() }
     private val approach = ApproachDetector()
     private val tone = runCatching { android.media.ToneGenerator(android.media.AudioManager.STREAM_VOICE_CALL, 85) }.getOrNull()
@@ -139,8 +151,9 @@ internal class SightCompanion(
             // fifteen times in sixty seconds of walking, and was silent in between.
             val open = socket ?: return
             if (!ready || decision.reason == "awaiting_target_consensus" || open.queueSize() > 64_000L) return
-            if (!frames.admit(luma, captured, now(), now()-voiceAt < 3000, changed)) return
-            open to (now()-voiceAt < 6000)
+            val guided = guiding != null
+            if (!frames.admit(luma, captured, now(), guided || now()-voiceAt < 3000, changed)) return
+            open to (guided || now()-voiceAt < 6000)
         }
         // More pixels while the wearer is asking about an item or label; ordinary monitoring
         // uses the lower-bandwidth scene size.
@@ -212,7 +225,7 @@ internal class SightCompanion(
     }
 
     @Synchronized private fun microphone(bytes: ByteArray) {
-        if (closed) return
+        if (closed || microphoneMuted) return
         val at = now()
         if (pendingSpeech.append(bytes, at, prefs.pauseMs())) voiceAt = at
         val open = socket ?: return
@@ -276,7 +289,8 @@ internal class SightCompanion(
         override fun onOpen(webSocket: WebSocket, response: Response) = synchronized(this@SightCompanion) {
             if (socket === webSocket) {
                 if (now()-resumeTime >= 15*60_000L) resume = null
-                webSocket.send(CompanionProtocol.setup(model, resume, prefs.summary(), prefs.pauseMs()))
+                webSocket.send(CompanionProtocol.setup(model, resume, prefs.summary(), prefs.pauseMs(),
+                    registry = registry.summary(), today = java.time.LocalDate.now().toString(), voice = prefs.voice()))
             }
             Unit
         }
@@ -330,6 +344,10 @@ internal class SightCompanion(
                     readExactly(open, call.optString("id"))
                     continue
                 }
+                if (name == "guide_task" || name == "target_offset" || name == "remember_item" || name == "forget_item") {
+                    open.send(CompanionProtocol.toolResult(call.optString("id"), name, assist(name, args)))
+                    continue
+                }
                 val ok = when {
                     name == "acknowledge_view" -> {
                         val matches = focusSentAt != null && focusToken == args.optString("token")
@@ -338,7 +356,7 @@ internal class SightCompanion(
                     }
                     (focusToken != null || discardAudio || departure.searching) && name == "note_observation" -> false
                     recalled != null -> true
-                    forgetting -> { prefs.clear(); storedSightings.clear(); true }
+                    forgetting -> { prefs.clear(); storedSightings.clear(); registry.clear(); true }
                     name == "preference" -> prefs.set(args.optString("name"), args.optString("value")).also { set ->
                         if (set && args.optString("name") == "memory") restoreSightings(fromSwitch = true)
                     }
@@ -357,7 +375,8 @@ internal class SightCompanion(
                     memory.clear(); inputText.clear(); outputText.clear(); pendingSpeech.clear()
                     handoverSpeech = false; resume = null; disconnect(); schedule(0); return
                 }
-                if (name == "preference" && ok && args.optString("name") == "pace") {
+                // The pause length and the voice are fixed when a session is set up.
+                if (name == "preference" && ok && args.optString("name") in setOf("pace", "voice")) {
                     retireView()
                     return
                 }
@@ -388,6 +407,68 @@ internal class SightCompanion(
             }
         }
         if (server.optBoolean("turnComplete")) { rememberTurn(); discardAudio = false }
+    }
+
+    /**
+     * The guidance and registry tools. Guidance turns the model's offsets into the beeping tone; a
+     * task left running for [GUIDANCE_MAX_MS] is ended, so a forgotten "find" never beeps on.
+     */
+    private fun assist(name: String, args: JSONObject): Boolean = when (name) {
+        "guide_task" -> when (args.optString("kind").lowercase()) {
+            "find", "finger" -> {
+                guiding = args.optString("kind").lowercase()
+                guidingSince = now()
+                guidance.lost()
+                guidance.start()
+                DiagnosticHub.record("COMPANION_GUIDANCE_STARTED", mapOf("kind" to guiding))
+                true
+            }
+            "stop" -> { stopGuidance("model_stopped"); true }
+            else -> false
+        }
+        "target_offset" -> {
+            if (guiding == null) false
+            else {
+                if (now() - guidingSince > GUIDANCE_MAX_MS) { stopGuidance("time_limit"); false }
+                else if (!args.optBoolean("visible", true)) { guidance.lost(); true }
+                else {
+                    val x = args.optDouble("x", Double.NaN)
+                    val y = args.optDouble("y", Double.NaN)
+                    if (x.isNaN() || y.isNaN()) false
+                    else { guidance.update((x / 1000.0).toFloat(), (y / 1000.0).toFloat()); true }
+                }
+            }
+        }
+        "remember_item" -> registry.remember(args.optString("kind"), args.optString("name"), args.optString("details"))
+            .also { DiagnosticHub.record("COMPANION_REGISTRY_SAVED", mapOf("accepted" to it, "kind" to args.optString("kind"))) }
+        "forget_item" -> registry.forget(args.optString("name"))
+            .also { DiagnosticHub.record("COMPANION_REGISTRY_FORGOTTEN", mapOf("accepted" to it)) }
+        else -> false
+    }
+
+    private fun stopGuidance(reason: String) {
+        if (guiding == null) return
+        DiagnosticHub.record("COMPANION_GUIDANCE_STOPPED", mapOf("kind" to guiding, "reason" to reason,
+            "durationMs" to now() - guidingSince))
+        guiding = null
+        guidance.stop()
+    }
+
+    /**
+     * A long press on the mode button: silences the companion and closes the microphone, or opens
+     * it again. For noisy places, and for a private conversation the companion should not hear.
+     * Returns whether the microphone is now muted.
+     */
+    @Synchronized fun toggleMicrophone(): Boolean {
+        microphoneMuted = !microphoneMuted
+        if (microphoneMuted) {
+            audio.interrupt()
+            outputText.clear()
+            pendingSpeech.clear()
+            stopGuidance("microphone_muted")
+        }
+        DiagnosticHub.record("COMPANION_MICROPHONE_TOGGLED", mapOf("muted" to microphoneMuted))
+        return microphoneMuted
     }
 
     /**
@@ -520,6 +601,7 @@ internal class SightCompanion(
     @Synchronized fun close() {
         if (closed) return
         closed = true
+        guidance.stop()
         scope.cancel()
         disconnect()
         audio.close()
@@ -533,4 +615,9 @@ internal class SightCompanion(
 
     private fun now() = SystemClock.elapsedRealtime()
     private fun base64(bytes: ByteArray) = Base64.encodeToString(bytes, Base64.NO_WRAP)
+
+    private companion object {
+        /** A guidance task ends by itself after this long. */
+        const val GUIDANCE_MAX_MS = 120_000L
+    }
 }

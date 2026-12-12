@@ -724,6 +724,33 @@ class GeminiLiveTransport(
         // handshake, with its history lost, on almost every change of view.
     }
 
+    /**
+     * The user asked for silence (a long press on the mode button). What is being said stops, and
+     * the view in front of the camera counts as answered, so it is not read again until it changes.
+     */
+    fun silence() = synchronized(messageLock) {
+        val cloud = reading
+        if (cloud != null && responseInFlight) {
+            cloud.transcript = transcript.toString().trim()
+            rememberContinuation(cloud, finished = false, reason = "user_silenced")
+            endReadingInput(cloud, generatedFully = false)
+        }
+        watchdogJob?.cancel()
+        opticalJob?.cancel()
+        audioPlayer.interrupt("user_silenced")
+        synchronized(stateLock) {
+            activeEpoch = audioPlayer.currentEpoch()
+            activeTurn = null
+            reading = null
+            responseInFlight = false
+            wireWaiting = false
+            lastAnswerHadText = true
+            emptyAnswersOnView = 0
+            resetTurnOutputLocked()
+        }
+        DiagnosticHub.record("LIVE_USER_SILENCED", mapOf("mode" to activeMode.name))
+    }
+
     fun stop(reason: String = "capture_stopped") = synchronized(messageLock) {
         latestTicket.incrementAndGet()
         watchdogJob?.cancel()

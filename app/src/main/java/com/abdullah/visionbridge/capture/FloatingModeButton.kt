@@ -130,9 +130,11 @@ object FloatingModeButton {
                 performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                 if (!ModeControl.advance()) announce?.invoke(ModeControl.NOT_SHARING)
             }
+            // A long press silences: the reading or description stops, and in the companion the
+            // microphone closes (or opens again). TalkBack users reach it by double-tap-and-hold.
             setOnLongClickListener {
                 performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                announce?.invoke(ModeControl.mode.value?.let { "الوضع الحالي: ${it.announcement}" } ?: ModeControl.NOT_SHARING)
+                if (!ModeControl.hush()) announce?.invoke(ModeControl.NOT_SHARING)
                 true
             }
         }
@@ -170,7 +172,8 @@ object FloatingModeButton {
         button.contentDescription = if (mode == null) {
             "زر أوضاع VisionBridge. المشاركة متوقفة."
         } else {
-            "زر أوضاع VisionBridge. الوضع الحالي ${mode.label}. اضغط للانتقال إلى ${ModeControl.next(mode).label}."
+            "زر أوضاع VisionBridge. الوضع الحالي ${mode.label}. اضغط للانتقال إلى ${ModeControl.next(mode).label}. " +
+                if (mode == ModeControl.Mode.COMPANION) "اضغط مطوّلًا لإغلاق الميكروفون أو فتحه." else "اضغط مطوّلًا للإسكات."
         }
     }
 

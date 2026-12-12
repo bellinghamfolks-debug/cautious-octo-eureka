@@ -12,6 +12,15 @@ class ModeControlTest {
     private val asked = mutableListOf<Mode>()
     private val switcher = object : ModeControl.Switcher {
         override fun switchTo(mode: Mode) { asked += mode; ModeControl.entered(mode) }
+        override fun hush() { hushes++ }
+    }
+    private var hushes = 0
+
+    @Test fun aLongPressSilencesOnlyARunningCapture() {
+        assertEquals(false, ModeControl.hush())
+        ModeControl.attach(switcher, Mode.COMPANION)
+        assertEquals(true, ModeControl.hush())
+        assertEquals(1, hushes)
     }
 
     @After fun release() = ModeControl.detach(switcher)

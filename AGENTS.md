@@ -88,7 +88,12 @@ assert on-device behaviour from unit tests alone.
   retain only the samples that actually played. Android TTS handles local OCR and system feedback.
 - `companion/SightCompanion.kt`: a new view never mutes or reconnects the companion; video keeps
   streaming on the same session. Waiting for an `acknowledge_view` tool call before playing audio
-  left it silent and reconnecting every few seconds while walking (build 87).
+  left it silent and reconnecting every few seconds while walking (build 87). Guidance (`guide_task`,
+  `target_offset`) turns the model's offsets into a stereo beep (`GuidanceTone`) that never outlives a
+  stale offset; it finds things and guides a fingertip onto a button. `CompanionRegistry` keeps the
+  items, medicines and places the user dictates, as text only, sealed under Keystore, and is given to
+  the model at setup. A long press on the mode button silences (`LiveTransport.silence`) or, in the
+  companion, closes and reopens the microphone.
 - `data/network/CellularNetworkManager.kt`: per-request cellular acquisition.
 - `data/security/AndroidKeystoreApiKeyStore.kt`: AES-GCM key storage.
 - `data/speech/BilingualTtsEngine.kt`: Arabic/English speech segmentation and the ordered, lossless
