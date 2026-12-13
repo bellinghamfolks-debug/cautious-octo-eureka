@@ -4,7 +4,16 @@
 
 من شاشة VisionBridge الرئيسية اضغط **بدء الرفيق المبصر**. في أول استخدام، احفظ مفتاح Gemini في الإعدادات وامنح إذن الميكروفون. عندما يطلب Android مشاركة الشاشة، اختر نافذة معاينة الكاميرا أو مشاركة المشهد في تطبيق eSight. يمكنك بعدها التحدث ومقاطعة الرفيق وطلب إعادة القراءة بصوتك. يتذكر الرفيق الملاحظات المفيدة بالاسم والمكان خلال الجلسة حتى أربع ساعات، وتبقى ملاحظاته عند إعادة الاتصال. يمكنك سؤاله «وين كان المشروب اللي شفته في المطعم؟». ينهي زر الإيقاف في الإشعار الجلسة ويمسح ذاكرتها.
 
-القراءة والوصف يستخدمان صوت Gemini المباشر. في القراءة يراجع التطبيق السطور مقابل الصورة نفسها، ثم يشغّل الصوت بعد مطابقة نص العبارة المنطوقة. عند تعذّر الاتصال ينتظر البث عودته. القراءة المحلية متاحة باختيارها في الإعدادات. أزرار الوسائط تضبط صوت القراءة والوصف، وصوت المكالمات يضبط الرفيق أثناء المحادثة.
+### ما يستطيع الرفيق فعله
+
+- **«دوّر لي»:** قل «وين الباب؟» فتسمع نغمة تأتي من جهة الشيء وتتسارع كلما صار أمامك، ثم رنّتين عند الوصول.
+- **توجيه الإصبع:** قل «وين زر الطابق 3؟» وضع إصبعك على اللوحة، فيرشدك بالنغمة وبكلمة: «فوق قليلًا»، «تحت إصبعك الآن».
+- **أغراضك وأدويتك وأماكنك:** «هذا دواء الضغط حقي»، «تذكّر وين وقفت السيارة». تُحفظ نصًا فقط، مشفّرة على الهاتف، ويحذرك إذا مسكت علبة دواء مختلفة. «انسَ …» يحذفها.
+- **التسوق والنقود والمظهر:** مقارنة الأسعار، وتاريخ الانتهاء مقابل تاريخ اليوم، وعدّ النقود السعودية، وأسئلة الملابس.
+- **الضغط المطوّل على الزر العائم:** يُسكت الرفيق ويغلق الميكروفون، ومرة ثانية يفتحه. في القراءة والوصف يُسكت فقط.
+- **الصوت:** «غيّر صوتك إلى Kore» (أو Puck، Charon، Fenrir، Aoede، Leda، Orus، Zephyr).
+
+القراءة والوصف يستخدمان صوت Gemini المباشر: يقرأ Gemini صورة منطقة النظارة بصوته مباشرة، ويتحقق الهاتف من الأرقام في الخلفية. عند تعذّر الاتصال ينتظر البث عودته. القراءة المحلية متاحة باختيارها في الإعدادات. أزرار الوسائط تضبط صوت القراءة والوصف، وصوت المكالمات يضبط الرفيق أثناء المحادثة.
 
 Choose **Start Sight Companion** on the home screen. A saved Gemini API key and internet connection are required.
 Grant microphone access and Android's screen-sharing consent, then share the camera preview or the eSight **Share Your View** window.
@@ -15,14 +24,16 @@ Talk naturally in Saudi Arabic, Modern Standard Arabic, or English. The companio
 the shared camera view, and can notice changes while you are silent. It can recall a recently observed location,
 repeat a label, or change how it gives directions. Current and remembered observations are treated separately.
 The app samples up to one image per second while the scene is active and less frequently when still.
-On a confirmed focus change, playback stops. With Gemini 4 Live the microphone and session stay open while the
-new view is acknowledged. A missing or unacknowledged view drops the old session and restores recent notes.
+A new view never mutes the companion or reopens its session: video keeps streaming and the model sees the
+change itself. A missing picture keeps the conversation open until the picture returns.
 Once eSight controls identify the source, loss of that window suspends visual input. Android requires fresh consent after it revokes
 a projection. A video connection cannot establish safe footing, traffic clearance or appliance safety.
 
 Gemini receives microphone audio and cropped video. Companion mode writes no recordings, frames or transcripts
 to the app's diagnostic archive. Up to 24 short session notes expire after 15 minutes and are cleared on stop.
-Only explicitly requested language, useful visual cues, level of detail, pause length and direction preferences persist on the device.
+Only explicitly requested language, useful visual cues, level of detail, pause length, direction and voice
+preferences persist on the device, together with the items, medicines and places the user asked it to
+remember — as dictated text, never images, sealed under an Android Keystore key.
 Ask the companion to forget your preferences to clear them. Cloud processing is subject to the Gemini account's data terms.
 
 Reading mode now treats a return to a confirmed subject as a new visit. **إعادة قراءة النص الحالي** also reopens
