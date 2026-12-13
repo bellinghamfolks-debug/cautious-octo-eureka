@@ -80,6 +80,7 @@ fun VerifiedSettingsScreen(
     onDiscardEvidenceFrames: () -> Unit,
     onOpenAccessibilityShortcutSettings: () -> Unit,
     onExportDiagnostics: () -> Unit,
+    onExportCompactDiagnostics: () -> Unit,
     onClearDiagnosticHistory: () -> Unit,
     onBack: () -> Unit,
     onMessageConsumed: () -> Unit,
@@ -383,8 +384,16 @@ fun VerifiedSettingsScreen(
                 ) { Text("حذف عينات صوت القراءة") }
                 Button(
                     onClick = onExportDiagnostics,
-                    modifier = Modifier.fillMaxWidth().height(56.dp),
-                ) { Text("مشاركة ملف التشخيص") }
+                    modifier = Modifier.fillMaxWidth().height(56.dp).semantics {
+                        contentDescription = "مشاركة ملف التشخيص. إذا كان أكبر من 28 ميجا يُقسَّم إلى أجزاء تُرسل كلها."
+                    },
+                ) { Text("مشاركة ملف التشخيص (يُقسَّم تلقائيًا)") }
+                OutlinedButton(
+                    onClick = onExportCompactDiagnostics,
+                    modifier = Modifier.fillMaxWidth().height(56.dp).semantics {
+                        contentDescription = "مشاركة ملف مختصر أقل من 30 ميجا: السجل كاملًا والصور المرسلة وصوت Gemini، الأحدث أولًا."
+                    },
+                ) { Text("مشاركة ملف مختصر (أقل من 30 ميجا)") }
             }
         }
     }

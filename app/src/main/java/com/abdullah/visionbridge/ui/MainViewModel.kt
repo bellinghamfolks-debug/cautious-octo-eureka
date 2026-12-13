@@ -157,7 +157,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }.onFailure { message.value = it.message ?: "تعذر تحديد لحظة المشكلة" }
     }
 
-    fun exportDiagnostics(onReady: (File) -> Unit) = viewModelScope.launch {
+    /**
+     * Prepares the bundle for sending. Over 28 MB it is split into numbered parts that each open
+     * on their own; [compact] instead makes one file under 28 MB with what matters most.
+     */
+    fun exportDiagnostics(compact: Boolean = false, onReady: (List<File>) -> Unit) = viewModelScope.launch {
         val evidenceCount = DiagnosticHub.evidenceFrameCount()
         val includesImages = evidenceCount > 0
         message.value = if (includesImages) {
@@ -174,15 +178,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     "evidenceFrameCount" to evidenceCount,
                 ),
             )
-            DiagnosticHub.export()
-        }.onSuccess { file ->
-            val megabytes = file.length().toDouble() / (1024.0 * 1024.0)
-            message.value = if (includesImages) {
-                "تم تجهيز ملف التشخيص ومعه $evidenceCount لقطة: ${String.format(Locale.US, "%.1f", megabytes)} MB"
-            } else {
-                "تم تجهيز ملف التشخيص من دون صور: ${String.format(Locale.US, "%.1f", megabytes)} MB"
+            val full = DiagnosticHub.export()
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                val outDir = full.parentFile ?: error("مجلد التصدير غير متاح")
+                if (compact) listOf(com.abdullah.visionbridge.data.diagnostics.DiagnosticExportParts.compact(full, outDir))
+                else com.abdullah.visionbridge.data.diagnostics.DiagnosticExportParts.split(full, outDir)
             }
-            onReady(file)
+        }.onSuccess { files ->
+            val megabytes = files.sumOf { it.length() }.toDouble() / (1024.0 * 1024.0)
+            val size = String.format(Locale.US, "%.1f", megabytes)
+            message.value = when {
+                compact -> "تم تجهيز الملف المختصر: $size MB"
+                files.size > 1 -> "الملف كبير، فقسّمته إلى ${files.size} أجزاء أقل من 28 MB لكل منها، المجموع $size MB. أرسلها كلها."
+                includesImages -> "تم تجهيز ملف التشخيص ومعه $evidenceCount لقطة: $size MB"
+                else -> "تم تجهيز ملف التشخيص من دون صور: $size MB"
+            }
+            DiagnosticHub.record("DIAGNOSTIC_EXPORT_PREPARED", mapOf("compact" to compact, "files" to files.size,
+                "bytes" to files.sumOf { it.length() }))
+            onReady(files)
         }.onFailure { message.value = it.message ?: "تعذر إنشاء ملف التشخيص" }
     }
 

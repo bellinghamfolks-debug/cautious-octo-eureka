@@ -126,9 +126,10 @@ class MainActivity : ComponentActivity() {
                         },
                         onClearDiagnosticHistory = viewModel::clearDiagnosticHistory,
                         onExportDiagnostics = {
-                            viewModel.exportDiagnostics { file ->
-                                this@MainActivity.shareDiagnosticFile(file)
-                            }
+                            viewModel.exportDiagnostics { files -> this@MainActivity.shareDiagnosticFiles(files) }
+                        },
+                        onExportCompactDiagnostics = {
+                            viewModel.exportDiagnostics(compact = true) { files -> this@MainActivity.shareDiagnosticFiles(files) }
                         },
                         onBack = { showSettings = false },
                         onMessageConsumed = viewModel::clearMessage,
@@ -168,6 +169,30 @@ class MainActivity : ComponentActivity() {
                 "تعذر فتح إعدادات إمكانية الوصول على هذا الجهاز. افتحها يدويًا ثم فعّل خدمة VisionBridge.",
                 Toast.LENGTH_LONG,
             ).show()
+        }
+    }
+
+    /** One file goes through the usual share; several parts go together in one share. */
+    private fun shareDiagnosticFiles(files: List<File>) {
+        if (files.size == 1) return shareDiagnosticFile(files.single())
+        runCatching {
+            val uris = ArrayList(files.map { FileProvider.getUriForFile(this, "$packageName.diagnostics", it) })
+            val share = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                type = "application/zip"
+                putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+                putExtra(Intent.EXTRA_SUBJECT, "VisionBridge diagnostics (${files.size} parts)")
+                putExtra(Intent.EXTRA_TEXT, "ملف تشخيص VisionBridge مقسّم إلى ${files.size} أجزاء؛ كل جزء أقل من 28 ميجا ويُفتح وحده. الجزء الأول فيه السجل كاملًا.")
+                clipData = ClipData.newRawUri("VisionBridge diagnostics", uris.first()).apply {
+                    uris.drop(1).forEach { addItem(ClipData.Item(it)) }
+                }
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            DiagnosticHub.record("DIAGNOSTIC_SHARE_SHEET_OPENED", mapOf("parts" to files.size,
+                "fileBytes" to files.sumOf { it.length() }))
+            startActivity(Intent.createChooser(share, "مشاركة أجزاء ملف التشخيص"))
+        }.onFailure { error ->
+            DiagnosticHub.failure("DIAGNOSTIC_SHARE", error)
+            Toast.makeText(this, error.message ?: "تعذرت مشاركة ملف التشخيص", Toast.LENGTH_LONG).show()
         }
     }
 

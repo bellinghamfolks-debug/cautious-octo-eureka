@@ -103,6 +103,9 @@ assert on-device behaviour from unit tests alone.
   one WAV per utterance (`audio.jsonl`), transcripts and companion tool calls as text, the companion's
   screen; its microphone only with its own switch. Off, nothing of this is kept and the bundle stays
   within 30 MB.
+  `DiagnosticExportParts` splits a bundle over 28 MB into numbered parts that each open alone (part 1
+  holds every text file), or makes one compact file under 28 MB: text, sent images, Gemini's voice,
+  screen video, microphone last. Uploads to the assistant are capped at about 30 MB.
 - `data/network/CellularNetworkManager.kt`: per-request cellular acquisition.
 - `data/security/AndroidKeystoreApiKeyStore.kt`: AES-GCM key storage.
 - `data/speech/BilingualTtsEngine.kt`: Arabic/English speech segmentation and the ordered, lossless
