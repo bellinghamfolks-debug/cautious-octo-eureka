@@ -1,0 +1,32 @@
+name: Publish VisionBridge 3.18.7 build 95 candidate
+on:
+  push:
+    branches: [codex/visionbridge-sight-companion]
+    paths: [.github/workflows/publish-visionbridge-3.18.7-build95.yml]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify and publish the signed APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api repos/${{ github.repository }}/actions/artifacts/16657589889/zip > candidate.zip
+          echo 'd5e236a7ce4ab2340274a6203098bc9ecb4f684eb7874fc090ded285d8a28c00  candidate.zip' | sha256sum --check -
+          unzip -q candidate.zip -d candidate
+          cat candidate/candidate-info.txt
+          grep -Fx 'commit=8262465' candidate/candidate-info.txt >/dev/null || grep -F 'commit=8262465' candidate/candidate-info.txt
+          grep -Fx 'signingCertificateSha256=5d3b5d7f4843534bfd537b9d4c0e3234e7a67cfb79ef1c8b4ae40c0c50369dfb' candidate/candidate-info.txt
+          grep -Fx 'stableSigningKey=yes' candidate/candidate-info.txt
+          mv candidate/VisionBridge-3.18.7-stable-signing-test26-arm64.apk VisionBridge-3.18.7-build95.apk
+          sha256sum VisionBridge-3.18.7-build95.apk
+          commit=$(sed -n 's/^commit=//p' candidate/candidate-info.txt)
+          gh release create v3.18.7-build95 VisionBridge-3.18.7-build95.apk --repo ${{ github.repository }} \
+            --target "$commit" --prerelease --latest=false \
+            --title 'VisionBridge 3.18.7 Build 95 — comprehensive diagnostics, split and compact export (test candidate)' \
+            --notes 'Signed ARM64 test candidate (stable key, installs over earlier builds). Build 95: comprehensive diagnostics (40 min: sent images, all Gemini voices and text in every mode, companion conversation, optional microphone); export split into parts under 28 MB or one compact file. Includes build 93: Build 95: one Gemini voice for reading, description and companion chosen in settings with real previews; speech rate now applies to the Gemini voice (pitch kept). Includes build 92: Companion: find with a guiding tone, finger guidance onto buttons, personal items/medicines/places registry (encrypted text), shopping/expiry, money counting, appearance help, place-aware behaviour, long press to silence or mute the microphone, voice choice. Includes build 90 fixes. Lint, unit tests, assemble and all emulator tests passed. Not yet verified on a physical phone.'
