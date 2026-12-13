@@ -170,7 +170,6 @@ internal class CompanionPreferences(private val prefs: android.content.SharedPre
         "directions" to setOf("left_right", "clock_face"),
         "memory" to setOf("session", "week"),
         "approach_alert" to setOf("off", "on"),
-        "voice" to CompanionProtocol.VOICES,
     )
 
     fun set(name: String, value: String): Boolean {
@@ -185,7 +184,5 @@ internal class CompanionPreferences(private val prefs: android.content.SharedPre
     fun remembersAcrossSessions() = prefs.getString("memory", null) == "week"
     /** The local approach tone: experimental, off unless switched on. */
     fun approachAlert() = prefs.getString("approach_alert", null) == "on"
-    /** The companion's voice, when the user chose one; the model's default otherwise. */
-    fun voice(): String? = prefs.getString("voice", null)
     fun clear() = prefs.edit().clear().apply()
 }

@@ -129,6 +129,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
     fun setSpeechRate(rate: Float) = viewModelScope.launch { container.settingsRepository.setSpeechRate(rate) }
 
+    fun setLiveVoice(voice: String) = viewModelScope.launch {
+        container.settingsRepository.setLiveVoice(voice)
+        val name = com.abdullah.visionbridge.data.gemini.LiveVoices.resolve(voice) ?: "الافتراضي"
+        message.value = "تم اختيار الصوت $name للقراءة والوصف والرفيق."
+    }
+
+    /** Plays the voice's sample at the current speech rate; the result is announced. */
+    fun previewVoice(voice: String) = viewModelScope.launch {
+        message.value = "جارٍ تحميل معاينة الصوت…"
+        val rate = container.settingsRepository.settings.first().speechRate
+        message.value = when (container.voicePreview.play(voice, rate)) {
+            com.abdullah.visionbridge.data.gemini.VoicePreview.Result.PLAYED -> null
+            com.abdullah.visionbridge.data.gemini.VoicePreview.Result.NO_KEY -> "أضف مفتاح Gemini أولًا لسماع المعاينة."
+            com.abdullah.visionbridge.data.gemini.VoicePreview.Result.FAILED -> "تعذّر تشغيل المعاينة. تحقق من الإنترنت وحاول مرة أخرى."
+        }
+    }
+
     fun markDiagnosticProblem(note: String) = viewModelScope.launch {
         runCatching {
             DiagnosticHub.markProblem(note)

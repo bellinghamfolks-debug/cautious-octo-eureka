@@ -27,6 +27,11 @@ interface LiveAudioOutput {
     fun interrupt(reason: String)
     fun stopSession(reason: String) = interrupt(reason)
     fun pendingMs(): Long
+    /**
+     * Plays the voice at [rate] times its speed without changing its pitch. The speech-rate setting
+     * used to reach only Android's own voice: Gemini's audio played at whatever pace the model chose.
+     */
+    fun setSpeed(rate: Float) {}
     /** Frames of a reading cue played so far, while the cue is still tracked; null when unknown. */
     fun playedFrames(cueId: String): Int? = null
 }
@@ -318,6 +323,30 @@ class LivePcmAudioPlayer : LiveAudioOutput {
 
     override fun currentEpoch(): Long = epoch.get()
 
+    @Volatile private var speed = 1f
+
+    override fun setSpeed(rate: Float) {
+        val wanted = rate.coerceIn(MIN_SPEED, MAX_SPEED)
+        if (kotlin.math.abs(wanted - speed) < 0.01f) return
+        speed = wanted
+        synchronized(trackLock) {
+            val track = audioTrack ?: return
+            // A low-latency track may refuse a time-stretch; it is then rebuilt for the next packet.
+            if (!applySpeed(track)) releaseTrackLocked("speed_changed")
+        }
+        DiagnosticHub.record("LIVE_AUDIO_SPEED", mapOf("speed" to wanted))
+    }
+
+    /** The speed the playing track actually runs at, as Android reports it; for tests and diagnostics. */
+    internal val appliedSpeed: Float? get() = synchronized(trackLock) {
+        audioTrack?.let { runCatching { it.playbackParams.speed }.getOrNull() }
+    }
+
+    private fun applySpeed(track: AudioTrack): Boolean = runCatching {
+        track.playbackParams = android.media.PlaybackParams().setSpeed(speed).setPitch(1f)
+        kotlin.math.abs(track.playbackParams.speed - speed) < 0.01f
+    }.getOrDefault(false)
+
     override fun playedFrames(cueId: String): Int? = synchronized(trackLock) {
         observeReadingsLocked()
         readings.firstOrNull { it.cue.id == cueId }?.samples?.played
@@ -347,6 +376,9 @@ class LivePcmAudioPlayer : LiveAudioOutput {
             audioTrack = it
             configuredSampleRateHz = rate
             if (reading) tuneReadingStart(it, rate)
+            if (speed != 1f && !applySpeed(it)) {
+                DiagnosticHub.record("LIVE_AUDIO_SPEED_REFUSED", mapOf("speed" to speed))
+            }
         }
         if (track.playState != AudioTrack.PLAYSTATE_PLAYING) track.play()
         return track
@@ -394,12 +426,16 @@ class LivePcmAudioPlayer : LiveAudioOutput {
             )
             .setBufferSizeInBytes(max(minimum * 2, FALLBACK_BUFFER_BYTES))
             .setTransferMode(AudioTrack.MODE_STREAM)
-            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+            // The low-latency path cannot time-stretch; a voice played faster or slower uses the
+            // ordinary one.
+            .setPerformanceMode(if (speed == 1f) AudioTrack.PERFORMANCE_MODE_LOW_LATENCY else AudioTrack.PERFORMANCE_MODE_NONE)
             .build()
     }
 
     companion object {
         const val DEFAULT_SAMPLE_RATE_HZ = 24_000
+        const val MIN_SPEED = 0.5f
+        const val MAX_SPEED = 2.0f
         private const val FALLBACK_BUFFER_BYTES = 9_600
         private const val MAX_CAPTURED_CUE_BYTES = 1_536_000
     }

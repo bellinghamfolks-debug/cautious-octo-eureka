@@ -291,6 +291,8 @@ class GeminiLiveTransport(
         runtime.liveStatus(streaming = false, exactText = false)
         val apiKey = keys.get()?.takeIf { it.isNotBlank() } ?: return
         val started = SystemClock.elapsedRealtimeNanos()
+        audioPlayer.setSpeed(settings.speechRate)
+        sessionVoice = LiveVoices.resolve(settings.liveVoice)
         val connected = ensureConnected(apiKey, settings.mode)
         DiagnosticHub.record(
             "LIVE_PRECONNECT_COMPLETED",
@@ -365,6 +367,8 @@ class GeminiLiveTransport(
         val apiKey = keys.get()?.takeIf { it.isNotBlank() } ?: return@withLock false
 
         return@withLock coroutineScope {
+            audioPlayer.setSpeed(settings.speechRate)
+            sessionVoice = LiveVoices.resolve(settings.liveVoice)
             val connection = async(Dispatchers.IO) { ensureConnected(apiKey, settings.mode) }
             val encodedTask = async(Dispatchers.Default) { encoder.encode(bitmap, settings) }
             val sceneText = if (settings.mode == AnalysisMode.SCENE_DESCRIPTION) sceneTextFor(bitmap, expectedGeneration) else null
@@ -1681,9 +1685,12 @@ class GeminiLiveTransport(
             .put("mediaResolution", MEDIA_RESOLUTION)
             .put("temperature", 0)
             .put("maxOutputTokens", MAX_OUTPUT_TOKENS)
-        if (mode != AnalysisMode.TEXT_READING && model !in languageUnsupported) {
-            generationConfig.put("speechConfig", JSONObject().put("languageCode", SPOKEN_LANGUAGE))
+        val speech = JSONObject()
+        if (mode != AnalysisMode.TEXT_READING && model !in languageUnsupported) speech.put("languageCode", SPOKEN_LANGUAGE)
+        sessionVoice?.let { voice ->
+            speech.put("voiceConfig", JSONObject().put("prebuiltVoiceConfig", JSONObject().put("voiceName", voice)))
         }
+        if (speech.length() > 0) generationConfig.put("speechConfig", speech)
         val reading = LiveTurnPolicy.declaresReadingTool(mode)
         val setup = JSONObject()
             .put("model", "models/$model")
@@ -1717,7 +1724,14 @@ class GeminiLiveTransport(
     }
 
     /** Everything fixed at the handshake: a change to any of it is a new socket. */
-    private fun socketProfile(model: String, mode: AnalysisMode): String = "$model/${mode.name}"
+    private fun socketProfile(model: String, mode: AnalysisMode): String = "$model/${mode.name}/${sessionVoice.orEmpty()}"
+
+    /**
+     * The voice the next session is set up with: the one chosen in settings for reading, describing
+     * and the companion alike. It is part of [socketProfile], so choosing another voice opens a new
+     * session rather than leaving the old voice in place.
+     */
+    @Volatile private var sessionVoice: String? = null
 
     // endregion
 

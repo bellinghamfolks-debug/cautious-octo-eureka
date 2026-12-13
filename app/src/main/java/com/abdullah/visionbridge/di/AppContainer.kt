@@ -52,6 +52,9 @@ class AppContainer(context: Context) {
     suspend fun exactLines(image: android.graphics.Bitmap): List<String> =
         TextGroundingGate.liveReading(readOptical(image)).lines().map(String::trim).filter(String::isNotEmpty)
 
+    /** Plays a short sample of a Gemini voice for the settings screen. */
+    val voicePreview by lazy { com.abdullah.visionbridge.data.gemini.VoicePreview(apiKeyStore) }
+
     val liveTransport by lazy {
         GeminiLiveTransport(
             runtime, apiKeyStore, liveAudio,

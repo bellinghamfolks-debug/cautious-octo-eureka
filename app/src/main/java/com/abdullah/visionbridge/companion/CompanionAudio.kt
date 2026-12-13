@@ -19,6 +19,8 @@ internal interface DuplexAudio {
     fun interrupt()
     fun offer(bytes: ByteArray): Boolean
     fun close()
+    /** The speech-rate setting, applied to the companion's voice without changing its pitch. */
+    fun setSpeed(rate: Float) {}
 }
 
 /** A session owns the communication route, recorder, playback queue and echo canceller together. */
@@ -90,6 +92,21 @@ internal class CompanionAudio(
         }
     }
 
+    @Volatile private var speed = 1f
+
+    override fun setSpeed(rate: Float) {
+        speed = rate.coerceIn(0.5f, 2f)
+        player?.let(::applySpeed)
+    }
+
+    private fun applySpeed(track: AudioTrack) {
+        val applied = runCatching {
+            track.playbackParams = PlaybackParams().setSpeed(speed).setPitch(1f)
+            track.playbackParams.speed
+        }.getOrNull()
+        DiagnosticHub.record("COMPANION_AUDIO_SPEED", mapOf("requested" to speed, "applied" to applied))
+    }
+
     @Synchronized override fun start() {
         check(ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
         previousMode = manager.mode
@@ -117,6 +134,7 @@ internal class CompanionAudio(
             .setTransferMode(AudioTrack.MODE_STREAM).build()
         player = track
         check(track.state == AudioTrack.STATE_INITIALIZED)
+        applySpeed(track)
         track.play()
         record.startRecording()
         check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING)

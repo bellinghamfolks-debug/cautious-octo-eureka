@@ -64,6 +64,8 @@ fun VerifiedSettingsScreen(
     onInterruptSpeechChange: (Boolean) -> Unit,
     onSceneDescriptionStyleChange: (SceneDescriptionStyle) -> Unit,
     onSpeechRateChange: (Float) -> Unit,
+    onLiveVoiceChange: (String) -> Unit,
+    onPreviewVoice: (String) -> Unit,
     onUseLocalOcrChange: (Boolean) -> Unit,
     onDescribeAlongsideTextChange: (Boolean) -> Unit,
     onViewportModeChange: (ViewportMode) -> Unit,
@@ -310,6 +312,13 @@ fun VerifiedSettingsScreen(
                     },
                 )
 
+                Text(
+                    "تنطبق السرعة على صوت Gemini في القراءة والوصف والرفيق، وعلى صوت أندرويد في القراءة المحلية، من دون تغيير طبقة الصوت.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+
+                LiveVoiceSection(state.settings.liveVoice, onLiveVoiceChange, onPreviewVoice)
+
                 FloatingModeButtonSection(onOpenAccessibilityShortcutSettings)
 
                 UnrestrictedRunningSection()
@@ -359,3 +368,35 @@ fun VerifiedSettingsScreen(
         }
     }
 }
+
+/**
+ * One Gemini voice for reading, describing and the companion, each with a real sample. Selecting and
+ * listening are separate, large buttons, so TalkBack users can hear a voice before choosing it.
+ */
+@Composable
+private fun LiveVoiceSection(current: String, onChoose: (String) -> Unit, onPreview: (String) -> Unit) {
+    SectionTitle("صوت Gemini: القراءة والوصف والرفيق")
+    Text(
+        "صوت واحد لكل الأوضاع. «استمع» يُسمعك جملة قصيرة بالصوت نفسه وبالسرعة المختارة أعلاه؛ تحتاج اتصالًا بالإنترنت.",
+        style = MaterialTheme.typography.bodyMedium,
+    )
+    val options = listOf(com.abdullah.visionbridge.data.gemini.LiveVoices.DEFAULT to ("الافتراضي" to "صوت Gemini المعتاد")) +
+        com.abdullah.visionbridge.data.gemini.LiveVoices.all.map { it.name to (it.label to it.character) }
+    options.forEach { (name, text) ->
+        val (label, character) = text
+        val selected = current == name
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                onClick = { onChoose(name) },
+                modifier = Modifier.weight(1f).height(64.dp).semantics {
+                    contentDescription = "$label، $character. ${if (selected) "مختار" else "اضغط لاختياره"}"
+                },
+            ) { Text(if (selected) "✓ $label · $character" else "$label · $character") }
+            Button(
+                onClick = { onPreview(name) },
+                modifier = Modifier.height(64.dp).semantics { contentDescription = "استمع إلى صوت $label" },
+            ) { Text("استمع") }
+        }
+    }
+}
+

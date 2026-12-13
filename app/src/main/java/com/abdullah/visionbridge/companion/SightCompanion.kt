@@ -28,6 +28,11 @@ internal class SightCompanion(
     audioFactory: (Context, (ByteArray) -> Unit, () -> Unit) -> DuplexAudio = ::CompanionAudio,
     /** The device's exact reader, for read_text_exactly. */
     private val readText: (suspend (Bitmap) -> List<String>)? = null,
+    /** The one voice chosen for every mode, and the speech rate, from the app's settings. */
+    private val voice: () -> String? = { null },
+    private val speechRate: () -> Float = { 1f },
+    /** Saves a voice the user asked for by name, so every mode uses it from now on. */
+    private val chooseVoice: (String) -> Unit = {},
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
@@ -99,6 +104,7 @@ internal class SightCompanion(
                 synchronized(this@SightCompanion) {
                     if (closed) return@launch
                     audio.start()
+                    audio.setSpeed(speechRate())
                     DiagnosticHub.record("COMPANION_AUDIO_READY")
                     restoreSightings()
                     memoryWindowAt = now()
@@ -290,7 +296,7 @@ internal class SightCompanion(
             if (socket === webSocket) {
                 if (now()-resumeTime >= 15*60_000L) resume = null
                 webSocket.send(CompanionProtocol.setup(model, resume, prefs.summary(), prefs.pauseMs(),
-                    registry = registry.summary(), today = java.time.LocalDate.now().toString(), voice = prefs.voice()))
+                    registry = registry.summary(), today = java.time.LocalDate.now().toString(), voice = voice()))
             }
             Unit
         }
@@ -357,6 +363,11 @@ internal class SightCompanion(
                     (focusToken != null || discardAudio || departure.searching) && name == "note_observation" -> false
                     recalled != null -> true
                     forgetting -> { prefs.clear(); storedSightings.clear(); registry.clear(); true }
+                    name == "preference" && args.optString("name") == "voice" -> {
+                        val chosen = com.abdullah.visionbridge.data.gemini.LiveVoices.resolve(args.optString("value"))
+                        if (chosen != null) chooseVoice(chosen)
+                        chosen != null
+                    }
                     name == "preference" -> prefs.set(args.optString("name"), args.optString("value")).also { set ->
                         if (set && args.optString("name") == "memory") restoreSightings(fromSwitch = true)
                     }

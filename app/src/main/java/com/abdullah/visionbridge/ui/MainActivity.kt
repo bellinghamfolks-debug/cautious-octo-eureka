@@ -107,6 +107,8 @@ class MainActivity : ComponentActivity() {
                         onInterruptSpeechChange = viewModel::setInterruptSpeechOnVisualChange,
                         onSceneDescriptionStyleChange = viewModel::setSceneDescriptionStyle,
                         onSpeechRateChange = viewModel::setSpeechRate,
+                        onLiveVoiceChange = viewModel::setLiveVoice,
+                        onPreviewVoice = viewModel::previewVoice,
                         onUseLocalOcrChange = viewModel::setUseLocalOcr,
                         onDescribeAlongsideTextChange = viewModel::setDescribeAlongsideText,
                         onViewportModeChange = viewModel::setViewportMode,

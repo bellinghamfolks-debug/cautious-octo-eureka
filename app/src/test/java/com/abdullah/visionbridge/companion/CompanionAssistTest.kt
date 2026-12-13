@@ -93,3 +93,13 @@ class CompanionSetupTest {
         assertFalse(setup.getJSONObject("generationConfig").has("speechConfig"))
     }
 }
+
+class LiveVoicesTest {
+    @Test fun onlyKnownVoicesAreRequested() {
+        assertEquals("Kore", com.abdullah.visionbridge.data.gemini.LiveVoices.resolve(" Kore "))
+        assertEquals(null, com.abdullah.visionbridge.data.gemini.LiveVoices.resolve("Robot"))
+        assertEquals(null, com.abdullah.visionbridge.data.gemini.LiveVoices.resolve(""))
+        assertEquals(8, com.abdullah.visionbridge.data.gemini.LiveVoices.all.size)
+        assertTrue(com.abdullah.visionbridge.data.gemini.LiveVoices.sample("Leda").contains("Leda"))
+    }
+}

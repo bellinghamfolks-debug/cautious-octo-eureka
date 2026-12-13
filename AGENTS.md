@@ -94,6 +94,10 @@ assert on-device behaviour from unit tests alone.
   items, medicines and places the user dictates, as text only, sealed under Keystore, and is given to
   the model at setup. A long press on the mode button silences (`LiveTransport.silence`) or, in the
   companion, closes and reopens the microphone.
+- One Gemini voice (`AppSettings.liveVoice`, `LiveVoices`) serves reading, describing and the
+  companion; it is part of the transport's socket profile, so a new choice opens a new session.
+  `VoicePreview` plays each voice's real sample in settings. The speech-rate setting reaches Gemini's
+  voice through `AudioTrack` playback params (pitch kept); before build 93 it reached only Android TTS.
 - `data/network/CellularNetworkManager.kt`: per-request cellular acquisition.
 - `data/security/AndroidKeystoreApiKeyStore.kt`: AES-GCM key storage.
 - `data/speech/BilingualTtsEngine.kt`: Arabic/English speech segmentation and the ordered, lossless

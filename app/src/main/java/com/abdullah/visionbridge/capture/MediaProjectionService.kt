@@ -575,7 +575,11 @@ class MediaProjectionService : Service() {
                     }
                 }
             }
-        }, readText = { image -> container.exactLines(image) }, terminal = { reason ->
+        }, readText = { image -> container.exactLines(image) },
+            voice = { com.abdullah.visionbridge.data.gemini.LiveVoices.resolve(activeSettings.liveVoice) },
+            speechRate = { activeSettings.speechRate },
+            chooseVoice = { chosen -> serviceScope.launch { container.settingsRepository.setLiveVoice(chosen) } },
+            terminal = { reason ->
             Handler(mainLooper).post {
                 if (companionSession === session) {
                     releaseProjection(true, "companion_unavailable")

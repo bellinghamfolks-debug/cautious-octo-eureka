@@ -42,6 +42,8 @@ data class AppSettings(
     /** Store the actual frame behind a failure in the diagnostic bundle. */
     val captureFailureEvidence: Boolean = false,
     val speechRate: Float = 1.0f,
+    /** The one Gemini voice for reading, describing and the companion; "" is the model's default. */
+    val liveVoice: String = "",
 ) {
     companion object {
         const val CURRENT_FRAME_MODEL = "gemini-3.6-flash"

@@ -57,6 +57,8 @@ class LiveVoiceSessionTest {
         override fun finishReading(packetEpoch: Long, cueId: String, generatedFully: Boolean) {
             if (packetEpoch == epoch) active.remove(cueId)?.finished?.invoke(generatedFully)
         }
+        var playbackSpeed = 1f
+        override fun setSpeed(rate: Float) { playbackSpeed = rate }
         /** Everything queued counts as heard, as on a device that keeps up. */
         override fun playedFrames(cueId: String): Int? = frames[cueId]
     }
@@ -134,7 +136,8 @@ class LiveVoiceSessionTest {
         val audio = Output()
         val notice = CompletableDeferred<String>()
         val s = session(audio) { notice.complete(it) }
-        val settings = AppSettings(mode = AnalysisMode.TEXT_READING, describeAlongsideText = false)
+        val settings = AppSettings(mode = AnalysisMode.TEXT_READING, describeAlongsideText = false,
+            liveVoice = "Kore", speechRate = 1.4f)
         val frame = Bitmap.createBitmap(320, 260, Bitmap.Config.ARGB_8888).apply { eraseColor(0xff768584.toInt()) }
         val crop = checkNotNull(SharedCameraViewport().select(frame, settings)).crop(frame)
         try {
@@ -142,6 +145,10 @@ class LiveVoiceSessionTest {
             val setup = wire.sent.first().getJSONObject("setup")
             assertTrue(setup.has("tools"))
             assertTrue(setup.toString().contains("reading voice"))
+            // The one voice chosen in settings, and the speech rate, reach this session.
+            assertEquals("Kore", setup.getJSONObject("generationConfig").getJSONObject("speechConfig")
+                .getJSONObject("voiceConfig").getJSONObject("prebuiltVoiceConfig").getString("voiceName"))
+            assertEquals(1.4f, audio.playbackSpeed, 0.001f)
 
             s.submit(crop, settings)
             val parts = wire.turns().last().getJSONObject("clientContent").getJSONArray("turns")

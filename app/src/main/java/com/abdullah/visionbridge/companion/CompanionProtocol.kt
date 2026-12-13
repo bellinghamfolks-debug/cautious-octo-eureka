@@ -79,8 +79,8 @@ mention entrances, counters and shop names when useful; in a restaurant read the
 what they ordered; in a mosque speak softly and briefly.
 """
 
-    /** The prebuilt voices a user may choose by saying so; see [CompanionPreferences]. */
-    val VOICES = setOf("Puck", "Charon", "Kore", "Fenrir", "Aoede", "Leda", "Orus", "Zephyr")
+    /** The prebuilt voices; one choice, in settings or by asking, serves every mode. */
+    val VOICES = com.abdullah.visionbridge.data.gemini.LiveVoices.names
 
     fun setup(
         model: String, handle: String?, preferences: String, patienceMs: Int,

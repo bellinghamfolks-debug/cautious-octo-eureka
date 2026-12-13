@@ -20,4 +20,5 @@ interface SettingsRepository {
     /** Store the frame behind a failure in the diagnostic bundle. Off by default; see AppSettings. */
     suspend fun setCaptureFailureEvidence(enabled: Boolean)
     suspend fun setSpeechRate(rate: Float)
+    suspend fun setLiveVoice(voice: String)
 }
