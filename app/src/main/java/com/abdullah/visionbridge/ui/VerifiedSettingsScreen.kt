@@ -72,6 +72,10 @@ fun VerifiedSettingsScreen(
     onCaptureFailureEvidenceChange: (Boolean) -> Unit,
     readingAudioEvidence: Boolean,
     onReadingAudioEvidenceChange: (Boolean) -> Unit,
+    comprehensiveDiagnostics: Boolean,
+    onComprehensiveDiagnosticsChange: (Boolean) -> Unit,
+    comprehensiveMicrophone: Boolean,
+    onComprehensiveMicrophoneChange: (Boolean) -> Unit,
     onDiscardReadingAudio: () -> Unit,
     onDiscardEvidenceFrames: () -> Unit,
     onOpenAccessibilityShortcutSettings: () -> Unit,
@@ -348,6 +352,23 @@ fun VerifiedSettingsScreen(
                 ) {
                     Icon(Icons.Default.Delete, contentDescription = null)
                     Text(" حذف اللقطات المحفوظة")
+                }
+                AccessibleSwitchRow(
+                    title = "التشخيص الشامل للتجارب",
+                    description = "لمدة 40 دقيقة: كل صورة أُرسلت إلى Gemini كما هي، وكل ما قاله Gemini بصوته " +
+                        "ونصه في القراءة والوصف والرفيق، وكلامك مع الرفيق نصًا، وشاشة الرفيق. قد يبلغ الملف " +
+                        "مئات الميجابايت. يبقى مفعّلًا حتى تطفئه، ويُحذف تلقائيًا بعد 14 يومًا.",
+                    checked = comprehensiveDiagnostics,
+                    onCheckedChange = onComprehensiveDiagnosticsChange,
+                )
+                if (comprehensiveDiagnostics) {
+                    AccessibleSwitchRow(
+                        title = "تسجيل الميكروفون في الرفيق",
+                        description = "يسجّل صوتك وصوت من حولك أثناء الرفيق، ضمن التشخيص الشامل فقط. " +
+                            "فعّله فقط عندما تحتاج أن أسمع ما قلته بالضبط، وأطفئه بعد التجربة.",
+                        checked = comprehensiveMicrophone,
+                        onCheckedChange = onComprehensiveMicrophoneChange,
+                    )
                 }
                 AccessibleSwitchRow(
                     title = "حفظ صوت القراءة للتشخيص",

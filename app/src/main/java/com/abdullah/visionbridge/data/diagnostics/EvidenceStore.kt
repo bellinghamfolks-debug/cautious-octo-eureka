@@ -162,6 +162,108 @@ class EvidenceStore(val directory: File) {
         }
     }
 
+    // region comprehensive capture
+
+    /** One utterance (or up to a minute of continuous sound) being written to a WAV file. */
+    private class AudioStream(
+        val channel: String, val sessionId: String, val file: File, val part: File,
+        val out: java.io.RandomAccessFile, val rate: Int, val startedEpochMs: Long, val startedElapsedMs: Long,
+        val fields: Map<String, Any?>,
+    ) {
+        var frames = 0L
+        var lastAppendElapsedMs = startedElapsedMs
+    }
+
+    private val audioStreams = mutableMapOf<String, AudioStream>()
+    private val audioNumbers = mutableMapOf<String, Int>()
+    private var sentImageNumber = 0
+
+    /**
+     * Appends sound to [channel]'s current file. A pause longer than [AUDIO_GAP_MS], a minute of
+     * continuous sound, a new rate or a new session closes the file and starts the next, so every
+     * file is one utterance with its own start time in `audio.jsonl`.
+     */
+    fun appendAudio(channel: String, pcm: ByteArray, rate: Int, epochMs: Long, elapsedMs: Long,
+                    fields: Map<String, Any?>): Boolean = synchronized(lock) {
+        if (!DiagnosticProfile.comprehensive || pcm.size < 2 || rate !in 8_000..96_000) return false
+        if (playbackBytes + pcm.size > PLAYBACK_BYTE_CAP) return false
+        if (!CHANNEL.matches(channel)) return false
+        var stream = audioStreams[channel]
+        if (stream != null && (stream.sessionId != currentSessionId || stream.rate != rate ||
+                elapsedMs - stream.lastAppendElapsedMs > AUDIO_GAP_MS || stream.frames >= rate * AUDIO_FILE_SECONDS)) {
+            closeAudio(stream)
+            stream = null
+        }
+        if (stream == null) stream = openAudio(channel, rate, epochMs, elapsedMs, fields) ?: return false
+        val bytes = pcm.size - pcm.size % 2
+        stream.out.write(pcm, 0, bytes)
+        stream.frames += bytes / 2
+        stream.lastAppendElapsedMs = elapsedMs
+        playbackBytes += bytes
+        true
+    }
+
+    private fun openAudio(channel: String, rate: Int, epochMs: Long, elapsedMs: Long, fields: Map<String, Any?>): AudioStream? {
+        val folder = File(directory, currentSessionId.replace(UNSAFE, "_"))
+        if (!folder.isDirectory && !folder.mkdirs()) return null
+        val key = "$currentSessionId/$channel"
+        val number = (audioNumbers[key] ?: 0) + 1
+        audioNumbers[key] = number
+        val file = File(folder, "audio-$channel-${"%04d".format(number)}.wav")
+        val part = File(folder, "${file.name}.part")
+        val out = runCatching { java.io.RandomAccessFile(part, "rw").apply { setLength(0); write(ByteArray(PlaybackWav.HEADER_BYTES)) } }
+            .getOrNull() ?: return null
+        playbackBytes += PlaybackWav.HEADER_BYTES
+        return AudioStream(channel, currentSessionId, file, part, out, rate, epochMs, elapsedMs, fields)
+            .also { audioStreams[channel] = it }
+    }
+
+    private fun closeAudio(stream: AudioStream) {
+        audioStreams.remove(stream.channel)
+        runCatching {
+            val bytes = stream.frames * 2
+            val header = java.nio.ByteBuffer.allocate(PlaybackWav.HEADER_BYTES).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            header.put("RIFF".toByteArray(Charsets.US_ASCII)).putInt((36 + bytes).toInt())
+            header.put("WAVEfmt ".toByteArray(Charsets.US_ASCII))
+            header.putInt(16).putShort(1).putShort(1).putInt(stream.rate).putInt(stream.rate * 2).putShort(2).putShort(16)
+            header.put("data".toByteArray(Charsets.US_ASCII)).putInt(bytes.toInt())
+            stream.out.seek(0)
+            stream.out.write(header.array())
+            stream.out.close()
+            if (stream.frames > 0 && stream.part.renameTo(stream.file)) {
+                appendLine(File(stream.file.parentFile, AUDIO_INDEX), JSONObject(stream.fields + mapOf(
+                    "file" to stream.file.relativeTo(directory).invariantSeparatorsPath,
+                    "channel" to stream.channel, "sampleRateHz" to stream.rate,
+                    "startEpochMs" to stream.startedEpochMs, "startElapsedMs" to stream.startedElapsedMs,
+                    "durationMs" to stream.frames * 1000 / stream.rate)).toString())
+            } else stream.part.delete()
+        }
+    }
+
+    /** Closes every open audio file, so what was recorded is playable and indexed. */
+    fun closeAudioStreams() = synchronized(lock) { audioStreams.values.toList().forEach(::closeAudio) }
+
+    /**
+     * Keeps the exact JPEG a mode sent to Gemini — the bytes themselves, not a re-encoded copy —
+     * so a bundle shows precisely what the model was given.
+     */
+    fun saveSentImage(jpeg: ByteArray, mode: String, epochMs: Long, fields: Map<String, Any?>): String? = synchronized(lock) {
+        if (!DiagnosticProfile.comprehensive || jpeg.isEmpty()) return null
+        if (!EvidenceVideoPlan.hasRoom(bytes.get() + jpeg.size)) return null
+        val folder = File(directory, currentSessionId.replace(UNSAFE, "_"))
+        if (!folder.isDirectory && !folder.mkdirs()) return null
+        val safeMode = mode.lowercase().replace(UNSAFE, "_").take(24)
+        val file = File(folder, "sent-${"%05d".format(++sentImageNumber)}-$safeMode.jpg")
+        runCatching { file.writeBytes(jpeg) }.getOrNull() ?: return null
+        bytes.addAndGet(jpeg.size.toLong())
+        val path = file.relativeTo(directory).invariantSeparatorsPath
+        appendLine(File(folder, SENT_INDEX), JSONObject(fields + mapOf("file" to path, "mode" to mode,
+            "epochMs" to epochMs, "bytes" to jpeg.size)).toString())
+        path
+    }
+
+    // endregion
+
     fun clearPlayback() = synchronized(lock) {
         // Keep the current choice but invalidate the permits already handed to the player.
         playbackConsent.addAndGet(2)
@@ -545,9 +647,15 @@ class EvidenceStore(val directory: File) {
 
         /** Per-session list of finished segments, with the encoder's own frame count. */
         const val SEGMENTS_FILE = "segments.jsonl"
+        const val AUDIO_INDEX = "audio.jsonl"
+        const val SENT_INDEX = "sent.jsonl"
+        /** A silence longer than this ends an audio file; the next sound starts a new one. */
+        private const val AUDIO_GAP_MS = 1_500L
+        private const val AUDIO_FILE_SECONDS = 60
+        private val CHANNEL = Regex("[a-z0-9-]{1,32}")
 
         /** A ceiling on the index, far above what ten minutes produce; the byte cap binds first. */
-        private const val MAX_FRAMES = 8_000
+        private val MAX_FRAMES: Int get() = DiagnosticProfile.maxFrames
         private const val BITRATE_UPDATE_MS = 5_000L
         private const val ACTIVE_FRACTION = 0.6
         private const val MAX_ENCODER_FAILURES = 3
@@ -555,6 +663,6 @@ class EvidenceStore(val directory: File) {
         private const val JPEG_FALLBACK_QUALITY = 35
         private val UNSAFE = Regex("[^A-Za-z0-9_-]")
         private val PLAYBACK_ID = Regex("[a-f0-9-]{36}")
-        internal const val PLAYBACK_BYTE_CAP = 4_000_000L
+        internal val PLAYBACK_BYTE_CAP: Long get() = DiagnosticProfile.audioByteCap
     }
 }

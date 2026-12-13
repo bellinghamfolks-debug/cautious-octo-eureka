@@ -115,6 +115,10 @@ class MainActivity : ComponentActivity() {
                         onCaptureFailureEvidenceChange = viewModel::setCaptureFailureEvidence,
                         readingAudioEvidence = DiagnosticHub.readingAudioEvidence.collectAsStateWithLifecycle().value,
                         onReadingAudioEvidenceChange = DiagnosticHub::setReadingAudioEvidence,
+                        comprehensiveDiagnostics = DiagnosticHub.comprehensive.collectAsStateWithLifecycle().value,
+                        onComprehensiveDiagnosticsChange = { DiagnosticHub.setComprehensive(it) },
+                        comprehensiveMicrophone = DiagnosticHub.comprehensiveMicrophone.collectAsStateWithLifecycle().value,
+                        onComprehensiveMicrophoneChange = { DiagnosticHub.setComprehensive(true, microphone = it) },
                         onDiscardReadingAudio = viewModel::discardReadingAudio,
                         onDiscardEvidenceFrames = viewModel::discardEvidenceFrames,
                         onOpenAccessibilityShortcutSettings = {

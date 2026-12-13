@@ -181,6 +181,8 @@ internal class SightCompanion(
             }
             if (open.queueSize() > 64_000L) return
             if (!open.send(packet)) { networkLost(open, cause = "video_send_failed"); return }
+            DiagnosticHub.sentImage(encoded.bytes, "COMPANION", mapOf("model" to model, "observe" to observe,
+                "width" to encoded.width, "height" to encoded.height))
             if (focusUpdate) focusSentAt = now()
             if (observe) lastProbe = now()
             sentFrame = captured
@@ -232,6 +234,7 @@ internal class SightCompanion(
 
     @Synchronized private fun microphone(bytes: ByteArray) {
         if (closed || microphoneMuted) return
+        DiagnosticHub.audio(DiagnosticHub.MICROPHONE_CHANNEL, bytes, 16_000)
         val at = now()
         if (pendingSpeech.append(bytes, at, prefs.pauseMs())) voiceAt = at
         val open = socket ?: return
@@ -340,6 +343,8 @@ internal class SightCompanion(
                 val call = calls.optJSONObject(i) ?: continue
                 val args = call.optJSONObject("args") ?: JSONObject()
                 val name = call.optString("name")
+                DiagnosticHub.record("COMPANION_TOOL_CALL", mapOf("name" to name,
+                    "args" to DiagnosticHub.text(args.toString())))
                 val forgetting = name == "preference" && args.optString("name") == "forget" && args.optString("value") == "all"
                 val recalled = if (name == "recall_observations") {
                     memory.recall(args.optString("query"), args.optString("place"), now()).also {
@@ -410,6 +415,7 @@ internal class SightCompanion(
                     outputReported = true
                     DiagnosticHub.record("COMPANION_MODEL_AUDIO_RECEIVED", mapOf("packetBytes" to bytes.size))
                 }
+                DiagnosticHub.audio("companion-voice", bytes, 24_000, mapOf("model" to model))
                 if (!audio.offer(bytes)) {
                     DiagnosticHub.record("COMPANION_AUDIO_REJECTED", mapOf("reason" to "output_queue_unavailable"))
                     audio.interrupt()
@@ -535,6 +541,10 @@ internal class SightCompanion(
     }
 
     private fun rememberTurn() {
+        if (inputText.isNotBlank() || outputText.isNotBlank()) DiagnosticHub.record("COMPANION_TURN_TEXT", mapOf(
+            "userSaid" to DiagnosticHub.text(inputText.toString().trim()),
+            "companionSaid" to DiagnosticHub.text(outputText.toString().trim()),
+            "userCharacters" to inputText.length, "companionCharacters" to outputText.length))
         memory.remember("User said", inputText.toString(), now())
         if (!discardAudio) memory.remember("Previous reply", outputText.toString(), now())
         inputText.clear(); outputText.clear()

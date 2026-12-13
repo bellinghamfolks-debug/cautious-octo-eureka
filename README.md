@@ -30,7 +30,10 @@ Once eSight controls identify the source, loss of that window suspends visual in
 a projection. A video connection cannot establish safe footing, traffic clearance or appliance safety.
 
 Gemini receives microphone audio and cropped video. Companion mode writes no recordings, frames or transcripts
-to the app's diagnostic archive. Up to 24 short session notes expire after 15 minutes and are cleared on stop.
+to the app's diagnostic archive — unless the user switches on **التشخيص الشامل** (comprehensive diagnostics) in
+settings for a field test: then, for forty minutes, every image sent to Gemini in every mode, every word Gemini
+said (audio and text), the companion's conversation as text and its screen are kept, and the companion's
+microphone only with a second, separate switch. The bundle can reach hundreds of MB; it expires after 14 days. Up to 24 short session notes expire after 15 minutes and are cleared on stop.
 Only explicitly requested language, useful visual cues, level of detail, pause length, direction and voice
 preferences persist on the device, together with the items, medicines and places the user asked it to
 remember — as dictated text, never images, sealed under an Android Keystore key.

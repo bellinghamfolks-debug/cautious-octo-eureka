@@ -98,6 +98,11 @@ assert on-device behaviour from unit tests alone.
   companion; it is part of the transport's socket profile, so a new choice opens a new session.
   `VoicePreview` plays each voice's real sample in settings. The speech-rate setting reaches Gemini's
   voice through `AudioTrack` playback params (pitch kept); before build 93 it reached only Android TTS.
+- `data/diagnostics/DiagnosticProfile.kt`: the comprehensive profile, switched on by the user for a field
+  test — 40 minutes, every sent JPEG byte for byte (`sent.jsonl`), every model voice in every mode as
+  one WAV per utterance (`audio.jsonl`), transcripts and companion tool calls as text, the companion's
+  screen; its microphone only with its own switch. Off, nothing of this is kept and the bundle stays
+  within 30 MB.
 - `data/network/CellularNetworkManager.kt`: per-request cellular acquisition.
 - `data/security/AndroidKeystoreApiKeyStore.kt`: AES-GCM key storage.
 - `data/speech/BilingualTtsEngine.kt`: Arabic/English speech segmentation and the ordered, lossless

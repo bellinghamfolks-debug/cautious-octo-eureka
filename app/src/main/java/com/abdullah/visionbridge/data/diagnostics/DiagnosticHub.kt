@@ -40,7 +40,7 @@ object DiagnosticHub {
     // supplemental and deliberately sparse so they cannot consume the timeline budget.
     private const val DENSE_SELECTED_EVIDENCE_INTERVAL_MS = 5_000L
     private const val TIMELINE_EVIDENCE_INTERVAL_MS = 1_000L
-    private const val TIMELINE_EVIDENCE_WINDOW_MS = 10L * 60L * 1_000L
+    private val TIMELINE_EVIDENCE_WINDOW_MS: Long get() = DiagnosticProfile.windowMs
 
     /**
      * Ten seconds. Frequent enough that a stall of any consequence is bracketed by two beats, rare
@@ -78,6 +78,11 @@ object DiagnosticHub {
             val playedFrames: Int, val rate: Int, val fields: Map<String, Any?>,
         ) : Command
         data class ClearReadingPlayback(val completion: CompletableDeferred<Unit>) : Command
+        data class AppendAudio(val channel: String, val pcm: ByteArray, val rate: Int, val epochMs: Long,
+                               val elapsedMs: Long, val fields: Map<String, Any?>) : Command
+        data class SaveSentImage(val jpeg: ByteArray, val mode: String, val epochMs: Long,
+                                 val fields: Map<String, Any?>) : Command
+        data object CloseAudio : Command
     }
 
     private val commands = Channel<Command>(Channel.UNLIMITED)
@@ -202,8 +207,10 @@ object DiagnosticHub {
      * nothing is captured unless the user switched it on, the count is declared in the manifest and
      * in the archive name, and [discardEvidence] deletes on demand.
      */
-    fun setEvidenceCapture(enabled: Boolean) {
+    fun setEvidenceCapture(requested: Boolean) {
         val store = evidence ?: return
+        // The comprehensive profile keeps screen evidence on whatever the per-mode switch says.
+        val enabled = requested || DiagnosticProfile.comprehensive
         if (store.enabled == enabled) return
         store.enabled = enabled
         if (!enabled) evidenceTasks.trySend(EvidenceTask.Finish)
@@ -237,6 +244,65 @@ object DiagnosticHub {
 
     /** How many failure frames are currently held, for anything that has to say so out loud. */
     fun evidenceFrameCount(): Int = evidence?.frameCount() ?: 0
+
+    // region comprehensive diagnostics
+
+    private val comprehensiveState = MutableStateFlow(false)
+    private val microphoneState = MutableStateFlow(false)
+    val comprehensive = comprehensiveState.asStateFlow()
+    val comprehensiveMicrophone = microphoneState.asStateFlow()
+    @Volatile private var profileStore: android.content.SharedPreferences? = null
+
+    /** Restores the user's choice; called once at start-up. */
+    fun restoreProfile(context: android.content.Context) {
+        val prefs = context.getSharedPreferences("diagnostic_profile", android.content.Context.MODE_PRIVATE)
+        profileStore = prefs
+        applyProfile(prefs.getBoolean("comprehensive", false), prefs.getBoolean("microphone", false), persist = false)
+    }
+
+    /**
+     * Switches the comprehensive profile (see [DiagnosticProfile]). It turns on screen and audio
+     * evidence with it; the microphone needs [microphone] as well, and only applies with it on.
+     */
+    fun setComprehensive(enabled: Boolean, microphone: Boolean = microphoneState.value) =
+        applyProfile(enabled, microphone, persist = true)
+
+    private fun applyProfile(enabled: Boolean, microphone: Boolean, persist: Boolean) {
+        DiagnosticProfile.comprehensive = enabled
+        DiagnosticProfile.microphone = enabled && microphone
+        comprehensiveState.value = enabled
+        microphoneState.value = enabled && microphone
+        if (persist) profileStore?.edit()?.putBoolean("comprehensive", enabled)
+            ?.putBoolean("microphone", enabled && microphone)?.apply()
+        evidence?.let { store ->
+            if (enabled) { store.enabled = true; store.setPlaybackCapture(true); readingAudioEnabled.value = true }
+            else commands.trySend(Command.CloseAudio)
+        }
+        record("COMPREHENSIVE_DIAGNOSTICS_SETTING", mapOf("enabled" to enabled, "microphone" to (enabled && microphone),
+            "windowMs" to DiagnosticProfile.windowMs, "evidenceByteCap" to DiagnosticProfile.evidenceByteCap,
+            "exportByteLimit" to DiagnosticProfile.exportByteLimit))
+    }
+
+    /** Sound for the comprehensive bundle: a mode's voice, the companion's voice or its microphone. */
+    fun audio(channel: String, pcm: ByteArray, rate: Int, fields: Map<String, Any?> = emptyMap()) {
+        if (!DiagnosticProfile.comprehensive) return
+        if (channel == MICROPHONE_CHANNEL && !DiagnosticProfile.microphone) return
+        commands.trySend(Command.AppendAudio(channel, pcm, rate, System.currentTimeMillis(),
+            android.os.SystemClock.elapsedRealtime(), fields))
+    }
+
+    /** The exact image a mode sent to Gemini, for the comprehensive bundle. */
+    fun sentImage(jpeg: ByteArray, mode: String, fields: Map<String, Any?> = emptyMap()) {
+        if (!DiagnosticProfile.comprehensive) return
+        commands.trySend(Command.SaveSentImage(jpeg, mode, System.currentTimeMillis(), fields))
+    }
+
+    /** [text] when the comprehensive profile keeps text, otherwise nothing. */
+    fun text(text: String?): String? = if (DiagnosticProfile.keepsText) text else null
+
+    const val MICROPHONE_CHANNEL = "companion-mic"
+
+    // endregion
 
     /** This choice is process-local and independent of consent to capture screen frames. */
     fun setReadingAudioEvidence(enabled: Boolean) {
@@ -334,7 +400,7 @@ object DiagnosticHub {
                     mapOf(
                         "configuredWindowMs" to TIMELINE_EVIDENCE_WINDOW_MS,
                         "intervalMs" to TIMELINE_EVIDENCE_INTERVAL_MS,
-                        "targetFrames" to 600,
+                        "targetFrames" to TIMELINE_EVIDENCE_WINDOW_MS / TIMELINE_EVIDENCE_INTERVAL_MS,
                     ),
                 )
             } else {
@@ -349,7 +415,7 @@ object DiagnosticHub {
                     mapOf(
                         "elapsedMs" to elapsed,
                         "framesHeld" to store.frameCount(),
-                        "targetFrames" to 600,
+                        "targetFrames" to TIMELINE_EVIDENCE_WINDOW_MS / TIMELINE_EVIDENCE_INTERVAL_MS,
                         "coverageWindowSeconds" to 600,
                     ),
                 )
@@ -516,6 +582,7 @@ object DiagnosticHub {
 
     suspend fun endSession(reason: String) {
         val completion = CompletableDeferred<Unit>()
+        commands.send(Command.CloseAudio)
         commands.send(Command.EndSession(reason, completion))
         completion.await()
     }
@@ -605,6 +672,16 @@ object DiagnosticHub {
                     }
                 }
             } finally { playbackWrites.release() }
+            is Command.AppendAudio -> runCatching {
+                target.evidenceStore.appendAudio(command.channel, command.pcm, command.rate, command.epochMs,
+                    command.elapsedMs, command.fields)
+            }
+            is Command.SaveSentImage -> runCatching {
+                val path = target.evidenceStore.saveSentImage(command.jpeg, command.mode, command.epochMs, command.fields)
+                target.record(if (path != null) "SENT_IMAGE_SAVED" else "SENT_IMAGE_SKIPPED",
+                    command.fields + mapOf("mode" to command.mode, "bytes" to command.jpeg.size, "file" to path?.let { "evidence/$it" }))
+            }
+            Command.CloseAudio -> runCatching { target.evidenceStore.closeAudioStreams() }
             is Command.ClearReadingPlayback -> complete(command.completion) {
                 target.evidenceStore.clearPlayback()
                 target.record("READING_PLAYBACK_EVIDENCE_DISCARDED")
@@ -677,6 +754,7 @@ object DiagnosticHub {
             is Command.ClearHistory -> command.completion.completeExceptionally(error)
             is Command.ClearReadingPlayback -> command.completion.completeExceptionally(error)
             is Command.SaveReadingPlayback -> playbackWrites.release()
+            is Command.AppendAudio, is Command.SaveSentImage, Command.CloseAudio -> Unit
             is Command.Export -> command.completion.completeExceptionally(error)
             is Command.Status -> command.completion.completeExceptionally(error)
             is Command.Flush -> command.completion.complete(Unit)

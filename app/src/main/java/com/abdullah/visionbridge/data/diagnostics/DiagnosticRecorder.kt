@@ -206,6 +206,7 @@ class DiagnosticRecorder(context: Context) {
             )
             // A growing segment is not playable until it is finished; the bundle gets finished ones.
             evidenceStore.finishOpenSegments()
+            evidenceStore.closeAudioStreams()
             val selection=EvidenceExportSelection.select(
                 evidenceStore.files().map { EvidenceExportSelection.Item(
                     it.relativeTo(evidenceStore.directory).invariantSeparatorsPath,it.length(),it.lastModified()) },

@@ -495,6 +495,9 @@ class GeminiLiveTransport(
                 }
 
                 serverTurnOpen = true
+                DiagnosticHub.sentImage(encoded.bytes, settings.mode.name, mapOf("turnId" to bound.turnId,
+                    "visualGeneration" to bound.visualGeneration, "model" to model, "width" to encoded.width,
+                    "height" to encoded.height, "instruction" to DiagnosticHub.text(instruction)))
                 val sentAt = SystemClock.elapsedRealtime()
                 val previousSentAt = lastSentAtElapsedMs
                 lastSentAtElapsedMs = sentAt
@@ -1268,6 +1271,8 @@ class GeminiLiveTransport(
                     ),
                 )
             }
+            DiagnosticHub.audio(if (cloud != null) "reading-voice" else "description-voice", bytes,
+                sampleRateFromMime(mime), mapOf("turnId" to turn.turnId, "model" to socketModel))
             if (!speechEnabled) continue
             val rate = sampleRateFromMime(mime)
             if (cloud == null) audioPlayer.enqueue(epoch, bytes, rate)
@@ -1554,7 +1559,8 @@ class GeminiLiveTransport(
         }
         DiagnosticHub.record(
             "LIVE_OUTPUT_TRANSCRIPTION",
-            turn.fields() + mapOf("characters" to fullText.length, "deltaCharacters" to delta.length),
+            turn.fields() + mapOf("characters" to fullText.length, "deltaCharacters" to delta.length,
+                "deltaText" to DiagnosticHub.text(delta)),
         )
     }
 
@@ -1626,7 +1632,8 @@ class GeminiLiveTransport(
             if (cloud.opening == CloudReading.Opening.READING && cloud.foundText) rememberContinuation(cloud, finished = true, reason = "turn_complete")
             finishReading(cloud.foundText)
         }
-        DiagnosticHub.record("LIVE_TURN_COMPLETE", turn.fields() + mapOf("mode" to activeMode.name))
+        DiagnosticHub.record("LIVE_TURN_COMPLETE", turn.fields() + mapOf("mode" to activeMode.name,
+            "spoken" to DiagnosticHub.text(transcript.toString().trim())))
     }
 
     private fun finishReading(delivered: Boolean) {

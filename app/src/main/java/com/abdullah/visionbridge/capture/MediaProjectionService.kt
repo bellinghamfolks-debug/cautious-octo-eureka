@@ -632,6 +632,11 @@ class MediaProjectionService : Service() {
                     reportCaptureGap("bitmap_conversion_failed")
                     return
                 }
+                // The companion keeps no screen record, except in the comprehensive diagnostics the
+                // user switched on for a field test: then its screen timeline is kept like the others.
+                if (com.abdullah.visionbridge.data.diagnostics.DiagnosticProfile.comprehensive) {
+                    DiagnosticHub.timelineFrame(source, frameId, mapOf("mode" to "COMPANION"))
+                }
                 val view = cropToViewport(source, trace, privateSession = true)
                 if (view == null) {
                     reportCaptureGap("camera_view_unavailable")
