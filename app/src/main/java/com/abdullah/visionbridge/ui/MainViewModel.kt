@@ -9,7 +9,6 @@ import com.abdullah.visionbridge.domain.model.AnalysisMode
 import com.abdullah.visionbridge.domain.model.AppSettings
 import com.abdullah.visionbridge.domain.model.CaptureProfile
 import com.abdullah.visionbridge.domain.model.CaptureState
-import com.abdullah.visionbridge.domain.model.LocalReadingQuality
 import com.abdullah.visionbridge.domain.model.SceneDescriptionStyle
 import com.abdullah.visionbridge.domain.model.ViewportMode
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -46,6 +45,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         container.settingsRepository.setCaptureFailureEvidence(enabled)
     }
 
+    fun discardReadingAudio() {
+        viewModelScope.launch {
+            message.value = runCatching { DiagnosticHub.clearReadingPlayback() }
+                .fold({ "حُذفت عينات صوت القراءة." }, { "تعذر حذف بعض عينات صوت القراءة." })
+        }
+    }
+
     fun discardEvidenceFrames() {
         val held = DiagnosticHub.evidenceFrameCount()
         DiagnosticHub.discardEvidence()
@@ -63,7 +69,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         message.value = if (enabled) {
             "ستتم قراءة النص على الجهاز، ووصف المشهد عبر Gemini."
         } else {
-            "ستتم قراءة النص عبر Gemini مع مراجعة الكلمات على الجهاز."
+            "يستخرج التطبيق النص على جهازك، وينطقه Gemini بصوته. لا تُرسل الصورة."
         }
     }
 
@@ -73,16 +79,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             "بعد كل قراءة Live قد تسمع جملة وصفية واحدة إذا كان الوصف مؤكداً."
         } else {
             "سيُقرأ النص وحده دون وصف."
-        }
-    }
-
-    fun setLocalReadingQuality(quality: LocalReadingQuality) = viewModelScope.launch {
-        container.settingsRepository.setLocalReadingQuality(quality)
-        message.value = when (quality) {
-            LocalReadingQuality.AUTO -> "جودة PP-OCR: تلقائي."
-            LocalReadingQuality.FAST -> "جودة PP-OCR: سريع"
-            LocalReadingQuality.BALANCED -> "جودة PP-OCR: متوازن"
-            LocalReadingQuality.MAXIMUM -> "جودة PP-OCR: أعلى دقة"
         }
     }
 
@@ -133,6 +129,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
     fun setSpeechRate(rate: Float) = viewModelScope.launch { container.settingsRepository.setSpeechRate(rate) }
 
+    fun setLiveVoice(voice: String) = viewModelScope.launch {
+        container.settingsRepository.setLiveVoice(voice)
+        val name = com.abdullah.visionbridge.data.gemini.LiveVoices.resolve(voice) ?: "الافتراضي"
+        message.value = "تم اختيار الصوت $name للقراءة والوصف والرفيق."
+    }
+
+    /** Plays the voice's sample at the current speech rate; the result is announced. */
+    fun previewVoice(voice: String) = viewModelScope.launch {
+        message.value = "جارٍ تحميل معاينة الصوت…"
+        val rate = container.settingsRepository.settings.first().speechRate
+        message.value = when (container.voicePreview.play(voice, rate)) {
+            com.abdullah.visionbridge.data.gemini.VoicePreview.Result.PLAYED -> null
+            com.abdullah.visionbridge.data.gemini.VoicePreview.Result.NO_KEY -> "أضف مفتاح Gemini أولًا لسماع المعاينة."
+            com.abdullah.visionbridge.data.gemini.VoicePreview.Result.FAILED -> "تعذّر تشغيل المعاينة. تحقق من الإنترنت وحاول مرة أخرى."
+        }
+    }
+
     fun markDiagnosticProblem(note: String) = viewModelScope.launch {
         runCatching {
             DiagnosticHub.markProblem(note)
@@ -144,7 +157,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }.onFailure { message.value = it.message ?: "تعذر تحديد لحظة المشكلة" }
     }
 
-    fun exportDiagnostics(onReady: (File) -> Unit) = viewModelScope.launch {
+    /**
+     * Prepares the bundle for sending. Over 28 MB it is split into numbered parts that each open
+     * on their own; [compact] instead makes one file under 28 MB with what matters most.
+     */
+    fun exportDiagnostics(compact: Boolean = false, onReady: (List<File>) -> Unit) = viewModelScope.launch {
         val evidenceCount = DiagnosticHub.evidenceFrameCount()
         val includesImages = evidenceCount > 0
         message.value = if (includesImages) {
@@ -161,15 +178,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     "evidenceFrameCount" to evidenceCount,
                 ),
             )
-            DiagnosticHub.export()
-        }.onSuccess { file ->
-            val megabytes = file.length().toDouble() / (1024.0 * 1024.0)
-            message.value = if (includesImages) {
-                "تم تجهيز ملف التشخيص ومعه $evidenceCount لقطة: ${String.format(Locale.US, "%.1f", megabytes)} MB"
-            } else {
-                "تم تجهيز ملف التشخيص من دون صور: ${String.format(Locale.US, "%.1f", megabytes)} MB"
+            val full = DiagnosticHub.export()
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                val outDir = full.parentFile ?: error("مجلد التصدير غير متاح")
+                if (compact) listOf(com.abdullah.visionbridge.data.diagnostics.DiagnosticExportParts.compact(full, outDir))
+                else com.abdullah.visionbridge.data.diagnostics.DiagnosticExportParts.split(full, outDir)
             }
-            onReady(file)
+        }.onSuccess { files ->
+            val megabytes = files.sumOf { it.length() }.toDouble() / (1024.0 * 1024.0)
+            val size = String.format(Locale.US, "%.1f", megabytes)
+            message.value = when {
+                compact -> "تم تجهيز الملف المختصر: $size MB"
+                files.size > 1 -> "الملف كبير، فقسّمته إلى ${files.size} أجزاء أقل من 28 MB لكل منها، المجموع $size MB. أرسلها كلها."
+                includesImages -> "تم تجهيز ملف التشخيص ومعه $evidenceCount لقطة: $size MB"
+                else -> "تم تجهيز ملف التشخيص من دون صور: $size MB"
+            }
+            DiagnosticHub.record("DIAGNOSTIC_EXPORT_PREPARED", mapOf("compact" to compact, "files" to files.size,
+                "bytes" to files.sumOf { it.length() }))
+            onReady(files)
         }.onFailure { message.value = it.message ?: "تعذر إنشاء ملف التشخيص" }
     }
 
@@ -184,11 +210,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .onFailure { message.value = it.message ?: "تعذر حذف التشخيص بالكامل؛ يمكنك إعادة المحاولة" }
     }
 
-    fun prepareCapture(onReady: () -> Unit) = viewModelScope.launch {
+    fun prepareCapture(companion: Boolean = false, onReady: () -> Unit) = viewModelScope.launch {
         val settings = container.settingsRepository.settings.first()
         val hasKey = container.apiKeyStore.hasKey()
         keyState.value = hasKey
-        val problem = com.abdullah.visionbridge.domain.model.AnalysisReadiness.error(settings, hasKey)
+        val problem = if (companion && !hasKey) {
+            "أضف مفتاح Gemini من الإعدادات لتشغيل الرفيق المبصر."
+        } else com.abdullah.visionbridge.domain.model.AnalysisReadiness.error(settings, hasKey)
         if (problem != null) {
             message.value = problem
             container.runtime.error(problem)

@@ -54,6 +54,8 @@ fun MainScreen(
     onStartCapture: () -> Unit,
     onStopCapture: () -> Unit,
     onMessageConsumed: () -> Unit,
+    onStartCompanion: () -> Unit,
+    onRepeatReading: () -> Unit,
 ) {
     val snackbarHost = remember { SnackbarHostState() }
 
@@ -89,43 +91,60 @@ fun MainScreen(
                     modifier = Modifier.semantics { heading() },
                 )
 
-                StatusCard(state)
+                if (state.capture.companionActive) {
+                    Text(state.capture.status, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                } else StatusCard(state)
 
-                SectionTitle("وضع التشغيل")
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    FilterChip(
-                        selected = state.settings.mode == AnalysisMode.TEXT_READING,
-                        onClick = { onModeChange(AnalysisMode.TEXT_READING) },
-                        label = { Text("قراءة النص") },
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(56.dp)
-                            .semantics { contentDescription = "اختيار قراءة النص العربي والإنجليزي" },
-                    )
-                    FilterChip(
-                        selected = state.settings.mode == AnalysisMode.SCENE_DESCRIPTION,
-                        onClick = { onModeChange(AnalysisMode.SCENE_DESCRIPTION) },
-                        label = { Text("وصف المشهد") },
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(56.dp)
-                            .semantics { contentDescription = "اختيار وصف المشهد والعوائق الظاهرة" },
-                    )
+                if (!state.capture.companionActive) {
+                    Button(onClick = onStartCompanion, modifier = Modifier.fillMaxWidth().height(64.dp)) {
+                        Text(androidx.compose.ui.res.stringResource(com.abdullah.visionbridge.R.string.companion_start))
+                    }
+                    Text(androidx.compose.ui.res.stringResource(com.abdullah.visionbridge.R.string.companion_privacy))
                 }
+                if (!state.capture.companionActive) {
+                    SectionTitle("وضع التشغيل")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        FilterChip(
+                            selected = state.settings.mode == AnalysisMode.TEXT_READING,
+                            onClick = { onModeChange(AnalysisMode.TEXT_READING) },
+                            label = { Text("قراءة النص") },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(56.dp)
+                                .semantics { contentDescription = "اختيار قراءة النص العربي والإنجليزي" },
+                        )
+                        FilterChip(
+                            selected = state.settings.mode == AnalysisMode.SCENE_DESCRIPTION,
+                            onClick = { onModeChange(AnalysisMode.SCENE_DESCRIPTION) },
+                            label = { Text("وصف المشهد") },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(56.dp)
+                                .semantics { contentDescription = "اختيار وصف المشهد والعوائق الظاهرة" },
+                        )
+                    }
 
+                }
                 if (state.capture.isRunning) {
+                    if (!state.capture.companionActive && state.settings.mode == AnalysisMode.TEXT_READING) {
+                        OutlinedButton(onClick = onRepeatReading, modifier = Modifier.fillMaxWidth().height(56.dp)) {
+                            Text("إعادة قراءة النص الحالي")
+                        }
+                    }
+                    val stopLabel = if (state.capture.companionActive) androidx.compose.ui.res.stringResource(
+                        com.abdullah.visionbridge.R.string.companion_stop) else "إيقاف مشاركة الشاشة والتحليل"
                     Button(
                         onClick = onStopCapture,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(72.dp)
-                            .semantics { contentDescription = "إيقاف مشاركة الشاشة والتحليل" },
+                            .semantics { contentDescription = stopLabel },
                     ) {
                         Icon(Icons.Default.Stop, contentDescription = null)
-                        Text(" إيقاف")
+                        Text(if (state.capture.companionActive) stopLabel else " إيقاف")
                     }
                 } else {
                     // Deliberately enabled without a key: the on-device reader works offline, so a
@@ -217,7 +236,7 @@ private fun StatusCard(state: MainUiState) {
                 if (it.sceneTail.isNotBlank()) Text("وصف موجز: " + it.sceneTail)
                 Text("المصدر: " + when (it.source) {
                     AnalysisSource.LOCAL_OCR -> "PP-OCRv5 على الجهاز"
-                    AnalysisSource.GEMINI -> "Gemini"
+                    AnalysisSource.GEMINI -> "Gemini المباشر"
                 })
             }
         }
@@ -235,5 +254,5 @@ private fun engineSummary(state: MainUiState): String =
     if (state.settings.useLocalOcr) {
         "قراءة النص: PP-OCRv5 على الجهاز. وصف المشهد: Gemini عبر الإنترنت"
     } else {
-        "قراءة النص ووصف المشهد: Gemini عبر الإنترنت"
+        "القراءة والوصف بصوت Gemini المباشر"
     }

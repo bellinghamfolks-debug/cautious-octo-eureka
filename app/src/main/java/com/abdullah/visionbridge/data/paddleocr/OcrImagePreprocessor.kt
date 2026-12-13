@@ -1,6 +1,10 @@
 package com.abdullah.visionbridge.data.paddleocr
 
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Matrix
+import android.graphics.Paint
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -101,19 +105,92 @@ object OcrImagePreprocessor {
         if (width < 2 || height < 2) return null
 
         val crop = Bitmap.createBitmap(source, left, top, width, height)
-        return try {
-            val scaledWidth = ((width.toFloat() / height) * targetHeight)
-                .roundToInt()
-                .coerceIn(1, maxWidth)
-            Bitmap.createScaledBitmap(crop, scaledWidth, targetHeight, true)
-        } finally {
-            crop.recycle()
+        val scaledWidth = ((width.toFloat() / height) * targetHeight).roundToInt().coerceIn(1, maxWidth)
+        val scaled = Bitmap.createScaledBitmap(crop, scaledWidth, targetHeight, true)
+        if (scaled !== crop && crop !== source) crop.recycle()
+        return if (scaled === source) source.copy(Bitmap.Config.ARGB_8888, false) else scaled
+    }
+
+    fun rectifiedLine(
+        source: Bitmap, line: TextBaseline, height: Int, maxWidth: Int, extraSideSpace: Float = 0f,
+    ): Bitmap? {
+        val along = hypot(line.x1 - line.x0, line.y1 - line.y0)
+        val across = hypot(line.x2 - line.x0, line.y2 - line.y0)
+        if (across < 2f || along < 2f) return null
+        val pad = across * extraSideSpace / along
+        val dx = (line.x1 - line.x0) * pad
+        val dy = (line.y1 - line.y0) * pad
+        val width = (height * (along / across + 2 * extraSideSpace)).roundToInt().coerceIn(2, maxWidth)
+        val matrix = Matrix()
+        val corners = floatArrayOf(line.x0 - dx, line.y0 - dy, line.x1 + dx, line.y1 + dy, line.x2 - dx, line.y2 - dy)
+        val target = floatArrayOf(0f, 0f, width.toFloat(), 0f, 0f, height.toFloat())
+        if (!matrix.setPolyToPoly(corners, 0, target, 0, 3)) return null
+        return Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also {
+            Canvas(it).drawBitmap(source, matrix, Paint(Paint.FILTER_BITMAP_FLAG))
         }
     }
 
+    /**
+     * Narrowest input a recognition head is given. PP-OCRv5's recognizers were trained on lines
+     * resized to a 48-pixel height and padded on the right to at least 320 pixels, and PaddleOCR's
+     * own inference pads the same way. Shown a short line at its exact width instead, the heads read
+     * worse: on the chemistry page of the build-79 bundle padding raised the legible lines from 6 to
+     * 11 and turned "بطافة" into "بطاقة", "أجهزة الكيف" into "أجهزة التكييف".
+     */
+    const val RECOGNITION_MIN_WIDTH = 320
+
+    /** Several recognition tensors of one height, right-padded with zeros to a common width. */
+    class Batch(val data: FloatArray, val count: Int, val width: Int, val height: Int, val widths: IntArray)
+
+    fun stack(tensors: List<Tensor>, minWidth: Int = RECOGNITION_MIN_WIDTH, quantum: Int = 1): Batch {
+        require(tensors.isNotEmpty()) { "an empty batch" }
+        val height = tensors.first().height
+        require(tensors.all { it.height == height }) { "a batch needs one height" }
+        val widest = maxOf(minWidth, tensors.maxOf { it.width })
+        val width = (widest + quantum - 1) / quantum * quantum
+        val plane = width * height
+        val data = FloatArray(tensors.size * 3 * plane)
+        tensors.forEachIndexed { index, tensor ->
+            val sourcePlane = tensor.width * tensor.height
+            for (channel in 0 until 3) {
+                for (y in 0 until height) {
+                    System.arraycopy(
+                        tensor.data, channel * sourcePlane + y * tensor.width,
+                        data, index * 3 * plane + channel * plane + y * width,
+                        tensor.width,
+                    )
+                }
+            }
+        }
+        return Batch(data, tensors.size, width, height, IntArray(tensors.size) { tensors[it].width })
+    }
+
     /** Packs an upright line crop for a recognition head. */
-    fun toRecognitionTensor(crop: Bitmap): Tensor =
-        toTensor(crop, SYMMETRIC_MEAN, SYMMETRIC_STD)
+    fun toRecognitionTensor(crop: Bitmap, normalizePolarity: Boolean = false): Tensor =
+        toTensor(crop, SYMMETRIC_MEAN, SYMMETRIC_STD, invertLightOnDark = normalizePolarity)
+
+    /** Below this median luminance a line crop is light print on a dark ground. */
+    const val LIGHT_ON_DARK_MEDIAN = 110
+
+    /**
+     * True when the crop's median luminance is dark, which for a tight line crop means the glyphs
+     * are the light pixels. The recognizers were trained on dark print; a phone screen in dark mode
+     * read inverted recovered "النقية" and "والثلاجات" that the plain crop misspelled.
+     */
+    fun isLightOnDark(pixels: IntArray): Boolean {
+        if (pixels.isEmpty()) return false
+        val histogram = IntArray(256)
+        for (pixel in pixels) histogram[luminance(pixel)]++
+        var seen = 0
+        for (level in 0 until 256) {
+            seen += histogram[level]
+            if (seen * 2 >= pixels.size) return level < LIGHT_ON_DARK_MEDIAN
+        }
+        return false
+    }
+
+    private fun luminance(pixel: Int): Int =
+        (((pixel shr 16) and 0xFF) * 299 + ((pixel shr 8) and 0xFF) * 587 + (pixel and 0xFF) * 114) / 1000
 
     /**
      * Packs a line crop for the orientation classifier, which takes one fixed input size. A crop
@@ -137,11 +214,15 @@ object OcrImagePreprocessor {
         mean: FloatArray,
         std: FloatArray,
         paddedWidth: Int = bitmap.width,
+        invertLightOnDark: Boolean = false,
     ): Tensor {
         val width = bitmap.width
         val height = bitmap.height
         val pixels = IntArray(width * height)
         bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+        if (invertLightOnDark && isLightOnDark(pixels)) {
+            for (index in pixels.indices) pixels[index] = pixels[index] xor 0x00FFFFFF
+        }
 
         val plane = paddedWidth * height
         val data = FloatArray(3 * plane)

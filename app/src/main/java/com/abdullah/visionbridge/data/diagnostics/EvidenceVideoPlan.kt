@@ -28,13 +28,13 @@ object EvidenceVideoPlan {
     const val ALIGNMENT_PX = 16
 
     /** Every byte of visual evidence together, all streams, for one capture window. */
-    const val EVIDENCE_BYTE_CAP = 24_000_000L
+    val EVIDENCE_BYTE_CAP: Long get() = DiagnosticProfile.evidenceByteCap
 
     /** The whole shareable bundle: evidence, events, summaries. */
-    const val EXPORT_BYTE_LIMIT = 30_000_000L
+    val EXPORT_BYTE_LIMIT: Long get() = DiagnosticProfile.exportByteLimit
 
     /** What the encoders are paced to cover. */
-    const val WINDOW_MS = 10L * 60L * 1_000L
+    val WINDOW_MS: Long get() = DiagnosticProfile.windowMs
 
     /**
      * A segment is only playable once it is finished, so a process killed mid-segment loses the
@@ -112,7 +112,7 @@ object EvidenceVideoPlan {
      * only shapes the spending — remaining bytes fall as (1 − t/T)² — and still lasts the whole
      * window instead of running out early.
      */
-    fun totalBitrate(bytesUsed: Long, elapsedMs: Long, byteCap: Long = EVIDENCE_BYTE_CAP): Int {
+    fun totalBitrate(bytesUsed: Long, elapsedMs: Long, byteCap: Long = DiagnosticProfile.videoPacingCap): Int {
         val remainingBytes = (byteCap - RESERVE_BYTES - bytesUsed).coerceAtLeast(0L)
         val remainingMs = (WINDOW_MS - elapsedMs).coerceAtLeast(MIN_HORIZON_MS)
         val bitsPerSecond = remainingBytes * 8L * 1_000L / remainingMs

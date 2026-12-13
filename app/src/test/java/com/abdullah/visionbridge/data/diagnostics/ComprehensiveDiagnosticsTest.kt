@@ -1,0 +1,81 @@
+package com.abdullah.visionbridge.data.diagnostics
+
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.file.Files
+
+class ComprehensiveDiagnosticsTest {
+    private val root: File = Files.createTempDirectory("evidence").toFile()
+
+    @After fun reset() {
+        DiagnosticProfile.comprehensive = false
+        DiagnosticProfile.microphone = false
+        root.deleteRecursively()
+    }
+
+    private fun store() = EvidenceStore(File(root, "evidence").apply { mkdirs() }).apply { currentSessionId = "s1" }
+
+    @Test fun theComprehensiveProfileCoversFortyMinutesWithRoomForEverything() {
+        assertEquals(10 * 60_000L, DiagnosticProfile.windowMs)
+        assertEquals(30_000_000L, EvidenceVideoPlan.EXPORT_BYTE_LIMIT)
+        DiagnosticProfile.comprehensive = true
+        assertTrue(DiagnosticProfile.windowMs >= 20 * 60_000L)
+        assertTrue(EvidenceVideoPlan.EXPORT_BYTE_LIMIT > 30_000_000L)
+        assertTrue(DiagnosticProfile.evidenceByteCap <= DiagnosticProfile.exportByteLimit)
+        // The screen video keeps a sensible rate over the long window instead of the maximum.
+        val bitrate = EvidenceVideoPlan.totalBitrate(0, 0)
+        assertTrue(bitrate < EvidenceVideoPlan.MAX_TOTAL_BITRATE)
+    }
+
+    @Test fun nothingIsKeptUnlessTheProfileIsOn() {
+        val store = store()
+        assertFalse(store.appendAudio("description-voice", ByteArray(4800), 24_000, 0, 0, emptyMap()))
+        assertNull(store.saveSentImage(byteArrayOf(1, 2, 3), "TEXT_READING", 0, emptyMap()))
+    }
+
+    @Test fun eachUtteranceBecomesItsOwnPlayableTimestampedFile() {
+        DiagnosticProfile.comprehensive = true
+        val store = store()
+        val second = ByteArray(48_000) { (it % 7).toByte() }
+        assertTrue(store.appendAudio("description-voice", second, 24_000, 1_000, 10_000, mapOf("turnId" to "t1")))
+        assertTrue(store.appendAudio("description-voice", second, 24_000, 2_000, 11_000, mapOf("turnId" to "t1")))
+        // A pause of more than 1.5 s starts a new file.
+        assertTrue(store.appendAudio("description-voice", second, 24_000, 9_000, 18_000, mapOf("turnId" to "t2")))
+        store.closeAudioStreams()
+        val files = File(root, "evidence/s1").listFiles()!!.filter { it.name.endsWith(".wav") }.sortedBy { it.name }
+        assertEquals(listOf("audio-description-voice-0001.wav", "audio-description-voice-0002.wav"), files.map { it.name })
+        val header = ByteBuffer.wrap(files[0].readBytes(), 0, 44).order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(24_000, header.getInt(24))
+        assertEquals(96_000, header.getInt(40))
+        assertEquals(44 + 96_000L, files[0].length())
+        val index = File(root, "evidence/s1/audio.jsonl").readLines().map(::JSONObject)
+        assertEquals(2, index.size)
+        assertEquals(2_000L, index[0].getLong("durationMs"))
+        assertEquals("t1", index[0].getString("turnId"))
+        assertEquals(9_000L, index[1].getLong("startEpochMs"))
+    }
+
+    @Test fun theSentImageIsKeptByteForByte() {
+        DiagnosticProfile.comprehensive = true
+        val store = store()
+        val jpeg = ByteArray(5_000) { (it * 31).toByte() }
+        val path = store.saveSentImage(jpeg, "SCENE_DESCRIPTION", 123, mapOf("turnId" to "t9"))!!
+        assertTrue(File(root, "evidence/$path").readBytes().contentEquals(jpeg))
+        val entry = JSONObject(File(root, "evidence/s1/sent.jsonl").readLines().single())
+        assertEquals("t9", entry.getString("turnId"))
+        assertEquals("SCENE_DESCRIPTION", entry.getString("mode"))
+    }
+
+    @Test fun badChannelNamesAreRefused() {
+        DiagnosticProfile.comprehensive = true
+        assertFalse(store().appendAudio("../escape", ByteArray(100), 24_000, 0, 0, emptyMap()))
+    }
+}

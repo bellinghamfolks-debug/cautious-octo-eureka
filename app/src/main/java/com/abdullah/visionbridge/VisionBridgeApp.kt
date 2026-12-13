@@ -18,6 +18,7 @@ class VisionBridgeApp : Application() {
     override fun onCreate() {
         super.onCreate()
         DiagnosticHub.initialize(container.diagnostics)
+        DiagnosticHub.restoreProfile(this)
 
         // Applied here rather than only inside the capture service, because the accessibility
         // shortcut can be pressed while nothing is capturing, and because a stored "on" has to

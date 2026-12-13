@@ -1,0 +1,32 @@
+name: Publish VisionBridge 3.18.7 build 92 candidate
+on:
+  push:
+    branches: [codex/visionbridge-sight-companion]
+    paths: [.github/workflows/publish-visionbridge-3.18.7-build92.yml]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify and publish the signed APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api repos/${{ github.repository }}/actions/artifacts/16646781509/zip > candidate.zip
+          echo '6e44b740f4c73e29a325cffc27187c737ca52d511067f4fc459684aed2b30fbe  candidate.zip' | sha256sum --check -
+          unzip -q candidate.zip -d candidate
+          cat candidate/candidate-info.txt
+          grep -Fx 'commit=43762f9' candidate/candidate-info.txt >/dev/null || grep -F 'commit=43762f9' candidate/candidate-info.txt
+          grep -Fx 'signingCertificateSha256=5d3b5d7f4843534bfd537b9d4c0e3234e7a67cfb79ef1c8b4ae40c0c50369dfb' candidate/candidate-info.txt
+          grep -Fx 'stableSigningKey=yes' candidate/candidate-info.txt
+          mv candidate/VisionBridge-3.18.7-stable-signing-test23-arm64.apk VisionBridge-3.18.7-build92.apk
+          sha256sum VisionBridge-3.18.7-build92.apk
+          commit=$(sed -n 's/^commit=//p' candidate/candidate-info.txt)
+          gh release create v3.18.7-build92 VisionBridge-3.18.7-build92.apk --repo ${{ github.repository }} \
+            --target "$commit" --prerelease --latest=false \
+            --title 'VisionBridge 3.18.7 Build 92 — companion finds things, guides a finger, knows your things (test candidate)' \
+            --notes 'Signed ARM64 test candidate (stable key, installs over earlier builds). Companion: find with a guiding tone, finger guidance onto buttons, personal items/medicines/places registry (encrypted text), shopping/expiry, money counting, appearance help, place-aware behaviour, long press to silence or mute the microphone, voice choice. Includes build 90 fixes. Lint, unit tests, assemble and all emulator tests passed. Not yet verified on a physical phone.'

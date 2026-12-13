@@ -1,0 +1,32 @@
+name: Publish VisionBridge 3.18.7 build 93 candidate
+on:
+  push:
+    branches: [codex/visionbridge-sight-companion]
+    paths: [.github/workflows/publish-visionbridge-3.18.7-build93.yml]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify and publish the signed APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api repos/${{ github.repository }}/actions/artifacts/16648460529/zip > candidate.zip
+          echo 'a44bfbc486eb1b7a2f13e5865251913fbe1bcbcb8b631b5325a179b5e36bc6b8  candidate.zip' | sha256sum --check -
+          unzip -q candidate.zip -d candidate
+          cat candidate/candidate-info.txt
+          grep -Fx 'commit=34973ad' candidate/candidate-info.txt >/dev/null || grep -F 'commit=34973ad' candidate/candidate-info.txt
+          grep -Fx 'signingCertificateSha256=5d3b5d7f4843534bfd537b9d4c0e3234e7a67cfb79ef1c8b4ae40c0c50369dfb' candidate/candidate-info.txt
+          grep -Fx 'stableSigningKey=yes' candidate/candidate-info.txt
+          mv candidate/VisionBridge-3.18.7-stable-signing-test24-arm64.apk VisionBridge-3.18.7-build93.apk
+          sha256sum VisionBridge-3.18.7-build93.apk
+          commit=$(sed -n 's/^commit=//p' candidate/candidate-info.txt)
+          gh release create v3.18.7-build93 VisionBridge-3.18.7-build93.apk --repo ${{ github.repository }} \
+            --target "$commit" --prerelease --latest=false \
+            --title 'VisionBridge 3.18.7 Build 93 — one voice with previews, real speech rate (test candidate)' \
+            --notes 'Signed ARM64 test candidate (stable key, installs over earlier builds). Build 93: one Gemini voice for reading, description and companion chosen in settings with real previews; speech rate now applies to the Gemini voice (pitch kept). Includes build 92: Companion: find with a guiding tone, finger guidance onto buttons, personal items/medicines/places registry (encrypted text), shopping/expiry, money counting, appearance help, place-aware behaviour, long press to silence or mute the microphone, voice choice. Includes build 90 fixes. Lint, unit tests, assemble and all emulator tests passed. Not yet verified on a physical phone.'

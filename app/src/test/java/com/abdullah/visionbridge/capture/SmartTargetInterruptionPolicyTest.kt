@@ -70,6 +70,21 @@ class SmartTargetInterruptionPolicyTest {
     }
 
     @Test
+    fun aSlowPanAcrossAPageStillInFrameDoesNotCutTheReading() {
+        // The refrigerator label at 58.9 s in the build-85 bundle.
+        val pan = decision(reason = "new_target_after_gradual_pan", changed = true, dissimilarity = 0.48, chroma = 9.6, coverage = 1.0)
+        assertEquals(SmartTargetInterruptionPolicy.Action.DEFERRED,
+            SmartTargetInterruptionPolicy.evaluate(pan, AnalysisMode.TEXT_READING).action)
+        // A subject that leaves the frame during the pan is still cut at once.
+        val gone = decision(reason = "new_target_after_gradual_pan", changed = true, dissimilarity = 0.2, chroma = 20.0, coverage = 0.36)
+        assertEquals(SmartTargetInterruptionPolicy.Action.IMMEDIATE,
+            SmartTargetInterruptionPolicy.evaluate(gone, AnalysisMode.TEXT_READING).action)
+        // Describing keeps its responsive rule.
+        assertEquals(SmartTargetInterruptionPolicy.Action.IMMEDIATE,
+            SmartTargetInterruptionPolicy.evaluate(pan, AnalysisMode.SCENE_DESCRIPTION).action)
+    }
+
+    @Test
     fun sceneChangeUsesMoreResponsiveThreshold() {
         val result = SmartTargetInterruptionPolicy.evaluate(
             decision(

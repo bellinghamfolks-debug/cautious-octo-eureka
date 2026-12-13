@@ -1,0 +1,36 @@
+name: Publish VisionBridge 3.18.5 APK
+
+on:
+  push:
+    branches:
+      - codex/visionbridge-sight-companion
+    paths:
+      - .github/workflows/publish-visionbridge-3.18.5.yml
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download verified signed candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/${{ github.repository }}/actions/artifacts/15943906567/zip > candidate.zip
+          unzip -q candidate.zip -d candidate
+          APK_PATH="$(find candidate -type f -name '*.apk' -print -quit)"
+          test -n "$APK_PATH"
+          cp "$APK_PATH" VisionBridge-Sight-Companion-3.18.5.apk
+          echo "0509a45e70bc5f5f4da37cad56d7c90832619bff7051a225bc2b2d72d133d0b0  VisionBridge-Sight-Companion-3.18.5.apk" | sha256sum --check -
+
+      - name: Publish direct APK download
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view v3.18.5 --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release create v3.18.5               --repo "${{ github.repository }}"               --target 87d134859a3256ab403a8f4d36ef7140db5192dc               --title "VisionBridge 3.18.5"               --notes "Signed Android APK. Includes the latest live text-reading, scene description, and Sight Companion improvements."
+          fi
+          gh release upload v3.18.5             VisionBridge-Sight-Companion-3.18.5.apk             --repo "${{ github.repository }}"             --clobber

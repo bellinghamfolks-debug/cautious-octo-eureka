@@ -1,0 +1,32 @@
+name: Publish VisionBridge 3.18.7 build 85 candidate
+on:
+  push:
+    branches: [codex/visionbridge-sight-companion]
+    paths: [.github/workflows/publish-visionbridge-3.18.7-build85.yml]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify and publish the signed APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api repos/${{ github.repository }}/actions/artifacts/15979334913/zip > candidate.zip
+          echo '8db7bf4b2ece24ea5e6f6f85d3b6e6adae9f68a3ae873bf58bc510ef7477b087  candidate.zip' | sha256sum --check -
+          unzip -q candidate.zip -d candidate
+          cat candidate/candidate-info.txt
+          grep -Fx 'commit=d0a951a' candidate/candidate-info.txt >/dev/null || grep -F 'commit=d0a951a' candidate/candidate-info.txt
+          grep -Fx 'signingCertificateSha256=5d3b5d7f4843534bfd537b9d4c0e3234e7a67cfb79ef1c8b4ae40c0c50369dfb' candidate/candidate-info.txt
+          grep -Fx 'stableSigningKey=yes' candidate/candidate-info.txt
+          mv candidate/VisionBridge-3.18.7-stable-signing-test16-arm64.apk VisionBridge-3.18.7-build85.apk
+          sha256sum VisionBridge-3.18.7-build85.apk
+          commit=$(sed -n 's/^commit=//p' candidate/candidate-info.txt)
+          gh release create v3.18.7-build85 VisionBridge-3.18.7-build85.apk --repo ${{ github.repository }} \
+            --target "$commit" --prerelease --latest=false \
+            --title 'VisionBridge 3.18.7 Build 85 — cloud-first reading (test candidate)' \
+            --notes 'Signed ARM64 test candidate (stable key, installs over earlier builds). Cloud-first reading: Gemini Live reads the glasses crop aloud directly in one continuous stream, continues after the last heard words when the camera moves, does not repeat a finished page, and the phone checks numbers in the background. Hybrid readback path removed. Lint, unit tests, assemble and 37 emulator tests passed. Not yet verified on a physical phone.'

@@ -28,8 +28,8 @@ data class LiveStatus(
     /** A short Arabic phrase for the status line and for TalkBack. */
     val summary: String
         get() = buildString {
-            append(if (streaming) "بث مباشر" else "طلب لكل لقطة")
-            if (exactText) append("، نص حرفي") else if (streaming) append("، نص من تفريغ الصوت")
+            append(if (streaming) "بث مباشر" else "بانتظار اتصال البث المباشر")
+            if (exactText && streaming) append("، نص مطابق للصورة")
             firstAnswerMs?.let { append("، أول إجابة ${it.toInt()} مللي ثانية") }
         }
 }

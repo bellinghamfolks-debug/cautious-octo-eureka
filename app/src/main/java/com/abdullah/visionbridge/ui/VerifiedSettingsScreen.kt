@@ -45,7 +45,6 @@ import com.abdullah.visionbridge.BuildConfig
 import com.abdullah.visionbridge.domain.model.AnalysisMode
 import com.abdullah.visionbridge.domain.model.AppSettings
 import com.abdullah.visionbridge.domain.model.CaptureProfile
-import com.abdullah.visionbridge.domain.model.LocalReadingQuality
 import com.abdullah.visionbridge.domain.model.SceneDescriptionStyle
 import com.abdullah.visionbridge.domain.model.ViewportMode
 import kotlin.math.roundToInt
@@ -65,14 +64,23 @@ fun VerifiedSettingsScreen(
     onInterruptSpeechChange: (Boolean) -> Unit,
     onSceneDescriptionStyleChange: (SceneDescriptionStyle) -> Unit,
     onSpeechRateChange: (Float) -> Unit,
+    onLiveVoiceChange: (String) -> Unit,
+    onPreviewVoice: (String) -> Unit,
     onUseLocalOcrChange: (Boolean) -> Unit,
     onDescribeAlongsideTextChange: (Boolean) -> Unit,
-    onLocalReadingQualityChange: (LocalReadingQuality) -> Unit,
     onViewportModeChange: (ViewportMode) -> Unit,
     onCaptureFailureEvidenceChange: (Boolean) -> Unit,
+    readingAudioEvidence: Boolean,
+    onReadingAudioEvidenceChange: (Boolean) -> Unit,
+    comprehensiveDiagnostics: Boolean,
+    onComprehensiveDiagnosticsChange: (Boolean) -> Unit,
+    comprehensiveMicrophone: Boolean,
+    onComprehensiveMicrophoneChange: (Boolean) -> Unit,
+    onDiscardReadingAudio: () -> Unit,
     onDiscardEvidenceFrames: () -> Unit,
     onOpenAccessibilityShortcutSettings: () -> Unit,
     onExportDiagnostics: () -> Unit,
+    onExportCompactDiagnostics: () -> Unit,
     onClearDiagnosticHistory: () -> Unit,
     onBack: () -> Unit,
     onMessageConsumed: () -> Unit,
@@ -139,15 +147,11 @@ fun VerifiedSettingsScreen(
                 SectionTitle("المحرك الفعلي")
                 Text(
                     if (state.settings.useLocalOcr && state.settings.mode == AnalysisMode.TEXT_READING) {
-                        "قراءة النص الحالية: PP-OCRv5 على الجهاز."
+                        "القراءة: على الجهاز بالكامل، والنطق بصوت أندرويد. لا يخرج شيء من الهاتف."
                     } else {
-                        "${AppSettings.FRAME_MODEL_LABEL} لقراءة النص ووصف المشهد، مع مراجعة الكلمات على الجهاز."
+                        "القراءة: يستخرج الهاتف النص وينطقه Gemini بصوته. الوصف والرفيق: عبر Gemini Live."
                     },
                     modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                )
-                Text(
-                    "حارس الدقة وعدم التخمين في Live مفعّل دائمًا، لذلك لا يوجد زر موثوقية شكلي ولا اختيار نموذج لا يستخدمه البث.",
-                    style = MaterialTheme.typography.bodyMedium,
                 )
 
                 SectionTitle("Gemini API Key")
@@ -219,7 +223,7 @@ fun VerifiedSettingsScreen(
                         description = if (state.settings.useLocalOcr) {
                             "الصور لا تُرسل إلى Gemini للقراءة. هذا اختيار صريح وليس مسارًا احتياطيًا."
                         } else {
-                            "تُحلل الصورة الحالية عبر Gemini وتُراجع الكلمات على الجهاز. إذا لم تتأكد القراءة سيُطلب إطار أوضح."
+                            "يستخرج التطبيق السطور الواضحة من الصورة على جهازك، ثم ينطقها بصوت Gemini المباشر."
                         },
                         checked = state.settings.useLocalOcr,
                         onCheckedChange = onUseLocalOcrChange,
@@ -229,28 +233,13 @@ fun VerifiedSettingsScreen(
                         AccessibleSwitchRow(
                             title = "جملة وصفية بعد النص",
                             description = if (state.settings.describeAlongsideText) {
-                                "Live يقرأ النص أولًا، ثم قد يضيف جملة واحدة فقط إذا كان الوصف مرئيًا ومؤكدًا."
+                                "يُرسل الإطار إلى Gemini لإضافة وصف موجز بعد القراءة إذا كان المشهد ظاهرًا."
                             } else {
                                 "الناتج نص فقط. لا يُطلب أي وصف للمشهد أو الإضاءة."
                             },
                             checked = state.settings.describeAlongsideText,
                             onCheckedChange = onDescribeAlongsideTextChange,
                         )
-                    } else {
-                        SectionTitle("جودة PP-OCR")
-                        LocalReadingQuality.entries.sortedBy { if (it.adaptive) 0 else 1 }.forEach { quality ->
-                            val selected = state.settings.localReadingQuality == quality
-                            val label = when (quality) {
-                                LocalReadingQuality.AUTO -> "تلقائي"
-                                LocalReadingQuality.FAST -> "سريع"
-                                LocalReadingQuality.BALANCED -> "متوازن"
-                                LocalReadingQuality.MAXIMUM -> "أعلى دقة"
-                            }
-                            OutlinedButton(
-                                onClick = { onLocalReadingQualityChange(quality) },
-                                modifier = Modifier.fillMaxWidth().height(56.dp),
-                            ) { Text(if (selected) "✓ $label" else label) }
-                        }
                     }
 
                     SectionTitle("أسلوب التقاط النص")
@@ -312,7 +301,7 @@ fun VerifiedSettingsScreen(
                 SectionTitle("النطق")
                 AccessibleSwitchRow(
                     title = "نطق النتائج تلقائيًا",
-                    description = "ينطق نتائج Live أو PP-OCR بالناطق المحلي الأنثوي المفضّل عند توفره.",
+                    description = "تسمع القراءة السحابية ووصف المشهد بصوت Gemini المباشر. تستخدم القراءة المحلية صوت أندرويد.",
                     checked = state.settings.speechEnabled,
                     onCheckedChange = onSpeechChange,
                 )
@@ -327,6 +316,19 @@ fun VerifiedSettingsScreen(
                         contentDescription = "سرعة النطق ${(speechRateDraft * 100).roundToInt()} بالمئة"
                     },
                 )
+
+                Text(
+                    "تنطبق السرعة على صوت Gemini في القراءة والوصف والرفيق، وعلى صوت أندرويد في القراءة المحلية، من دون تغيير طبقة الصوت.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+
+                LiveVoiceSection(state.settings.liveVoice, onLiveVoiceChange, onPreviewVoice)
+
+                FloatingModeButtonSection(onOpenAccessibilityShortcutSettings)
+
+                UnrestrictedRunningSection()
+
+                CompanionOptionsSection()
 
                 SectionTitle("التشخيص")
                 OutlinedButton(
@@ -346,21 +348,85 @@ fun VerifiedSettingsScreen(
                     onCheckedChange = onCaptureFailureEvidenceChange,
                 )
                 OutlinedButton(
-                    onClick = onOpenAccessibilityShortcutSettings,
-                    modifier = Modifier.fillMaxWidth().height(56.dp),
-                ) { Text("إسناد الزر العائم لحفظ اللقطات") }
-                OutlinedButton(
                     onClick = onDiscardEvidenceFrames,
                     modifier = Modifier.fillMaxWidth().height(56.dp),
                 ) {
                     Icon(Icons.Default.Delete, contentDescription = null)
                     Text(" حذف اللقطات المحفوظة")
                 }
+                AccessibleSwitchRow(
+                    title = "التشخيص الشامل للتجارب",
+                    description = "لمدة 40 دقيقة: كل صورة أُرسلت إلى Gemini كما هي، وكل ما قاله Gemini بصوته " +
+                        "ونصه في القراءة والوصف والرفيق، وكلامك مع الرفيق نصًا، وشاشة الرفيق. قد يبلغ الملف " +
+                        "مئات الميجابايت. يبقى مفعّلًا حتى تطفئه، ويُحذف تلقائيًا بعد 14 يومًا.",
+                    checked = comprehensiveDiagnostics,
+                    onCheckedChange = onComprehensiveDiagnosticsChange,
+                )
+                if (comprehensiveDiagnostics) {
+                    AccessibleSwitchRow(
+                        title = "تسجيل الميكروفون في الرفيق",
+                        description = "يسجّل صوتك وصوت من حولك أثناء الرفيق، ضمن التشخيص الشامل فقط. " +
+                            "فعّله فقط عندما تحتاج أن أسمع ما قلته بالضبط، وأطفئه بعد التجربة.",
+                        checked = comprehensiveMicrophone,
+                        onCheckedChange = onComprehensiveMicrophoneChange,
+                    )
+                }
+                AccessibleSwitchRow(
+                    title = "حفظ صوت القراءة للتشخيص",
+                    description = "يحفظ مقاطع صوت القراءة التي شغّلها أندرويد عند تفعيله. قد تتضمن ما قرأته. " +
+                        "يمكنك إيقاف الحفظ في أي وقت. لا يسجّل الميكروفون أو الرفيق.",
+                    checked = readingAudioEvidence,
+                    onCheckedChange = onReadingAudioEvidenceChange,
+                )
+                OutlinedButton(
+                    onClick = onDiscardReadingAudio,
+                    modifier = Modifier.fillMaxWidth().height(56.dp),
+                ) { Text("حذف عينات صوت القراءة") }
                 Button(
                     onClick = onExportDiagnostics,
-                    modifier = Modifier.fillMaxWidth().height(56.dp),
-                ) { Text("مشاركة ملف التشخيص") }
+                    modifier = Modifier.fillMaxWidth().height(56.dp).semantics {
+                        contentDescription = "مشاركة ملف التشخيص. إذا كان أكبر من 28 ميجا يُقسَّم إلى أجزاء تُرسل كلها."
+                    },
+                ) { Text("مشاركة ملف التشخيص (يُقسَّم تلقائيًا)") }
+                OutlinedButton(
+                    onClick = onExportCompactDiagnostics,
+                    modifier = Modifier.fillMaxWidth().height(56.dp).semantics {
+                        contentDescription = "مشاركة ملف مختصر أقل من 30 ميجا: السجل كاملًا والصور المرسلة وصوت Gemini، الأحدث أولًا."
+                    },
+                ) { Text("مشاركة ملف مختصر (أقل من 30 ميجا)") }
             }
         }
     }
 }
+
+/**
+ * One Gemini voice for reading, describing and the companion, each with a real sample. Selecting and
+ * listening are separate, large buttons, so TalkBack users can hear a voice before choosing it.
+ */
+@Composable
+private fun LiveVoiceSection(current: String, onChoose: (String) -> Unit, onPreview: (String) -> Unit) {
+    SectionTitle("صوت Gemini: القراءة والوصف والرفيق")
+    Text(
+        "صوت واحد لكل الأوضاع. «استمع» يُسمعك جملة قصيرة بالصوت نفسه وبالسرعة المختارة أعلاه؛ تحتاج اتصالًا بالإنترنت.",
+        style = MaterialTheme.typography.bodyMedium,
+    )
+    val options = listOf(com.abdullah.visionbridge.data.gemini.LiveVoices.DEFAULT to ("الافتراضي" to "صوت Gemini المعتاد")) +
+        com.abdullah.visionbridge.data.gemini.LiveVoices.all.map { it.name to (it.label to it.character) }
+    options.forEach { (name, text) ->
+        val (label, character) = text
+        val selected = current == name
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                onClick = { onChoose(name) },
+                modifier = Modifier.weight(1f).height(64.dp).semantics {
+                    contentDescription = "$label، $character. ${if (selected) "مختار" else "اضغط لاختياره"}"
+                },
+            ) { Text(if (selected) "✓ $label · $character" else "$label · $character") }
+            Button(
+                onClick = { onPreview(name) },
+                modifier = Modifier.height(64.dp).semantics { contentDescription = "استمع إلى صوت $label" },
+            ) { Text("استمع") }
+        }
+    }
+}
+

@@ -1,0 +1,32 @@
+name: Publish VisionBridge 3.18.7 build 84 candidate
+on:
+  push:
+    branches: [codex/visionbridge-sight-companion]
+    paths: [.github/workflows/publish-visionbridge-3.18.7-build84.yml]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify and publish the signed APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api repos/${{ github.repository }}/actions/artifacts/15978272341/zip > candidate.zip
+          echo 'f5545e8956d9867d1e81ea5041f8ca9aaca6c1fe3e8b8c06a1b84cd1dddf7376  candidate.zip' | sha256sum --check -
+          unzip -q candidate.zip -d candidate
+          cat candidate/candidate-info.txt
+          grep -Fx 'commit=e174b64' candidate/candidate-info.txt >/dev/null || grep -F 'commit=e174b64' candidate/candidate-info.txt
+          grep -Fx 'signingCertificateSha256=5d3b5d7f4843534bfd537b9d4c0e3234e7a67cfb79ef1c8b4ae40c0c50369dfb' candidate/candidate-info.txt
+          grep -Fx 'stableSigningKey=yes' candidate/candidate-info.txt
+          mv candidate/VisionBridge-3.18.7-stable-signing-test15-arm64.apk VisionBridge-3.18.7-build84.apk
+          sha256sum VisionBridge-3.18.7-build84.apk
+          commit=$(sed -n 's/^commit=//p' candidate/candidate-info.txt)
+          gh release create v3.18.7-build84 VisionBridge-3.18.7-build84.apk --repo ${{ github.repository }} \
+            --target "$commit" --prerelease --latest=false \
+            --title 'VisionBridge 3.18.7 Build 84 — floating mode button, describe and companion (test candidate)' \
+            --notes 'Signed ARM64 test candidate (stable key, installs over earlier builds). Floating mode button (reading, description, companion), settings cleanup, describe and companion improvements, small-line second-frame confirmation, AI processor and GPU runtime choice. Lint, unit tests, assemble and emulator tests passed. Not yet verified on a physical phone.'

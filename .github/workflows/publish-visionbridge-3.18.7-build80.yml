@@ -1,0 +1,32 @@
+name: Publish VisionBridge 3.18.7 build 80 candidate
+on:
+  push:
+    branches: [codex/visionbridge-sight-companion]
+    paths: [.github/workflows/publish-visionbridge-3.18.7-build80.yml]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify and publish the signed APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api repos/${{ github.repository }}/actions/artifacts/15970509474/zip > candidate.zip
+          echo '4dbcd02a71d1c850940e7eac7401dbade0f2f9d62b1ac9dee7e1274ee3a687cc  candidate.zip' | sha256sum --check -
+          unzip -q candidate.zip -d candidate
+          cat candidate/candidate-info.txt
+          grep -Fx 'commit=ce76a9b' candidate/candidate-info.txt >/dev/null || grep -F 'commit=ce76a9b' candidate/candidate-info.txt
+          grep -Fx 'signingCertificateSha256=5d3b5d7f4843534bfd537b9d4c0e3234e7a67cfb79ef1c8b4ae40c0c50369dfb' candidate/candidate-info.txt
+          grep -Fx 'stableSigningKey=yes' candidate/candidate-info.txt
+          mv candidate/VisionBridge-3.18.7-stable-signing-test11-arm64.apk VisionBridge-3.18.7-build80.apk
+          sha256sum VisionBridge-3.18.7-build80.apk
+          commit=$(sed -n 's/^commit=//p' candidate/candidate-info.txt)
+          gh release create v3.18.7-build80 VisionBridge-3.18.7-build80.apk --repo ${{ github.repository }} \
+            --target "$commit" --prerelease --latest=false \
+            --title 'VisionBridge 3.18.7 Build 80 — reading fixes from the build-79 bundle (test candidate)' \
+            --notes 'Signed ARM64 test candidate (stable key, installs over Build 79). Recognition padded to the trained width and batched; turned labels (NIVEA) read at any angle; cut-off short phrases re-requested; decimal points kept; capitals pronounced as words; fewer pauses; page continuity revived; keep-screen-on overlay via the accessibility shortcut or overlay permission. Lint, 539 unit tests, assemble and 35 emulator tests passed. Not yet verified on a physical phone.'

@@ -143,13 +143,23 @@ def main() -> int:
 
     if not missing:
         print("All PP-OCR models present and matching their pinned checksums.")
-        return 0
+        return derive()
 
     for model in missing:
         print(f"Fetching {model.label}")
         download(model)
     print("All PP-OCR models present and matching their pinned checksums.")
-    return 0
+    return derive()
+
+
+def derive() -> int:
+    """The AI-processor variants, derived from the verified models (optional, see the script)."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("derive_npu_models", pathlib.Path(__file__).with_name("derive_npu_models.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.main()
 
 
 if __name__ == "__main__":

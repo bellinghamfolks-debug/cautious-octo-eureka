@@ -36,10 +36,13 @@ class CaptureRuntime {
         mutableAnalysing.value = value
     }
 
-    fun started() = update {
+    fun started(companion: Boolean = false) = update {
         mutableAnalysing.value = true
-        copy(isRunning = true, status = "مشاركة الشاشة فعّالة", error = null)
+        copy(isRunning = true, companionActive = companion, lastResult = null, live = null,
+            status = "مشاركة الشاشة فعّالة", error = null)
     }
+    fun clearDeliveryStatus() = update { copy(live = null) }
+    fun beginLiveFrame(model: String) = update { copy(live = LiveStatus(model = model, streaming = true)) }
     fun processing(active: Boolean) = update { copy(isProcessing = active) }
 
     /**
@@ -109,7 +112,7 @@ class CaptureRuntime {
     }
     fun error(message: String) = update { copy(error = message, status = "تعذر إكمال التحليل", isProcessing = false) }
     fun stopped(reason: String = "متوقف") = update {
-        copy(isRunning = false, isProcessing = false, status = reason)
+        copy(isRunning = false, companionActive = false, isProcessing = false, status = reason)
     }
 
     private inline fun update(block: CaptureState.() -> CaptureState) {

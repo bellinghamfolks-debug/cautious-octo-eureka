@@ -38,14 +38,14 @@ class LiveVerdictTest {
     }
 
     @Test
-    fun `the model's voice played during a reading is reported`() {
-        assertEquals(
-            listOf("READING_SPOKEN_BY_MODEL_VOICE"),
-            codes(event("LIVE_FIRST_AUDIO_PACKET", 79_590, "turnId" to "t9", "mode" to "TEXT_READING", "played" to true)),
+    fun `the model's voice reading aloud is the reader and is healthy, a loop is not`() {
+        assertTrue(
+            codes(event("LIVE_FIRST_AUDIO_PACKET", 79_590, "turnId" to "t9", "mode" to "TEXT_READING", "played" to true))
+                .isEmpty(),
         )
         assertEquals(
-            listOf("READING_SPOKEN_BY_MODEL_VOICE"),
-            codes(event("LIVE_TOOL_TEXT_NOT_SPOKEN", 79_640, "turnId" to "t9")),
+            listOf("READING_LOOP_STOPPED"),
+            codes(event("LIVE_READING_LOOP_STOPPED", 79_640, "turnId" to "t9")),
         )
     }
 

@@ -1,0 +1,26 @@
+name: Publish verified VisionBridge 3.18.6 candidate
+on:
+  push:
+    branches: [codex/visionbridge-sight-companion]
+    paths: [.github/workflows/publish-visionbridge-3.18.6.yml]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify and publish the signed APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api repos/${{ github.repository }}/actions/artifacts/15954103970/zip > candidate.zip
+          echo '54357351e37041e1331d714aaf7836453c3545acb8c5ab9656fdf6f28b1642aa  candidate.zip' | sha256sum --check -
+          unzip -q candidate.zip -d candidate
+          grep -Fx 'commit=c3199c0ece2a29603344f0958064b0111bf7b489' candidate/candidate-info.txt
+          grep -Fx 'signingCertificateSha256=5d3b5d7f4843534bfd537b9d4c0e3234e7a67cfb79ef1c8b4ae40c0c50369dfb' candidate/candidate-info.txt
+          mv candidate/VisionBridge-3.18.6-stable-signing-test9-arm64.apk VisionBridge-Sight-Companion-3.18.6.apk
+          echo 'fd2949e6a4ac9e14ef8f4ca658aae23a398bce9115a1722612e8da3fe6f50449  VisionBridge-Sight-Companion-3.18.6.apk' | sha256sum --check -
+          gh release create v3.18.6 VisionBridge-Sight-Companion-3.18.6.apk --repo ${{ github.repository }} --target c3199c0ece2a29603344f0958064b0111bf7b489 --prerelease --latest=false --title 'VisionBridge 3.18.6 — Android test candidate' --notes 'Signed ARM64 Android test candidate. Live text reading improvements. Both Android validation gates passed. Physical-device validation is pending.'
