@@ -270,6 +270,19 @@ class GeminiLiveTransport(
     /** The server has not yet closed the generation last asked for. */
     @Volatile private var serverTurnOpen = false
 
+    /** Something of the answer last asked for has arrived. */
+    @Volatile private var answerBegun = false
+
+    /**
+     * What arrives after a request that replaced one not yet begun to be answered. The service then often
+     * answers only the newer one and marks no boundary; its answer was thrown away for four seconds as the
+     * old one's, and the connection with it. It is kept until it is clear that no boundary is coming.
+     */
+    private val heldForBoundary = mutableListOf<JSONObject>()
+    private var mayBeOurs = false
+    private var boundaryAwaitedSince = 0L
+    private var firstHeldAt = 0L
+
     /**
      * Until when output on the socket still belongs to a reading that a newer turn superseded in
      * place. The server answers a new turn by interrupting the old generation; what arrives before
@@ -598,7 +611,13 @@ class GeminiLiveTransport(
                 // A generation still open on the socket is interrupted by this turn; its last
                 // packets, until the server marks the boundary, are not this turn's.
                 staleMessages = 0
-                if (serverTurnOpen) staleOutputUntilElapsedMs = SystemClock.elapsedRealtime() + STALE_OUTPUT_WINDOW_MS
+                heldForBoundary.clear()
+                mayBeOurs = serverTurnOpen && !answerBegun && onLatest()
+                answerBegun = false
+                boundaryAwaitedSince = SystemClock.elapsedRealtime()
+                firstHeldAt = 0L
+                if (serverTurnOpen) staleOutputUntilElapsedMs = SystemClock.elapsedRealtime() +
+                    if (mayBeOurs) UNBEGUN_BOUNDARY_MS else STALE_OUTPUT_WINDOW_MS
                 val turnSent = currentSocket.send(LiveFrameMessages.pages(instruction,
                     passed.map { Base64.encodeToString(it, Base64.NO_WRAP) } + imageBase64 +
                         pictures.enlarged.map { Base64.encodeToString(it.bytes, Base64.NO_WRAP) }))
@@ -1550,6 +1569,7 @@ class GeminiLiveTransport(
         val wasInterrupted = server.optBoolean("interrupted", false)
         val turnClosed = server.optBoolean("turnComplete", false)
         val boundary = wasInterrupted || turnClosed
+        if (server.has("modelTurn") || server.has("outputTranscription")) answerBegun = true
         if (staleTurnCompletePending && turnClosed) {
             staleTurnCompletePending = false
             DiagnosticHub.record("LIVE_SUPERSEDED_TURN_CLOSED", activeTurn?.fields().orEmpty())
@@ -1563,7 +1583,23 @@ class GeminiLiveTransport(
                 if (wasInterrupted && !turnClosed) staleTurnCompletePending = true
                 DiagnosticHub.record("LIVE_SUPERSEDED_BOUNDARY", mapOf("seen" to boundary, "expired" to expired,
                     "interrupted" to wasInterrupted, "turnComplete" to turnClosed))
-                if (boundary) return "superseded_boundary"
+                if (boundary) {
+                    // A whole short answer, held to its end: it was this request's after all, unless it began
+                    // sooner than any answer to it could have.
+                    val whole = heldForBoundary.toList().takeIf { mayBeOurs && !wasInterrupted && it.isNotEmpty() &&
+                        firstHeldAt - boundaryAwaitedSince >= SOONEST_ANSWER_MS }
+                    heldForBoundary.clear()
+                    if (whole == null) return "superseded_boundary"
+                    whole.forEach(::routeServerContent)
+                    return routeServerContent(server)
+                }
+                if (mayBeOurs) {
+                    val held = heldForBoundary.toList()
+                    heldForBoundary.clear()
+                    DiagnosticHub.record("LIVE_UNMARKED_ANSWER_KEPT", activeTurn?.fields().orEmpty() + mapOf("messages" to held.size))
+                    held.forEach(::routeServerContent)
+                    return routeServerContent(server)
+                }
                 if (socketModel == LatestLive.MODEL && staleMessages > 0) {
                     // It is still giving the old answer, so the new request never reached it. In the
                     // build-98 field test the rest of the old page was then played as the new one.
@@ -1573,6 +1609,11 @@ class GeminiLiveTransport(
                 }
             } else {
                 // The superseded page's last packets; the new turn's answer comes after the boundary.
+                if (mayBeOurs) {
+                    if (firstHeldAt == 0L) firstHeldAt = SystemClock.elapsedRealtime()
+                    heldForBoundary += server
+                    return "held_for_boundary"
+                }
                 staleMessages++
                 return "dropped_as_superseded"
             }
@@ -2427,6 +2468,8 @@ class GeminiLiveTransport(
         private const val LOOK_INTERVAL_MS = 450L
         private const val LOOK_BUDGET_MS = 600L
         private const val CLEAR_WAIT_MS = 450L
+        private const val UNBEGUN_BOUNDARY_MS = 1_500L
+        private const val SOONEST_ANSWER_MS = 450L
         private const val ON_ITS_WAY_MS = 2_000L
         private const val STALLED_ANSWER_MS = 6_000L
 

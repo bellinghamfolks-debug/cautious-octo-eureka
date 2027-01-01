@@ -389,6 +389,33 @@ class LiveVoiceSessionTest {
         } finally { s.live.stop(); page.recycle(); other.recycle() }
     }
 
+    /** On real phones the answer to the newer of two quick requests was thrown away for want of a boundary. */
+    @Test fun theAnswerToTheNewerOfTwoQuickRequestsIsHeardWithoutABoundary() = runBlocking {
+        val audio = Output()
+        val s = session(audio)
+        val settings = AppSettings(mode = AnalysisMode.TEXT_READING, describeAlongsideText = false)
+        val one = printed(1); val two = printed(2); val three = printed(3)
+        try {
+            val wire = s.connect(settings)
+            s.submit(one, settings)
+            s.retire(interrupt = true); s.submit(two, settings)
+            wire.message(words("السعر")); wire.message(sound(1_000))
+            assertEquals("it may still be the old one's", 0, audio.accepted)
+            delay(1_600)
+            wire.message(words(" خمسة عشر$end")); wire.message(sound(4_000))
+            assertEquals("both parts, in order", 2, audio.accepted)
+            wire.message(done)
+            assertTrue(s.wires.isEmpty())
+
+            // Where the boundary does come, what was before it is the old answer and is not heard.
+            s.retire(interrupt = true); s.submit(three, settings)
+            s.retire(interrupt = true); s.submit(one, settings)
+            wire.message(words("قديم")); wire.message(sound(500)); wire.message(interrupted); wire.message(done)
+            wire.message(words("جديد$end")); wire.message(sound(4_000))
+            assertEquals(3, audio.accepted)
+        } finally { s.live.stop(); one.recycle(); two.recycle(); three.recycle() }
+    }
+
     @Test fun nothingNewInASceneIsNotSaid() = runBlocking {
         val audio = Output()
         val s = session(audio)
