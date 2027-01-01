@@ -290,8 +290,17 @@ class PaddleOcrEngine(
         val lines = linesToTry(boxes)
         if (lines.isEmpty()) return null
         return whenFree { active ->
-            val sure = readBoxes(active, bitmap, lines, LEGIBILITY_CROP_WIDTH, null).map { it?.confidence ?: 0f }.sorted()
-            sure[sure.size / 2]
+            // Somebody is waiting for this: no turning of lines, and the second head only for what the first is not sure of.
+            val crops = lines.mapNotNull { cropFor(bitmap, it, LEGIBILITY_CROP_WIDTH, null) }
+            try {
+                val tensors = crops.map { OcrImagePreprocessor.toRecognitionTensor(it) }
+                val sure = recognizeBatch(active, tensors, active.arabic, active.arabicDictionary, OcrScript.ARABIC).map { it?.confidence ?: 0f }.toFloatArray()
+                val rest = sure.indices.filter { sure[it] < LEGIBLE }
+                if (rest.size * 2 > sure.size) recognizeBatch(active, rest.map { tensors[it] }, active.latin, active.latinDictionary, OcrScript.LATIN)
+                    .forEachIndexed { slot, read -> sure[rest[slot]] = maxOf(sure[rest[slot]], read?.confidence ?: 0f) }
+                sure.sort()
+                if (sure.isEmpty()) 0f else sure[sure.size / 2]
+            } finally { crops.forEach { it.recycle() } }
         }
     }
 
@@ -1209,13 +1218,17 @@ class PaddleOcrEngine(
         private const val RUNTIME_PROFILE_KEY = "profile"
         private const val BENCHMARK_SIDE = 416
         private const val BENCHMARK_RUNS = 2
-        private const val LEGIBILITY_CROP_WIDTH = 640
+        private const val LEGIBILITY_CROP_WIDTH = 400
+        private const val LEGIBLE = .8f
 
-        /** Up to three lines: small, middling and large, each wide enough to hold a word. */
+        /** Up to three pieces of lines: small, middling and large, each wide enough to hold a word. */
         internal fun linesToTry(boxes: List<TextBox>): List<TextBox> {
             val lines = boxes.filter { it.width >= it.height * 3 / 2 && it.height >= 6 }.sortedBy { it.height }
-            if (lines.size <= 3) return lines
-            return listOf(lines[lines.size / 5], lines[lines.size / 2], lines[lines.size * 4 / 5])
+            return (if (lines.size <= 3) lines else listOf(lines[lines.size / 5], lines[lines.size / 2], lines[lines.size * 4 / 5])).map { line ->
+                // A few words from the middle of a long line tell as much as all of it.
+                val spare = line.width - line.height * 8
+                if (spare <= 0) line else line.copy(left = line.left + spare / 2, right = line.right - spare / 2, baseline = null)
+            }
         }
         private const val LOCATE_WAIT_MS = 300L
         private const val BENCHMARK_LINES = NpuModels.BATCH

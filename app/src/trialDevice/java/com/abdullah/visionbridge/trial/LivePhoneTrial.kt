@@ -170,9 +170,9 @@ class LivePhoneTrial {
                 ear.began = 0; ear.ended = 0
                 val start = SystemClock.elapsedRealtime()
                 var used = 0; var frame = 0L; var said = ""; var last = ""
-                while (SystemClock.elapsedRealtime() - start < 45_000 && !(ear.ended > 0 && SystemClock.elapsedRealtime() - ear.ended > 1_500)) {
+                while (SystemClock.elapsedRealtime() - start < 45_000 && !(ear.began > 0 && ear.ended > ear.began && SystemClock.elapsedRealtime() - ear.ended > 1_500)) {
                     val since = (SystemClock.elapsedRealtime() - start) / 1000f
-                    val soft = if (number < 3) 0f else (1.9f - kotlin.math.abs(since - .15f) * 2.6f).let { if (since < .15f) 1.5f else it }.coerceAtLeast(0f)
+                    val soft = if (number < 3) 0f else (4.2f - maxOf(since - .6f, 0f) * 5f).coerceAtLeast(0f)
                     val view = label(lines, size, number * 1000 + frame++, soft)
                     val at = SystemClock.elapsedRealtime()
                     clear.offer(view, at)

@@ -504,6 +504,8 @@ class GeminiLiveTransport(
                 }
             }
             val connection = async(Dispatchers.IO) { ensureConnected(apiKey, settings.mode) }
+            // Made ready while the phone looks whether the print can be read; mostly it can.
+            val ready = if (again == null) async(Dispatchers.Default) { encodeForUplink(bitmap, settings, spots.orEmpty()) } else null
             // Print the phone reads with certainty goes at once. Only for the rest is a moment spent on a clearer picture.
             val look = if (spots.isNullOrEmpty()) null else printLook.at(bitmap, trace.capturedAtElapsedNanos / 1_000_000L, spots, views,
                 if (again == null) CLEAR_WAIT_MS else 0L) { gate.generation() == expectedGeneration && ticket == latestTicket.get() }
@@ -515,7 +517,8 @@ class GeminiLiveTransport(
             val advice = look?.let { PrintLook.advice(it.picture, it.spots, it.certainty) }
             val points = if (onLatest() && settings.mode == AnalysisMode.TEXT_READING) async(Dispatchers.Default) { pointsOf(bitmap) } else null
             val encodedTask = async(Dispatchers.Default) {
-                encodeForUplink(look?.picture ?: bitmap, settings, look?.spots.orEmpty())
+                if (ready != null && (look == null || look.picture === bitmap)) ready.await()
+                else { ready?.cancel(); encodeForUplink(look?.picture ?: bitmap, settings, look?.spots.orEmpty()) }
             }
             val sceneText = if (settings.mode == AnalysisMode.SCENE_DESCRIPTION) sceneTextFor(bitmap, expectedGeneration) else null
             val connected = connection.await()
