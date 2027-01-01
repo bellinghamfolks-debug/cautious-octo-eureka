@@ -1,0 +1,32 @@
+name: Publish VisionBridge 3.18.7 build 97 candidate
+on:
+  push:
+    branches: [codex/visionbridge-sight-companion]
+    paths: [.github/workflows/publish-visionbridge-3.18.7-build97.yml]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify and publish the signed APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api repos/${{ github.repository }}/actions/artifacts/18396184214/zip > candidate.zip
+          echo '2b865e4eeada375840f5eef2e234dd43fb8ddc3c1e37e249b16fc14c3452b48e  candidate.zip' | sha256sum --check -
+          unzip -q candidate.zip -d candidate
+          cat candidate/candidate-info.txt
+          grep -Fx 'commit=dcf6e7a' candidate/candidate-info.txt >/dev/null || grep -F 'commit=dcf6e7a' candidate/candidate-info.txt
+          grep -Fx 'signingCertificateSha256=5d3b5d7f4843534bfd537b9d4c0e3234e7a67cfb79ef1c8b4ae40c0c50369dfb' candidate/candidate-info.txt
+          grep -Fx 'stableSigningKey=yes' candidate/candidate-info.txt
+          mv candidate/VisionBridge-3.18.7-stable-signing-test28-arm64.apk VisionBridge-3.18.7-build97.apk
+          sha256sum VisionBridge-3.18.7-build97.apk
+          commit=$(sed -n 's/^commit=//p' candidate/candidate-info.txt)
+          gh release create v3.18.7-build97 VisionBridge-3.18.7-build97.apk --repo ${{ github.repository }} \
+            --target "$commit" --prerelease --latest=false \
+            --title 'VisionBridge 3.18.7 Build 97 — self-managing companion, state tones, complete diagnostics (test candidate)' \
+            --notes 'Signed ARM64 test candidate (stable key, installs over earlier builds). Companion: notices the activity and adapts, tracks the current task, asks again after a lost connection, recovers an overdue answer, quiet time on request, five state tones with previews; long answers are no longer discarded; dense pictures keep their detail. Diagnostics: every model message with its fate, sound received and sound played, phone state, earlier exits, own log; archives now always open. Includes builds 95 and earlier. Lint, unit tests, assemble and all 41 emulator tests passed. Not yet verified on a physical phone.'
