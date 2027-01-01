@@ -11,6 +11,8 @@ import com.abdullah.visionbridge.data.network.LiveConnector
 import com.abdullah.visionbridge.data.network.UplinkMeter
 import com.abdullah.visionbridge.data.paddleocr.TextBox
 import com.abdullah.visionbridge.capture.BitmapFrames
+import com.abdullah.visionbridge.capture.ClearView
+import com.abdullah.visionbridge.capture.vision.RecentFrames
 import com.abdullah.visionbridge.capture.SpokenNotices
 import com.abdullah.visionbridge.data.diagnostics.WireLedger
 import com.abdullah.visionbridge.data.diagnostics.DiagnosticTrace
@@ -70,7 +72,11 @@ class GeminiLiveTransport(
     private val speakNotice: (String) -> Unit = {},
     /** Where the phone sees print in a picture; null when it cannot say. */
     private val locateText: suspend (Bitmap) -> List<TextBox>? = { null },
+    /** How surely the phone reads the print at the places given; null when it cannot say. */
+    legibility: suspend (Bitmap, List<TextBox>) -> Float? = { _, _ -> null },
 ) {
+    private val printLook = PrintLook(locateText, legibility)
+
     private val gate = runtime.turnGate
     private val encoder = LiveFrameEncoder()
     private val submitMutex = Mutex()
@@ -228,7 +234,22 @@ class GeminiLiveTransport(
         /** The phone's detector found print in this view. */
         var printSeen = false
         var smallPrint = false
+        /** How surely the phone read what was sent, and what it would have the user do about it. */
+        var certainty: Float? = null
+        var advice = SpokenNotices.COME_CLOSER
+        /** The phone's reading of another frame of the same view. */
+        var device2: List<TextGroundingGate.OpticalLine> = emptyList()
     }
+
+    /**
+     * A page that was read from a picture the phone could not read itself. While the camera stays on it, it is
+     * looked at again, and when it has become clear it is read once more: on the field pictures a box that was
+     * read with a line missing was perfectly sharp eight seconds later, and nobody looked.
+     */
+    private class Blurred(val certainty: Float, val generation: Long) { var looks = 0 }
+    @Volatile private var blurred: Blurred? = null
+    /** The request for a picture that is only to be looked at for that. */
+    @Volatile private var lookingAgain = -1L
 
     private var reading: CloudTurn? = null
 
@@ -385,7 +406,13 @@ class GeminiLiveTransport(
             val looked = lookingFirst && !lastAnswerHadText
             if (sameGeneration && settings.mode == AnalysisMode.TEXT_READING && lastSent != null && follower.isEmpty && !looked &&
                 !LiveTurnPolicy.resendsSameView(settings.mode, false, lastAnswerHadText, now - lastSent, emptyAnswersOnView)
-            ) return null
+            ) {
+                val soft = blurred?.takeIf { lookingFirst && it.generation == currentGeneration && it.looks < MOST_SECOND_LOOKS } ?: return null
+                if (audioPlayer.pendingMs() > 0L || now - lastReservedAtElapsedMs < SECOND_LOOK_MS) return null
+                soft.looks++
+                lastReservedAtElapsedMs = now
+                return latestTicket.incrementAndGet().also { lookingAgain = it }
+            }
 
             // A view that has been described rests, longer each time it had nothing new to show.
             if (sameGeneration && settings.mode == AnalysisMode.SCENE_DESCRIPTION && sceneAnsweredAt > 0L &&
@@ -422,12 +449,12 @@ class GeminiLiveTransport(
         settings: AppSettings,
         ticket: Long,
         expectedGeneration: Long = gate.generation(),
-        /** The clearer picture of this view if it is ready, or becomes ready within the milliseconds given. */
-        clearer: (suspend (Long) -> Bitmap?)? = null,
+        /** The last moment of video, for a sharper frame of this view. */
+        views: ClearView? = null,
     ): Boolean {
         val mine = OnItsWay(expectedGeneration, SystemClock.elapsedRealtime())
         onItsWay = mine
-        return try { submit(bitmap, trace, settings, ticket, expectedGeneration, clearer) }
+        return try { submit(bitmap, trace, settings, ticket, expectedGeneration, views) }
             finally { if (onItsWay === mine) onItsWay = null }
     }
 
@@ -445,7 +472,7 @@ class GeminiLiveTransport(
         settings: AppSettings,
         ticket: Long,
         expectedGeneration: Long,
-        clearer: (suspend (Long) -> Bitmap?)?,
+        views: ClearView?,
     ): Boolean = submitMutex.withLock {
         if (!supports(settings)) return@withLock false
         // Checked again after every wait: a frame that queued behind the handshake or behind the
@@ -458,9 +485,10 @@ class GeminiLiveTransport(
             sessionVoice = LiveVoices.resolve(settings.liveVoice)
             previousModels = settings.previousModels
             val spots = if (onLatest() && settings.mode == AnalysisMode.TEXT_READING) {
-                withTimeoutOrNull(LOOK_BUDGET_MS) { locateText(bitmap) }
+                withTimeoutOrNull(LOOK_BUDGET_MS) { locateText(bitmap) }?.let { PrintLook.withoutSigns(bitmap, it) }
             } else null
-            if (spots != null) {
+            val again = blurred?.takeIf { lookingAgain == ticket }
+            if (spots != null && again == null) {
                 val now = SystemClock.elapsedRealtime()
                 val printed = TextZoom.printed(spots)
                 val wanted = synchronized(messageLock) {
@@ -476,17 +504,26 @@ class GeminiLiveTransport(
                 }
             }
             val connection = async(Dispatchers.IO) { ensureConnected(apiKey, settings.mode) }
-            // Ordinary print goes at once. Only for very small print is a moment spent on a clearer picture.
-            val clear = if (spots.isNullOrEmpty()) null
-                else clearer?.invoke(if (TextZoom.smallPrint(spots, bitmap.width)) CLEAR_WAIT_MS else 0L)
+            // Print the phone reads with certainty goes at once. Only for the rest is a moment spent on a clearer picture.
+            val look = if (spots.isNullOrEmpty()) null else printLook.at(bitmap, trace.capturedAtElapsedNanos / 1_000_000L, spots, views,
+                if (again == null) CLEAR_WAIT_MS else 0L) { gate.generation() == expectedGeneration && ticket == latestTicket.get() }
+            if (again != null && (look?.certainty ?: 0f) < maxOf(PrintLook.CLEAR, again.certainty + CLEARER_BY)) {
+                if (look != null && look.picture !== bitmap) look.picture.recycle()
+                return@coroutineScope true
+            }
+            val smallPrint = look != null && TextZoom.smallPrint(look.spots, bitmap.width)
+            val advice = look?.let { PrintLook.advice(it.picture, it.spots, it.certainty) }
             val points = if (onLatest() && settings.mode == AnalysisMode.TEXT_READING) async(Dispatchers.Default) { pointsOf(bitmap) } else null
             val encodedTask = async(Dispatchers.Default) {
-                try { encodeForUplink(clear ?: bitmap, settings, spots.orEmpty()) } finally { clear?.recycle() }
+                encodeForUplink(look?.picture ?: bitmap, settings, look?.spots.orEmpty())
             }
             val sceneText = if (settings.mode == AnalysisMode.SCENE_DESCRIPTION) sceneTextFor(bitmap, expectedGeneration) else null
             val connected = connection.await()
             val pictures = encodedTask.await()
             val encoded = pictures.view
+            // The phone checks the numbers in what was sent, and in another frame when it was not sure of that one.
+            val sent = look?.picture ?: bitmap
+            if (sent !== bitmap) coroutineContext[Job]?.invokeOnCompletion { sent.recycle() }
 
             if (!connected) {
                 DiagnosticHub.record("LIVE_FRAME_RETRY", trace.fields(mapOf("reason" to "setup_not_ready")))
@@ -532,8 +569,8 @@ class GeminiLiveTransport(
             // Whether it is still the same page is for the phone to say; asked, the model went on with the old one.
             val page = if (remembered == null || here == null) null else samePage.compare(here)
             val offered = remembered?.takeIf {
-                page == null || page == com.abdullah.visionbridge.capture.vision.SamePage.Answer.SAME ||
-                    (page == com.abdullah.visionbridge.capture.vision.SamePage.Answer.TOO_PLAIN && (it.finished || !follower.isEmpty))
+                again == null && (page == null || page == com.abdullah.visionbridge.capture.vision.SamePage.Answer.SAME ||
+                    (page == com.abdullah.visionbridge.capture.vision.SamePage.Answer.TOO_PLAIN && (it.finished || !follower.isEmpty)))
             }
             if (page != null) DiagnosticHub.record("LIVE_SAME_PAGE", trace.fields(mapOf("answer" to page.name, "points" to here?.size, "continued" to (offered != null))))
             if (remembered != null && offered == null) follower.clear()
@@ -544,7 +581,7 @@ class GeminiLiveTransport(
             val instruction = if (settings.mode == AnalysisMode.SCENE_DESCRIPTION) {
                 sceneInstruction(settings, expectedGeneration, sceneText)
             } else CloudReading.instruction(offered, settings.describeAlongsideText, passed.size + 1, pictures.enlarged.size,
-                newest = model == LatestLive.MODEL, other = remembered != null && offered == null)
+                newest = model == LatestLive.MODEL, other = again == null && remembered != null && offered == null, clearer = again != null)
             val submittedAt = SystemClock.elapsedRealtimeNanos()
             val bound = capture.copy(submittedAtNanos = submittedAt, imageHash = encoded.imageHash)
 
@@ -598,7 +635,9 @@ class GeminiLiveTransport(
                     reading = if (readingMode) CloudTurn(bound).also {
                         it.quoted = offered?.heardTail
                         it.printSeen = spots?.isNotEmpty() == true
-                        it.smallPrint = spots != null && TextZoom.smallPrint(spots, bitmap.width)
+                        it.smallPrint = smallPrint
+                        it.certainty = look?.certainty
+                        if (advice != null) it.advice = advice
                     } else null
                     sceneHeld = if (!readingMode && SceneInstruction.asksOnlyForNews(instruction)) mutableListOf() else null
                     sceneUnchanged = false
@@ -642,6 +681,7 @@ class GeminiLiveTransport(
                 serverTurnOpen = true
                 saidAgain = null
                 askingAboutNothing = spots != null && spots.isEmpty()
+                blurred = look?.certainty?.takeIf { readingMode && again == null && it < PrintLook.UNCLEAR }?.let { Blurred(it, expectedGeneration) }
                 if (readingMode && onLatest()) {
                     follower.begin(pageSample(bitmap), SystemClock.elapsedRealtime())
                     here?.let(samePage::begin)
@@ -671,6 +711,9 @@ class GeminiLiveTransport(
                         "earlierPageImages" to passed.size,
                         "enlargedParts" to pictures.enlarged.size,
                         "textSpots" to spots?.size,
+                        "certainty" to look?.certainty,
+                        "olderByMs" to look?.let { trace.capturedAtElapsedNanos / 1_000_000L - it.seenAt },
+                        "becameClear" to (again != null),
                         "uplink" to uplink.level(sentAt).name,
                         "uplinkBytesPerSecond" to uplink.bytesPerSecond,
                         "outputWidth" to encoded.width,
@@ -697,7 +740,12 @@ class GeminiLiveTransport(
                 reading?.let { cloud ->
                     // The phone reads the captured pixels themselves, not the JPEG made for the wire.
                     // A copy, because the caller recycles the frame when this returns.
-                    startNumberCheck(cloud, runCatching { bitmap.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull())
+                    val unsure = look != null && (smallPrint || (look.certainty ?: 1f) < SURE_OF_NUMBERS)
+                    val area = if (unsure) TextZoom.whole(look!!.spots, sent.width, sent.height) else null
+                    startNumberCheck(cloud, runCatching { sent.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()) { copy ->
+                        if (area == null || look == null) null
+                        else views?.sharpest(copy, look.seenAt, RecentFrames.Area(area.left, area.top, area.right, area.bottom), sharper = .6)?.firstOrNull()?.picture
+                    }
                 }
                 true
             }
@@ -711,8 +759,9 @@ class GeminiLiveTransport(
         val parts = if (level == UplinkMeter.Level.GOOD) TextZoom.partsWithSurroundings(spots, bitmap.width, bitmap.height)
             else TextZoom.parts(spots, bitmap.width, bitmap.height).take(if (level == UplinkMeter.Level.POOR) 1 else TextZoom.MAX_PARTS)
         if (parts.isNotEmpty()) {
+            // Print was read alike from JPEG of quality 90 and 80, on field pictures and on known print.
             // The print goes at its own size; the whole view only has to show what is around it.
-            val quality = when (level) { UplinkMeter.Level.GOOD -> 90; UplinkMeter.Level.WEAK -> 84; UplinkMeter.Level.POOR -> 78 }
+            val quality = when (level) { UplinkMeter.Level.GOOD -> 84; UplinkMeter.Level.WEAK -> 80; UplinkMeter.Level.POOR -> 74 }
             return Pictures(encoder.encode(bitmap, 1_024, 72), parts.map { part ->
                 val cut = Bitmap.createBitmap(bitmap, part.left, part.top, part.width, part.height)
                 try { encoder.encode(cut, 1_800, quality) } finally { if (cut !== bitmap) cut.recycle() }
@@ -1817,6 +1866,12 @@ class GeminiLiveTransport(
             cloud.suppressed = true
             return
         }
+        // The model only ever says to come closer; when the phone sees that something else is wrong, that is said.
+        if (kind == CloudReading.Opening.COME_CLOSER && cloud.advice != SpokenNotices.COME_CLOSER) {
+            cloud.suppressed = true
+            if (speechEnabled) speakNotice(cloud.advice)
+            return
+        }
         if (!speechEnabled) return
         held.forEach { (bytes, rate) -> enqueueReading(cloud.turn, cloud, activeEpoch, bytes, rate) }
     }
@@ -1974,19 +2029,24 @@ class GeminiLiveTransport(
      * Reads the same pixels on the phone, in the background, only to check the numbers Gemini says.
      * The phone never speaks the page; it raises its hand only when it is sure a number differs.
      */
-    private fun startNumberCheck(cloud: CloudTurn, frame: Bitmap?) {
+    private fun startNumberCheck(cloud: CloudTurn, frame: Bitmap?, otherFrame: (Bitmap) -> Bitmap? = { null }) {
         opticalJob?.cancel()
         if (frame == null) return
         opticalJob = watchdogScope.launch {
             val started = SystemClock.elapsedRealtime()
+            // Found now, while the moment is still kept; read after the first.
+            val other = runCatching { otherFrame(frame) }.getOrNull()
             val evidence = try {
-                withTimeoutOrNull(NUMBER_CHECK_BUDGET_MS) { opticalEvidence(frame) {} }
+                withTimeoutOrNull(NUMBER_CHECK_BUDGET_MS) { opticalEvidence(frame) {} }.also {
+                    if (other != null) cloud.device2 = withTimeoutOrNull(NUMBER_CHECK_BUDGET_MS) { opticalEvidence(other) {} }?.recognizedLines.orEmpty()
+                }
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
                 null
             } finally {
                 frame.recycle()
+                other?.recycle()
             }
             synchronized(messageLock) {
                 DiagnosticHub.record("LIVE_NUMBER_CHECK_READ", cloud.turn.fields() + mapOf(
@@ -2005,12 +2065,18 @@ class GeminiLiveTransport(
         if (cloud.warned || !cloud.deviceDone || !cloud.playedOut) return
         val reported = cloud.reported ?: return
         cloud.warned = true
-        val found = NumberCheck.contradictions(reported, cloud.device)
+        val found = NumberCheck.contradictions(reported, cloud.device, cloud.device2)
         DiagnosticHub.record("LIVE_NUMBER_CHECK", cloud.turn.fields() + mapOf(
             "cloudNumbers" to reported.sumOf { NumberCheck.numbers(it).size },
-            "deviceLines" to cloud.device.size, "contradictions" to found.size))
-        val unsure = cloud.smallPrint && onLatest() && NumberCheck.unconfirmed(reported, cloud.device).isNotEmpty()
-        val warning = NumberCheck.warning(found) ?: if (unsure) SpokenNotices.SMALL_NUMBERS else return
+            "deviceLines" to cloud.device.size, "secondFrameLines" to cloud.device2.size, "contradictions" to found.size))
+        val unsure = (cloud.smallPrint || (cloud.certainty ?: 1f) < PrintLook.UNCLEAR) && onLatest() &&
+            NumberCheck.unconfirmed(reported, cloud.device + cloud.device2).isNotEmpty()
+        // Numbers first: a wrong word is mostly noticed, a wrong number is not.
+        val shared = if (!onLatest() || cloud.smallPrint.not() || (cloud.certainty ?: 1f) >= PrintLook.UNCLEAR) null
+            else NumberCheck.sharedWords(reported.joinToString("\n"), cloud.device + cloud.device2)
+        if (shared != null) DiagnosticHub.record("LIVE_WORDS_SHARED", cloud.turn.fields() + mapOf("share" to shared))
+        val warning = NumberCheck.warning(found) ?: if (unsure) SpokenNotices.SMALL_NUMBERS
+            else if (shared != null && shared < NumberCheck.FEW_SHARED) SpokenNotices.SMALL_WORDS else return
         if (!speechEnabled || gate.generation() != cloud.turn.visualGeneration) return
         speakNotice(warning)
     }
@@ -2126,7 +2192,7 @@ class GeminiLiveTransport(
                 // A status that came without sound is heard all the same, in the same voice.
                 if (speechEnabled && !cloud.suppressed && cloud.packets == 0) when (cloud.opening) {
                     CloudReading.Opening.NO_TEXT -> speakNotice(SpokenNotices.NO_TEXT)
-                    CloudReading.Opening.COME_CLOSER -> speakNotice(SpokenNotices.COME_CLOSER)
+                    CloudReading.Opening.COME_CLOSER -> speakNotice(cloud.advice)
                     else -> Unit
                 }
             }
@@ -2473,7 +2539,12 @@ class GeminiLiveTransport(
         /** How often the phone looks for print, and how long it may take over it. */
         private const val LOOK_INTERVAL_MS = 450L
         private const val LOOK_BUDGET_MS = 600L
-        private const val CLEAR_WAIT_MS = 450L
+        private const val CLEAR_WAIT_MS = 600L
+        /** A page read from a blurred picture is looked at again this often, this many times, and read again when it is this much clearer. */
+        private const val SECOND_LOOK_MS = 1_100L
+        private const val MOST_SECOND_LOOKS = 12
+        private const val CLEARER_BY = .25f
+        private const val SURE_OF_NUMBERS = .92f
         private const val UNBEGUN_BOUNDARY_MS = 1_500L
         private const val SOONEST_ANSWER_MS = 450L
         private const val ON_ITS_WAY_MS = 2_000L

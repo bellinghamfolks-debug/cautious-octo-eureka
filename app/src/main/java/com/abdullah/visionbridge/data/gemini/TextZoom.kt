@@ -48,15 +48,22 @@ internal object TextZoom {
         return if (above) listOf(rest) + parts else parts + rest
     }
 
-    fun parts(boxes: List<TextBox>, width: Int, height: Int): List<Part> {
-        if (boxes.isEmpty() || width <= 0 || height <= 0) return emptyList()
-        val heights = boxes.map { minOf(it.height, it.width) }.sorted()
-        val line = heights[heights.size / 2].coerceAtLeast(8)
-        val pad = (line * 1.5).toInt().coerceAtLeast(12)
-        val whole = Part(
+    /** All the print together, with a little room around it. */
+    fun whole(boxes: List<TextBox>, width: Int, height: Int): Part? {
+        if (boxes.isEmpty() || width <= 0 || height <= 0) return null
+        val pad = (middleHeight(boxes) * 1.5).toInt().coerceAtLeast(12)
+        return Part(
             (boxes.minOf { it.left } - pad).coerceAtLeast(0), (boxes.minOf { it.top } - pad).coerceAtLeast(0),
             (boxes.maxOf { it.right } + pad).coerceAtMost(width), (boxes.maxOf { it.bottom } + pad).coerceAtMost(height))
-        if (whole.width < 8 || whole.height < 8) return emptyList()
+            .takeIf { it.width >= 8 && it.height >= 8 }
+    }
+
+    private fun middleHeight(boxes: List<TextBox>) = boxes.map { minOf(it.height, it.width) }.sorted()[boxes.size / 2].coerceAtLeast(8)
+
+    fun parts(boxes: List<TextBox>, width: Int, height: Int): List<Part> {
+        val whole = whole(boxes, width, height) ?: return emptyList()
+        val heights = boxes.map { minOf(it.height, it.width) }.sorted()
+        val line = middleHeight(boxes)
         fun seen(area: Double) = minOf(1.0, sqrt(SEEN_PIXELS / area))
         val frame = width.toDouble() * height
         // Small lines decide: a label's heading is easy, its table is not.
@@ -87,7 +94,7 @@ internal object TextZoom {
         val heights = boxes.map { minOf(it.height, it.width) }.sorted()
         return heights[heights.size / 2] < width * SMALL_LINE
     }
-    private const val SMALL_LINE = .0135
+    private const val SMALL_LINE = .016
 
     /** How much print there is, to tell a label that came into view from the specks seen before it. */
     fun printed(boxes: List<TextBox>): Long = boxes.sumOf { it.width.toLong() * it.height }

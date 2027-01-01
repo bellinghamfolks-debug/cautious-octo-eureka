@@ -97,6 +97,10 @@ class BlindUserTrial {
         List(a.length()) { i -> a.getJSONArray(i).let { TextBox(it.getInt(0), it.getInt(1), it.getInt(2), it.getInt(3), .9f) } }
     } ?: emptyList()
 
+    /** How surely the phone's reader read each picture, worked out beforehand: it does not run here. */
+    private val certainties by lazy { script.optJSONObject("certainty") ?: JSONObject() }
+    private fun certainty(name: String): Float? = certainties.optDouble(name).takeIf { !it.isNaN() }?.toFloat()
+
     @Test fun reading() = lookAt("reading", AnalysisMode.TEXT_READING)
     @Test fun describing() = lookAt("describing", AnalysisMode.SCENE_DESCRIPTION)
 
@@ -110,7 +114,7 @@ class BlindUserTrial {
         val runtime = CaptureRuntime()
         var showing = ""
         val live = GeminiLiveTransport(runtime, keys, ear, opticalEvidence = { _, _ -> TextGroundingGate.Evidence("", 0f, 0, emptyList()) },
-            socketFactory = line, speakNotice = { log.add("notice", "text" to it) }, locateText = { Thread.sleep(170); print(showing) })
+            socketFactory = line, speakNotice = { log.add("notice", "text" to it) }, locateText = { Thread.sleep(170); print(showing) }, legibility = { _, _ -> certainty(showing) })
         val settings = AppSettings(mode = mode, liveVoice = "Kore", speechRate = speed, previousModels = previous, describeAlongsideText = false)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val scenes = scenesOf(name)

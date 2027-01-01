@@ -10,6 +10,9 @@ import android.graphics.Bitmap
  * variance of the Laplacian — the standard focus measure — on a small grey copy. A frame much
  * blurrier than the sharpest one seen in the last moment waits for a better one, for at most
  * [MAX_WAIT_MS], so a camera that is always moving is still described.
+ *
+ * It sees movement, not whether print can be read: a small letter is less than a pixel high here. For
+ * reading that is judged afterwards, at full size, by PrintLook.
  */
 class SharpFrameGate(
     private val windowMs: Long = WINDOW_MS,
@@ -68,7 +71,11 @@ class SharpFrameGate(
             val scale = SIDE.toFloat() / maxOf(bitmap.width, bitmap.height)
             val width = (bitmap.width * scale).toInt().coerceAtLeast(3)
             val height = (bitmap.height * scale).toInt().coerceAtLeast(3)
-            val small = Bitmap.createScaledBitmap(bitmap, width, height, true)
+            // Not the sides: the glasses draw their zoom signs there, which stay sharp while the view is a smear.
+            val aside = bitmap.width / 6
+            val small = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            android.graphics.Canvas(small).drawBitmap(bitmap, android.graphics.Rect(aside, 0, bitmap.width - aside, bitmap.height),
+                android.graphics.Rect(0, 0, width, height), android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG))
             return try {
                 val pixels = IntArray(width * height)
                 small.getPixels(pixels, 0, width, 0, 0, width, height)
@@ -78,7 +85,7 @@ class SharpFrameGate(
                 }
                 laplacianVariance(luma, width, height)
             } finally {
-                if (small !== bitmap) small.recycle()
+                small.recycle()
             }
         }
     }

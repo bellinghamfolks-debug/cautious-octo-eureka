@@ -178,7 +178,7 @@ internal object CloudReading {
      * the last [enlarged] images are parts of the current view, sent larger.
      */
     fun instruction(continuation: Continuation?, describe: Boolean, pages: Int = 1, enlarged: Int = 0,
-                    newest: Boolean = false, other: Boolean = false): String {
+                    newest: Boolean = false, other: Boolean = false, clearer: Boolean = false): String {
         val closer = when (enlarged) {
             0 -> ""
             1 -> " The last image is the printed part of the current view, enlarged: read from it. The image before it is the " +
@@ -188,6 +188,8 @@ internal object CloudReading {
                 "one picture and the parts overlap a little: read each line once."
         }
         val place = when {
+            clearer -> "The user heard this text read from a blurred image, perhaps with mistakes. It is sharp now. Begin with the words " +
+                "«صارت أوضح:» and then read all the text in this image from the beginning."
             continuation != null && pages > 1 ->
                 "The first $pages images show one page in the order the camera moved along it; the last is the view now. " +
                     "The user has heard the page up to these words: " + quote(continuation.heardTail) +

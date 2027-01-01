@@ -98,7 +98,8 @@ class LiveVoiceSessionTest {
 
     private class Session(val live: GeminiLiveTransport, val runtime: CaptureRuntime, val wires: LinkedBlockingQueue<Wire>)
 
-    private fun session(audio: Output, onNotice: (String) -> Unit = {}): Session {
+    private fun session(audio: Output, spots: (() -> List<com.abdullah.visionbridge.data.paddleocr.TextBox>)? = null, sure: (Bitmap) -> Float? = { null },
+                        onNotice: (String) -> Unit = {}): Session {
         val wires = LinkedBlockingQueue<Wire>()
         val runtime = CaptureRuntime()
         val live = GeminiLiveTransport(runtime, keys, audio, opticalEvidence = { image, _ ->
@@ -108,7 +109,7 @@ class LiveVoiceSessionTest {
                 TextGroundingGate.OpticalLine("Free delivery", .98f, 26),
             ))
         }, socketFactory = WebSocket.Factory { request, listener -> Wire(request, listener).also { wires.put(it) } },
-            speakNotice = onNotice)
+            speakNotice = onNotice, locateText = { spots?.invoke() }, legibility = { image, _ -> sure(image) })
         return Session(live, runtime, wires)
     }
 
@@ -128,7 +129,7 @@ class LiveVoiceSessionTest {
     }
 
     private var id = 0
-    private suspend fun Session.submit(frame: Bitmap, settings: AppSettings) {
+    private suspend fun Session.submit(frame: Bitmap, settings: AppSettings, views: com.abdullah.visionbridge.capture.ClearView? = null) {
         val seq = (++id).toString()
         val ticket = withTimeout(8000) {
             var reserved = live.reserveFrame(settings)
@@ -136,7 +137,7 @@ class LiveVoiceSessionTest {
             reserved
         }
         assertTrue(live.submitFrame(frame, DiagnosticTrace(seq, seq, System.currentTimeMillis(),
-            SystemClock.elapsedRealtimeNanos()), settings, ticket))
+            SystemClock.elapsedRealtimeNanos()), settings, ticket, views = views))
     }
 
     private fun Session.retire(interrupt: Boolean) {
@@ -453,5 +454,73 @@ class LiveVoiceSessionTest {
             assertTrue(wire.lastInstruction().contains("ليتكون غاز الأوزون"))
             assertTrue(wire.lastInstruction().contains("read aloud everything printed after them"))
         } finally { s.live.stop(); top.recycle(); middle.recycle(); bottom.recycle() }
+    }
+
+    private val twoLines = listOf(com.abdullah.visionbridge.data.paddleocr.TextBox(60, 80, 860, 130, .9f),
+        com.abdullah.visionbridge.data.paddleocr.TextBox(60, 200, 860, 250, .9f))
+
+    /** [page] as it looks out of focus. */
+    private fun soft(page: Bitmap): Bitmap = Bitmap.createScaledBitmap(page, page.width / 9, page.height / 9, true).let { small ->
+        Bitmap.createScaledBitmap(small, page.width, page.height, true).also { small.recycle() } }
+
+    /** Whether its strokes have hard edges: a stand-in for the phone's reader. */
+    private fun sharpness(image: Bitmap): Float {
+        val row = IntArray(image.width); var hard = 0
+        for (y in 60 until 300 step 7) { image.getPixels(row, 0, image.width, 0, y, image.width, 1)
+            for (x in 61 until 860) if (kotlin.math.abs((row[x] shr 8 and 255) - (row[x - 1] shr 8 and 255)) > 70) hard++ }
+        return if (hard > 60) .95f else .3f
+    }
+
+    @Test fun theSharpFrameOfAMomentAgoIsSentInsteadOfTheSoftOneInHand() = runBlocking {
+        val audio = Output(); val s = session(audio, spots = { twoLines }, sure = ::sharpness)
+        val settings = AppSettings(mode = AnalysisMode.TEXT_READING, describeAlongsideText = false)
+        val page = printed(5); val blurred = soft(page); val views = com.abdullah.visionbridge.capture.ClearView()
+        try {
+            assertEquals(.95f, sharpness(page)); assertEquals(.3f, sharpness(blurred))
+            suspend fun offer(image: Bitmap) { val at = SystemClock.elapsedRealtime(); views.offer(image, at); withTimeout(3_000) { while (views.newestAt < at) delay(5) } }
+            offer(page); delay(60); offer(blurred)
+            val wire = s.connect(settings)
+            s.submit(blurred, settings, views)
+            val parts = wire.turns().last().getJSONObject("clientContent").getJSONArray("turns").getJSONObject(0).getJSONArray("parts")
+            val jpeg = Base64.decode(parts.getJSONObject(0).getJSONObject("inlineData").getString("data"), Base64.DEFAULT)
+            val sent = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
+            assertEquals("the sharp one went out", .95f, sharpness(sent)); sent.recycle()
+        } finally { s.live.stop(); views.close(); page.recycle(); blurred.recycle() }
+    }
+
+    @Test fun aPageReadWhileBlurredIsReadOnceMoreWhenItBecomesClear() = runBlocking {
+        val audio = Output(); val s = session(audio, spots = { twoLines }, sure = ::sharpness)
+        val settings = AppSettings(mode = AnalysisMode.TEXT_READING, describeAlongsideText = false)
+        val page = printed(6); val blurred = soft(page)
+        try {
+            val wire = s.connect(settings)
+            s.submit(blurred, settings)
+            wire.message(words("JAMAL$end")); wire.message(sound(3_000)); wire.message(done)
+            // Still blurred: looked at, and nothing asked.
+            s.submit(blurred, settings)
+            assertEquals(1, wire.turns().size)
+            s.submit(page, settings)
+            assertEquals(2, wire.turns().size)
+            assertTrue(wire.lastInstruction(), wire.lastInstruction().contains("«صارت أوضح:»"))
+            wire.message(words("صارت أوضح: JAMAL EAU DE PARFUM$end")); wire.message(sound(5_000)); wire.message(done)
+            assertEquals(2, audio.accepted)
+            // Once. A clear page that was read is left alone.
+            delay(1_500)
+            assertNull(s.live.reserveFrame(settings))
+        } finally { s.live.stop(); page.recycle(); blurred.recycle() }
+    }
+
+    @Test fun printThatIsLargeAndSmearedAsksForAStillHandAndNotToComeCloser() = runBlocking {
+        val audio = Output(); val notice = CompletableDeferred<String>()
+        val s = session(audio, spots = { twoLines }, sure = { .2f }) { notice.complete(it) }
+        val settings = AppSettings(mode = AnalysisMode.TEXT_READING, describeAlongsideText = false)
+        val page = printed(7)
+        try {
+            val wire = s.connect(settings)
+            s.submit(page, settings)
+            wire.message(words("النص صغير، قرّب قليلًا")); wire.message(sound(1_500)); wire.message(done)
+            assertEquals(com.abdullah.visionbridge.capture.SpokenNotices.HOLD_STILL, withTimeout(3_000) { notice.await() })
+            assertEquals("the other advice is not heard", 0, audio.accepted)
+        } finally { s.live.stop(); page.recycle() }
     }
 }

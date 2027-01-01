@@ -1,6 +1,7 @@
 package com.abdullah.visionbridge.data.gemini
 
 import com.abdullah.visionbridge.data.vision.TextGroundingGate
+import kotlin.math.abs
 
 /**
  * Compares the numbers Gemini reported with the numbers the phone read from the same image.
@@ -44,14 +45,23 @@ internal object NumberCheck {
 
     private fun digits(token: String) = token.filter(Char::isDigit)
 
-    fun contradictions(cloudLines: List<String>, device: List<TextGroundingGate.OpticalLine>): List<Contradiction> {
+    /**
+     * [second] is the phone's reading of another frame of the same view. A number it reads alike in both is as
+     * good as one it reads with great certainty: on simulated video with known print, 75 numbers of 192 were
+     * read alike in the two sharpest frames and every one was right, against 34 by certainty alone. And one
+     * that the cloud and either frame agree on is not disputed by the other.
+     */
+    fun contradictions(cloudLines: List<String>, device: List<TextGroundingGate.OpticalLine>,
+                       second: List<TextGroundingGate.OpticalLine> = emptyList()): List<Contradiction> {
         val cloud = cloudLines.flatMap(::numbers).toSet()
         if (cloud.isEmpty()) return emptyList()
-        val allDevice = device.flatMap { numbers(it.text) }.toSet()
+        val inSecond = second.flatMap { numbers(it.text) }.toSet()
+        val allDevice = device.flatMap { numbers(it.text) }.toSet() + inSecond
         val found = linkedMapOf<String, Contradiction>()
         for (line in device) {
-            if (line.confidence < MIN_CONFIDENCE || line.heightPx < MIN_HEIGHT_PX) continue
+            val sure = line.confidence >= MIN_CONFIDENCE && line.heightPx >= MIN_HEIGHT_PX
             for (seen in numbers(line.text)) {
+                if (!sure && !(seen in inSecond && digits(seen).length >= TWICE_READ)) continue
                 if (digits(seen).length < 2 || seen in cloud) continue
                 // "1,000" and "1000" are the same number; a missing thousands comma is not a misreading.
                 if (cloud.any { it.replace(",", "") == seen.replace(",", "") }) continue
@@ -83,13 +93,31 @@ internal object NumberCheck {
     }
 
     private const val LONG_NUMBER = 5
+    /** Shorter numbers come out alike by chance. */
+    private const val TWICE_READ = 3
+
+    /**
+     * The share of the words said that the phone made out too, or null when too few were said to judge by.
+     * On very fine print the model says fluent words that are not there; the phone, which only spells what
+     * it sees, then agrees with hardly any of them.
+     */
+    fun sharedWords(said: String, device: List<TextGroundingGate.OpticalLine>): Double? {
+        val words = CloudReading.fold(CloudReading.withoutEnd(said)).split(' ').filter { it.length >= 4 && it.any(Char::isLetter) }.map(String::lowercase)
+        if (words.size < ENOUGH_WORDS) return null
+        val seen = device.flatMap { CloudReading.fold(it.text).lowercase().split(' ') }.filter { it.length >= 3 }
+        val joined = seen.joinToString(" ")
+        return words.count { w -> joined.contains(w) || seen.any { abs(it.length - w.length) <= 1 && editDistanceAtMostOne(it, w) } } / words.size.toDouble()
+    }
+    private const val ENOUGH_WORDS = 12
+    /** Under this share the user is told that words may be wrong. */
+    const val FEW_SHARED = .25
 
     /** The punctuation of a number, with every digit run collapsed: "12.50" → "#.#". */
     private fun shape(token: String): String = token.replace(Regex("[0-9]+"), "#")
 
     private fun editDistanceAtMostOne(a: String, b: String): Boolean {
         if (a == b) return false
-        if (kotlin.math.abs(a.length - b.length) > 1) return false
+        if (abs(a.length - b.length) > 1) return false
         var i = 0
         var j = 0
         var edits = 0

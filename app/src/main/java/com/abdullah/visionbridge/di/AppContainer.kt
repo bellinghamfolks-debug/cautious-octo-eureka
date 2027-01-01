@@ -51,6 +51,10 @@ class AppContainer(context: Context) {
     /** Where the print is in [image]; null when the phone's reader cannot say. */
     suspend fun locateText(image: android.graphics.Bitmap) = localOcrEngine.locateText(image)
 
+    /** How surely the phone reads the print at those places; null when its reader cannot say. */
+    suspend fun legibility(image: android.graphics.Bitmap, spots: List<com.abdullah.visionbridge.data.paddleocr.TextBox>) =
+        localOcrEngine.legibility(image, spots)
+
     /** The exact printed lines of [image] that pass the live reader's legibility rule. */
     suspend fun exactLines(image: android.graphics.Bitmap): List<String> =
         TextGroundingGate.liveReading(readOptical(image)).lines().map(String::trim).filter(String::isNotEmpty)
@@ -85,6 +89,7 @@ class AppContainer(context: Context) {
             opticalEvidence = { image, onLine -> readOptical(image, onLine) },
             speakNotice = { notice -> notices.say(notice) },
             locateText = ::locateText,
+            legibility = ::legibility,
         )
     }
     val coordinator = FrameBoundCoordinator(FrameTurnTransport(CellularNetworkManager(appContext)),

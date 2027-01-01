@@ -68,7 +68,7 @@ class MediaProjectionService : Service() {
     private val cameraViewport = SharedCameraViewport()
     private val sceneSharpness = SharpFrameGate()
     /** The cloud reader is sent the sharpest frame of a moment too: blur costs it letters. */
-    private val readingSharpness = SharpFrameGate()
+    private val readingSharpness = SharpFrameGate(maxWaitMs = 600L)
     /** What is being looked at, out of several frames, ready before it is asked for. */
     private val clearView = ClearView()
 
@@ -587,7 +587,8 @@ class MediaProjectionService : Service() {
             }
         }, readText = { image -> container.exactLines(image) },
             locateText = { image -> container.locateText(image) },
-            clearer = { image, at -> clearView.of(image, at) },
+            legibility = container::legibility,
+            views = clearView,
             voice = { com.abdullah.visionbridge.data.gemini.LiveVoices.resolve(activeSettings.liveVoice) },
             speechRate = { activeSettings.speechRate },
             previousModels = { activeSettings.previousModels },
@@ -987,7 +988,7 @@ class MediaProjectionService : Service() {
             serviceScope.launch {
                 try {
                     val sent = container.liveTransport.submitFrame(view, trace, settings, ticket, submittedGeneration,
-                        clearer = if (scene) null else { waitMs -> clearView.soon(view, waitMs) })
+                        views = if (scene) null else clearView)
                     if (!sent && !companionCapture && mediaProjection != null &&
                         submittedGeneration == container.runtime.turnGate.generation()) {
                         container.runtime.liveStatus(streaming = false, exactText = false)

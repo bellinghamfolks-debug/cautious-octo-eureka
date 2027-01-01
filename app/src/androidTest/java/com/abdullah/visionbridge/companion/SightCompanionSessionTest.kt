@@ -430,11 +430,13 @@ class SightCompanionSessionTest {
         camera.recycle()
         try {
             assertTrue(layout.closeVisible && layout.closeFocused)
-            assertEquals(965,out.width); assertEquals(458,out.height)
-            assertEquals(scene,out.getPixel(0,200)); assertEquals(scene,out.getPixel(964,457))
-            assertEquals(android.graphics.Color.BLACK,out.getPixel(140-69,88-76))
-            assertEquals(android.graphics.Color.BLACK,out.getPixel(240-69,98-76))
-            assertEquals(scene,out.getPixel(240-69,87-76))
+            // The glasses send 16 by 9; their app draws it wider.
+            fun across(x: Int) = (x - 69) * 814 / 965
+            assertEquals(814,out.width); assertEquals(458,out.height)
+            assertEquals(scene,out.getPixel(0,200)); assertEquals(scene,out.getPixel(813,457))
+            assertEquals(android.graphics.Color.BLACK,out.getPixel(across(140),88-76))
+            assertEquals(android.graphics.Color.BLACK,out.getPixel(across(240),98-76))
+            assertEquals(scene,out.getPixel(across(240),87-76))
         } finally { out.recycle(); source.recycle() }
     }
 

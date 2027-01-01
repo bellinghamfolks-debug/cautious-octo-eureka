@@ -113,12 +113,19 @@ assert on-device behaviour from unit tests alone.
   - Rules are heeded beside the picture, much less in the long instruction (`BESIDE_THE_PICTURE`).
   - It sees every picture with the same detail whatever its size, so print goes enlarged (`TextZoom`), with the rest of
     the same thing (`partsWithSurroundings`), and the companion gets it with the question itself.
-- `capture/vision/FrameStack.kt` and `capture/ClearView.kt`: a clearer picture from the last moment of video, averaged in
-  the background and never waited for. It may only average what the camera sent. No model that draws missing letters:
-  a made-up digit on a medicine looks as real as a true one.
+- Blur (build 100; measured in `docs/BLUR.md`). The glasses lose focus and find it again within seconds, so the frame in
+  hand is often not the one to read. `capture/ClearView.kt` keeps the last 1.8 s, `capture/vision/RecentFrames.kt` ranks those
+  frames by the sharpness of the print at full size, and `data/gemini/PrintLook.kt` sends the sharpest one *as the camera sent
+  it*. The phone's reader is the judge: print it reads with certainty of .8 goes at once, anything else waits at most 0.6 s, and
+  only while it is getting sharper. A page read from a blurred picture is read once more when it has become clear.
+  - Do not average frames, sharpen, deconvolve, pick colour channels or upscale: each was tried on known print and read no
+    better or worse. No model that draws missing letters: a made-up digit on a medicine looks as real as a true one.
+  - Do not judge readability by a measure of blur: noise deceives them all. Certainty of the reader did it in 98 of 100.
+  - Frames are laid on each other after the light is taken out (`withoutLight`), or they follow a mirrored lamp.
+- `capture/GlassesFrame.kt`: the eSight app stretches the 16:9 picture sideways by 19 %; it is put right here, once, for all modes.
 - `capture/vision/SamePage.kt`: the phone decides whether a view is still the page being read. Never ask the model:
   it read the old text on over something else. `NumberCheck.unconfirmed` has long numbers of very small print called
-  uncertain when the phone did not read them too; the model fills in digits of a blur and says them like any other.
+  uncertain when the phone did not read them too, in the picture sent or in a second frame; the model fills in digits of a blur and says them like any other.
 - The reader never tries the GPU: ONNX Runtime's WebGPU crashed in the Vulkan driver of two phones of three in Test Lab.
   `app/src/trialDevice` is the trial on real phones (`-PfieldTrial`, Firebase Test Lab); run it before a release.
 - App notices are spoken in the chosen Gemini voice from kept clips (`NoticeVoice`, `SpokenNotices`); the phone's voice only

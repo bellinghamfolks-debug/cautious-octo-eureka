@@ -66,7 +66,7 @@ class LivePhoneTrial {
     private fun note(line: String) { Log.i("PHONETRIAL", line) }
 
     /** A label as the glasses stream it: soft and noisy, and moving a little from one frame to the next. */
-    private fun label(lines: List<String>, size: Float, seed: Long): Bitmap {
+    private fun label(lines: List<String>, size: Float, seed: Long, soft: Float = 0f): Bitmap {
         val random = Random(seed)
         val small = Bitmap.createBitmap(1280, 608, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(small)
@@ -76,6 +76,13 @@ class LivePhoneTrial {
         canvas.drawRect(300f, 60f, 980f, 550f, Paint().apply { color = Color.rgb(176, 196, 172) })
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(30, 42, 34); textSize = size; textAlign = Paint.Align.CENTER }
         lines.forEachIndexed { i, line -> canvas.drawText(line, 640f, 120f + i * size * 1.7f, paint) }
+        if (soft > 0f) {
+            // Out of focus: a smaller picture brought back to size, twice.
+            repeat(2) {
+                val tiny = Bitmap.createScaledBitmap(small, (1280 / (1 + soft)).toInt(), (608 / (1 + soft)).toInt(), true)
+                canvas.setMatrix(null); canvas.drawBitmap(tiny, null, android.graphics.Rect(0, 0, 1280, 608), Paint(Paint.FILTER_BITMAP_FLAG)); tiny.recycle()
+            }
+        }
         val pixels = IntArray(1280 * 608).also { small.getPixels(it, 0, 1280, 0, 0, 1280, 608) }
         for (i in pixels.indices) {
             val n = (random.nextGaussian() * 9).toInt(); val p = pixels[i]
@@ -137,7 +144,8 @@ class LivePhoneTrial {
         var locating = 0L
         val live = GeminiLiveTransport(runtime, keys, ear, opticalEvidence = { _, _ -> TextGroundingGate.Evidence("", 0f, 0, emptyList()) },
             speakNotice = { note("notice $it") }, socketFactory = Tapped(LiveConnector.hedged(LiveConnector.client())),
-            locateText = { image -> val t = SystemClock.elapsedRealtime(); reader.locateText(image).also { locating = SystemClock.elapsedRealtime() - t; note("located ${it?.size} in $locating ms") } })
+            locateText = { image -> val t = SystemClock.elapsedRealtime(); reader.locateText(image).also { locating = SystemClock.elapsedRealtime() - t; note("located ${it?.size} in $locating ms") } },
+            legibility = { image, spots -> val t = SystemClock.elapsedRealtime(); reader.legibility(image, spots).also { note("certainty $it in ${SystemClock.elapsedRealtime() - t} ms") } })
         val clear = ClearView()
         val settings = AppSettings(mode = AnalysisMode.TEXT_READING, liveVoice = "Kore", speechRate = 1.1f, describeAlongsideText = false)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -151,6 +159,9 @@ class LivePhoneTrial {
                 Triple(listOf("لوميدركس ٢٥٠ ملجم", "Take one tablet twice daily", "EXP 02/2029  LOT K7714"), 34f, listOf("02/2029", "K7714", "twice")),
                 Triple(listOf("مكونات: ماء، زيت جوز الهند، حمض الستريك", "رخصة رقم 840-2719 هاتف 0138046275", "Batch RB-58036, best before 09/2028",
                     "barcode 6281047930562", "سجل تجاري 2050117364"), 19f, listOf("840-2719", "0138046275", "RB-58036", "09/2028", "6281047930562", "2050117364")),
+                // The same kind of label while the camera is looking for its focus.
+                Triple(listOf("هاتف 0553918264 رخصة 731-4408", "Lot QX-90217, use before 11/2030", "barcode 6290415573308", "السعر 148.75 ريال"), 22f,
+                    listOf("0553918264", "731-4408", "QX-90217", "11/2030", "6290415573308", "148.75")),
             )
             for ((number, scene) in scenes.withIndex()) {
                 val (lines, size, wanted) = scene
@@ -160,15 +171,17 @@ class LivePhoneTrial {
                 val start = SystemClock.elapsedRealtime()
                 var used = 0; var frame = 0L; var said = ""; var last = ""
                 while (SystemClock.elapsedRealtime() - start < 45_000 && !(ear.ended > 0 && SystemClock.elapsedRealtime() - ear.ended > 1_500)) {
-                    val view = label(lines, size, number * 1000 + frame++)
+                    val since = (SystemClock.elapsedRealtime() - start) / 1000f
+                    val soft = if (number < 3) 0f else (1.9f - kotlin.math.abs(since - .15f) * 2.6f).let { if (since < .15f) 1.5f else it }.coerceAtLeast(0f)
+                    val view = label(lines, size, number * 1000 + frame++, soft)
                     val at = SystemClock.elapsedRealtime()
                     clear.offer(view, at)
                     val ticket = live.reserveFrame(settings)
                     if (ticket == null) { live.followPage(view, settings); view.recycle() } else {
                         val generation = runtime.turnGate.generation(); val id = "P$number-$frame"
                         scope.launch {
-                            runCatching { live.submitFrame(view, DiagnosticTrace(id, id, System.currentTimeMillis(), SystemClock.elapsedRealtimeNanos()), settings, ticket, generation,
-                                clearer = { wait -> clear.soon(view, wait).also { note("clearer wait=$wait given=${it != null} after ${SystemClock.elapsedRealtime() - at} ms"); if (it != null) used++ } }) }
+                            runCatching { live.submitFrame(view, DiagnosticTrace(id, id, System.currentTimeMillis(), at * 1_000_000L), settings, ticket, generation,
+                                views = clear) }
                                 .onFailure { note("error $it") }
                             view.recycle()
                         }

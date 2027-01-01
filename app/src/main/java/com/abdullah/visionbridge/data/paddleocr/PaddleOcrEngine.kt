@@ -280,7 +280,22 @@ class PaddleOcrEngine(
      * picture. A moment is given for that other reading to let go: it is usually the check of the last
      * page's numbers, just cancelled because the view changed.
      */
-    suspend fun locateText(bitmap: Bitmap): List<TextBox>? {
+    suspend fun locateText(bitmap: Bitmap): List<TextBox>? = whenFree { active -> detect(active, bitmap, LIVE_FULL_EDGE).boxes }
+
+    /**
+     * How surely the reader reads the print at [boxes], from 0 to 1: the middle one of a few lines, the small
+     * ones among them. Null when the reader is busy or there is no line to try. See PrintLook.
+     */
+    suspend fun legibility(bitmap: Bitmap, boxes: List<TextBox>): Float? {
+        val lines = linesToTry(boxes)
+        if (lines.isEmpty()) return null
+        return whenFree { active ->
+            val sure = readBoxes(active, bitmap, lines, LEGIBILITY_CROP_WIDTH, null).map { it?.confidence ?: 0f }.sorted()
+            sure[sure.size / 2]
+        }
+    }
+
+    private suspend fun <T> whenFree(work: (Sessions) -> T): T? {
         val active = sessions ?: return null
         if (!inferenceMutex.tryLock()) {
             val until = SystemClock.elapsedRealtime() + LOCATE_WAIT_MS
@@ -292,7 +307,7 @@ class PaddleOcrEngine(
             if (!held) return null
         }
         return try {
-            withContext(Dispatchers.Default) { terminable { detect(active, bitmap, LIVE_FULL_EDGE).boxes } }
+            withContext(Dispatchers.Default) { terminable { work(active) } }
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -1194,6 +1209,14 @@ class PaddleOcrEngine(
         private const val RUNTIME_PROFILE_KEY = "profile"
         private const val BENCHMARK_SIDE = 416
         private const val BENCHMARK_RUNS = 2
+        private const val LEGIBILITY_CROP_WIDTH = 640
+
+        /** Up to three lines: small, middling and large, each wide enough to hold a word. */
+        internal fun linesToTry(boxes: List<TextBox>): List<TextBox> {
+            val lines = boxes.filter { it.width >= it.height * 3 / 2 && it.height >= 6 }.sortedBy { it.height }
+            if (lines.size <= 3) return lines
+            return listOf(lines[lines.size / 5], lines[lines.size / 2], lines[lines.size * 4 / 5])
+        }
         private const val LOCATE_WAIT_MS = 300L
         private const val BENCHMARK_LINES = NpuModels.BATCH
         /** The recognizers emit one step per this many input columns. */
