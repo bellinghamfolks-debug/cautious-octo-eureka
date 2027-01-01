@@ -1051,7 +1051,11 @@ class PaddleOcrEngine(
         val legacy = OrtRuntimeProfile(OrtRuntimeProfile.Accelerator.XNNPACK, inferenceThreadCount())
         val preferences = context.getSharedPreferences(RUNTIME_PREFERENCES, Context.MODE_PRIVATE)
         val deviceKey = "${android.os.Build.FINGERPRINT}|$BENCHMARK_REVISION|$cores"
-        fun blocked(): Set<String> = preferences.getString(RUNTIME_BLOCKED_KEY, "").orEmpty().split(',').filter { it.isNotEmpty() }.toSet()
+        // The GPU is out of the running on every phone. Timing it once after installation crashed inside the
+        // maker's Vulkan driver on two phones of three (Galaxy A55 and A36), which takes the whole app down,
+        // and on the phone this is made for the processor had been chosen over it anyway.
+        fun blocked(): Set<String> = preferences.getString(RUNTIME_BLOCKED_KEY, "").orEmpty().split(',').filter { it.isNotEmpty() }.toSet() +
+            OrtRuntimeProfile.Accelerator.WEBGPU.id
         fun block(ids: Collection<String>) = preferences.edit().putString(RUNTIME_BLOCKED_KEY, (blocked() + ids).joinToString(",")).commit()
         preferences.getString(RUNTIME_RUNNING_KEY, null)?.let { crashed ->
             DiagnosticHub.record("PPOCR_RUNTIME_CANDIDATE_CRASHED", mapOf("candidate" to crashed))
