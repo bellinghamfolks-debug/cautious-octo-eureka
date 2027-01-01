@@ -106,15 +106,19 @@ internal class BlankViews {
     private var asked = 0
     private var askedAt = 0L
     private var lastPrinted = 0L
+    /** Print the cloud has called nothing is asked about once more without much delay. */
+    private var secondLook = false
 
     /** Whether the cloud is to be asked about a view on which the phone found [printed] pixels of print. */
     fun ask(printed: Long, now: Long, lastAnswerEmpty: Boolean): Boolean {
         if (printed > 0) {
             // The same specks the cloud has already called nothing are not asked about at once again.
-            val same = lastAnswerEmpty && printed < lastPrinted * 8 / 5 && now - askedAt < waitMs()
+            val wait = if (secondLook) waitMs() else SECOND_LOOK_MS
+            val same = lastAnswerEmpty && printed < lastPrinted * 8 / 5 && now - askedAt < wait
             if (same) return false
             since = null
             if (!lastAnswerEmpty) asked = 0
+            secondLook = lastAnswerEmpty
             lastPrinted = printed
             askedAt = now
             return true
@@ -132,5 +136,5 @@ internal class BlankViews {
 
     private fun waitMs() = (4_000L shl (asked - 1).coerceIn(0, 3)).coerceAtMost(20_000L)
 
-    companion object { const val SETTLED_MS = 1_800L }
+    companion object { const val SETTLED_MS = 1_800L; const val SECOND_LOOK_MS = 700L }
 }

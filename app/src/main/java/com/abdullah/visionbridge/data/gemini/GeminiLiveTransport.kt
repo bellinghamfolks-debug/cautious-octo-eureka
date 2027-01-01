@@ -224,6 +224,8 @@ class GeminiLiveTransport(
         var framesBefore = 0L
         /** What this turn was told the user had heard; see [CloudReading.repeatsWhatWasHeard]. */
         var quoted: String? = null
+        /** The phone's detector found print in this view. */
+        var printSeen = false
     }
 
     private var reading: CloudTurn? = null
@@ -544,7 +546,10 @@ class GeminiLiveTransport(
                     driftedAtElapsedMs = 0L
                     driftChanges = 0
                     staleTurnCompletePending = false
-                    reading = if (readingMode) CloudTurn(bound).also { it.quoted = offered?.heardTail } else null
+                    reading = if (readingMode) CloudTurn(bound).also {
+                        it.quoted = offered?.heardTail
+                        it.printSeen = spots?.isNotEmpty() == true
+                    } else null
                     sceneHeld = if (!readingMode && SceneInstruction.asksOnlyForNews(instruction)) mutableListOf() else null
                     sceneUnchanged = false
                     if (sceneHeld == null) { unchangedAnswers = 0; sceneAnsweredAt = 0L }
@@ -858,6 +863,14 @@ class GeminiLiveTransport(
                     val answered = LiveTurnPolicy.answered(firstAudioSeen, firstTextSeen, toolCallSeen)
                     // Still on its way out of the phone: that wait is watchUpload's.
                     if (model == LatestLive.MODEL && (socket?.queueSize() ?: 0L) > 0L) return@synchronized
+                    // Stopped in the middle of a page: what was heard is kept and the page taken up from there.
+                    val stalled = reading?.takeIf { it.turn === turn && answered && model == LatestLive.MODEL && it.packets > 0 }
+                    if (stalled != null && SystemClock.elapsedRealtime() - lastProgressAt >= STALLED_ANSWER_MS && audioPlayer.pendingMs() == 0L) {
+                        DiagnosticHub.record("LIVE_ANSWER_STALLED", turn.fields() + mapOf("said" to DiagnosticHub.text(transcript.toString().trim())))
+                        supersedeReading("answer_stalled")
+                        lookAgain()
+                        return@launch
+                    }
                     val deadline = if (answered) 12_000L else patience
                     if (SystemClock.elapsedRealtime() - lastProgressAt >= deadline) {
                         DiagnosticHub.record(if (answered) "LIVE_TURN_BOUNDARY_TIMEOUT" else "LIVE_TURN_SILENT",
@@ -1694,8 +1707,9 @@ class GeminiLiveTransport(
                 noTextSpokenSinceReading = false
                 true
             }
+            // Not while the phone sees print there: the view is looked at once more before the user is told.
             CloudReading.Opening.NO_TEXT ->
-                (!noTextSpokenSinceReading && now - noTextSpokenAt >= NO_TEXT_MIN_INTERVAL_MS).also {
+                (!(cloud.printSeen && emptyAnswersOnView == 0) && !noTextSpokenSinceReading && now - noTextSpokenAt >= NO_TEXT_MIN_INTERVAL_MS).also {
                     if (it) { noTextSpokenSinceReading = true; noTextSpokenAt = now }
                 }
             CloudReading.Opening.COME_CLOSER -> (now - closerSpokenAt >= CLOSER_MIN_INTERVAL_MS).also {
@@ -2369,6 +2383,7 @@ class GeminiLiveTransport(
         private const val LOOK_INTERVAL_MS = 450L
         private const val LOOK_BUDGET_MS = 600L
         private const val CLEAR_WAIT_MS = 450L
+        private const val STALLED_ANSWER_MS = 6_000L
 
         /** An upload that has not moved for this long is given up. */
         private const val UPLOAD_STALLED_MS = 3_000L
