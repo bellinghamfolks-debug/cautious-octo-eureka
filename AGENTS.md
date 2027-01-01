@@ -102,6 +102,23 @@ assert on-device behaviour from unit tests alone.
   unprompted remarks inside a quiet time the user asked for; never add muting by guesswork. Its state lives in
   process memory only. `CompanionEarcons`: five state tones, none of which may ever mean "safe". Both have a
   switch in settings. Companion speech is queued up to two minutes: at ten seconds long answers were thrown away.
+- Gemini Live 1, found by trying it with the app's own code (build 99; `docs/LIVE_TRIAL.md`):
+  - It stops the sound of a short answer at a whole second and says it has finished. Every reading ends with
+    «هذا كل المكتوب، انتهى النص.» so that this is what is lost, and a reading without it is said again
+    (`CloudReading.wasCut`, `askForTheEnd`). Do not shorten that sentence and do not trust the transcript: it runs ahead
+    of the sound and is complete when the sound is not.
+  - It is given no tool for reading, no output limit (thinking counts against it) and no session handle.
+  - A picture sent as live video is seen about 0.3 s later. A question right behind it is answered as if there
+    were none, and for reading whole labels were invented: pictures for reading go inside the turn.
+  - Rules are heeded beside the picture, much less in the long instruction (`BESIDE_THE_PICTURE`).
+  - It sees every picture with the same detail whatever its size, so print goes enlarged (`TextZoom`), with the rest of
+    the same thing (`partsWithSurroundings`), and the companion gets it with the question itself.
+- `capture/vision/FrameStack.kt` and `capture/ClearView.kt`: a clearer picture from the last moment of video, averaged in
+  the background and never waited for. It may only average what the camera sent. No model that draws missing letters:
+  a made-up digit on a medicine looks as real as a true one.
+- App notices are spoken in the chosen Gemini voice from kept clips (`NoticeVoice`, `SpokenNotices`); the phone's voice only
+  until a clip exists, and never for content. The companion's microphone sends speech only (`VoiceGate`), and a question
+  is kept until it is answered (`SpokenQuestion`).
 - One model serves everything (`data/gemini/LatestLive.kt`, build 98): reading, describing, the companion
   and the voice samples. The app never moves to an older model by itself. A refused setup is sent again
   without the field the server named (`LiveSetupCorrections`); a model that goes on not answering is said

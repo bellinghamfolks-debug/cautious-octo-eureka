@@ -41,7 +41,7 @@ android {
         applicationId = "com.abdullah.visionbridge"
         minSdk = 26
         targetSdk = 36
-        versionCode = 98
+        versionCode = 99
         versionName = "3.18.7"
 
         ndk {
@@ -63,7 +63,7 @@ android {
         create("validation") {
             initWith(getByName("debug"))
             applicationIdSuffix = ".stable"
-            versionNameSuffix = "-stable-signing-test29"
+            versionNameSuffix = "-stable-signing-test30"
             // Prefer the stable key. The debug keystore is generated per machine, and on a CI
             // runner that means a new key for every build: Android then refuses to install one
             // candidate over the previous one, and the only way forward is to uninstall and lose
@@ -128,7 +128,10 @@ android {
         unitTests.isIncludeAndroidResources = true
     }
 
-    if (providers.gradleProperty("fieldTrial").isPresent) sourceSets.getByName("test").java.srcDir("src/trial/java")
+    if (providers.gradleProperty("fieldTrial").isPresent) {
+        sourceSets.getByName("test").java.srcDir("src/trial/java")
+        sourceSets.getByName("androidTest").java.srcDir("src/trialDevice/java")
+    }
 }
 
 dependencies {

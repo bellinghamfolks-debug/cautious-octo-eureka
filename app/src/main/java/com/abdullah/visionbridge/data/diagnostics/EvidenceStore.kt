@@ -278,7 +278,14 @@ class EvidenceStore(val directory: File) {
     /** Converts recorded sound to AAC for sending; see [AudioCompactor]. */
     fun compactAudio(): Int {
         val waiting = playbackFiles().filter { it.extension == "wav" && it.name.startsWith("audio-") }
-        val converted = waiting.count { AudioCompactor.compact(it).extension == "m4a" }
+        // One after another took 138 seconds of a field test's export, on a phone with eight cores. A file
+        // the encoders had no room for stays as it was, and is taken again alone.
+        val workers = java.util.concurrent.Executors.newFixedThreadPool(COMPACTING_AT_ONCE)
+        try {
+            waiting.sortedByDescending { it.length() }.map { workers.submit { AudioCompactor.compact(it) } }.forEach { runCatching { it.get() } }
+        } finally { workers.shutdown() }
+        waiting.filter { it.exists() }.forEach { AudioCompactor.compact(it) }
+        val converted = waiting.count { !it.exists() }
         synchronized(lock) { playbackBytes = playbackFiles().sumOf { it.length() } }
         return converted
     }
@@ -697,6 +704,7 @@ class EvidenceStore(val directory: File) {
 
         /** Per-session list of finished segments, with the encoder's own frame count. */
         const val SEGMENTS_FILE = "segments.jsonl"
+        private const val COMPACTING_AT_ONCE = 4
         const val AUDIO_INDEX = "audio.jsonl"
         const val SENT_INDEX = "sent.jsonl"
         private val AUDIO_EXTENSIONS = setOf("wav", "m4a")
