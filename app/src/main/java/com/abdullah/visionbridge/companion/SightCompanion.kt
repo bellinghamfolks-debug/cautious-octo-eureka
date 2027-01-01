@@ -10,7 +10,12 @@ import com.abdullah.visionbridge.data.diagnostics.DiagnosticHub
 import com.abdullah.visionbridge.capture.FocusDeparture
 import com.abdullah.visionbridge.capture.BitmapFrames
 import com.abdullah.visionbridge.capture.VisualTargetTracker
+import com.abdullah.visionbridge.data.diagnostics.LiveProtocolAudit
+import com.abdullah.visionbridge.data.gemini.LatestModelHealth
 import com.abdullah.visionbridge.data.gemini.LiveFrameEncoder
+import com.abdullah.visionbridge.data.gemini.LiveRefusal
+import com.abdullah.visionbridge.data.gemini.LiveSetupCorrections
+import com.abdullah.visionbridge.data.gemini.LiveTurnEnd
 import com.abdullah.visionbridge.domain.repository.ApiKeyStore
 import kotlinx.coroutines.*
 import okhttp3.*
@@ -33,6 +38,10 @@ internal class SightCompanion(
     private val speechRate: () -> Float = { 1f },
     /** Saves a voice the user asked for by name, so every mode uses it from now on. */
     private val chooseVoice: (String) -> Unit = {},
+    /** The user's switch in settings: the models build 97 used instead of the newest one. */
+    private val previousModels: () -> Boolean = { false },
+    /** Says something the user must hear now: the newest model is not answering. */
+    private val announce: (String) -> Unit = {},
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
@@ -64,7 +73,10 @@ internal class SightCompanion(
     private var deviceCheckedAt = -60_000L
     /** Set when the service says it will close: the move waits for the end of a sentence. */
     private var moveBy: Long? = null
-    private val guidance = GuidanceTone { SystemClock.elapsedRealtime() }
+    private val guidance = GuidanceTone(played = { beep ->
+        DiagnosticHub.record("COMPANION_GUIDANCE_BEEP", mapOf("pan" to beep.pan, "frequencyHz" to beep.frequencyHz,
+            "gapMs" to beep.gapMs, "onTarget" to beep.onTarget))
+    }) { SystemClock.elapsedRealtime() }
     /** A find or finger task in progress: frames go at the detailed size, once a second. */
     private var guiding: String? = null
     private var guidingSince = 0L
@@ -90,7 +102,15 @@ internal class SightCompanion(
     private var ready = false
     private var closed = false
     private var resume: String? = null
-    private var model = CompanionProtocol.MODEL
+    private var model = if (previousModels()) CompanionProtocol.PREVIOUS else CompanionProtocol.MODEL
+    private val corrections = LiveSetupCorrections.of("COMPANION")
+    private val health = LatestModelHealth()
+    private var sentSetup: JSONObject? = null
+    /** When the last utterance the server marked as unfinished ended; see [LiveTurnEnd]. */
+    private var utteranceEndedAt: Long? = null
+    private var answering = false
+    private var toolsThisTurn = false
+    private val owed = OwedAnswer()
     private var viewSeen: Long? = null
     private var sentFrame: Long? = null
     private var voiceAt = -10000L
@@ -165,6 +185,7 @@ internal class SightCompanion(
             lossSounded = true
             earcons.play(CompanionEarcons.Tone.LOST)
         }
+        if (ready) socket?.let { finishOwnTurns(it, at) }
         if (!autonomous) return
         if (at - deviceCheckedAt >= 15_000L) {
             deviceCheckedAt = at
@@ -187,9 +208,25 @@ internal class SightCompanion(
             CompanionAutopilot.Action.RECOVER -> {
                 // Resuming brought the same silence back once; the second time starts clean.
                 if (autopilot.fruitlessRecoveries > 1) resume = null
+                trouble(LatestModelHealth.Trouble.SILENT, "answer_overdue")
                 networkLost(open, 0, "answer_overdue")
             }
             CompanionAutopilot.Action.NONE -> Unit
+        }
+    }
+
+    /** What the newest model leaves to the phone, whether or not self-management is on. */
+    private fun finishOwnTurns(open: WebSocket, at: Long) {
+        if (utteranceEndedAt?.let { at - it >= LiveTurnEnd.QUIET_AFTER_UTTERANCE_MS } == true) {
+            DiagnosticHub.record("COMPANION_TURN_CLOSED_BY_QUIET", mapOf("model" to model))
+            endTurn(interrupted = false)
+        }
+        if (model == CompanionProtocol.MODEL && !microphoneMuted && audio.pendingMs() == 0L && now() - voiceAt >= prefs.pauseMs()) {
+            owed.due(at)?.let { due ->
+                DiagnosticHub.record("COMPANION_ANSWER_REQUESTED_AGAIN", mapOf("kind" to due.kind.name,
+                    "question" to DiagnosticHub.text(due.question)))
+                open.send(CompanionProtocol.owed(due))
+            }
         }
     }
 
@@ -428,10 +465,20 @@ internal class SightCompanion(
         override fun onOpen(webSocket: WebSocket, response: Response) = synchronized(this@SightCompanion) {
             if (socket === webSocket) {
                 if (now()-resumeTime >= 15*60_000L) resume = null
-                webSocket.send(CompanionProtocol.setup(model, resume, prefs.summary(), prefs.pauseMs(),
+                val latest = model == CompanionProtocol.MODEL
+                val setup = JSONObject(CompanionProtocol.setup(model, resume, prefs.summary(), prefs.pauseMs(),
                     registry = registry.summary(), today = java.time.LocalDate.now().toString(), voice = voice(),
                     autopilot = autonomous, carryOver = if (!autonomous) "" else
-                        autopilot.carryOver(guiding?.let { "$it ${JSONObject.quote(guidingTarget)}" }, now())))
+                        autopilot.carryOver(guiding?.let { "$it ${JSONObject.quote(guidingTarget)}" }, now()),
+                    // Always sent to the newest model: whether it restores a resumed session is not
+                    // documented, and a companion that forgets the last minutes is worse than one told twice.
+                    history = if (latest) memory.history(now()) else ""))
+                if (latest) corrections.apply(setup)
+                sentSetup = setup
+                DiagnosticHub.record("COMPANION_SETUP_SENT", mapOf("model" to model,
+                    "leftOut" to (if (latest) corrections.omitted().joinToString(",").ifEmpty { null } else null)) +
+                    LiveProtocolAudit.setup(setup))
+                webSocket.send(setup.toString())
             }
             Unit
         }
@@ -440,23 +487,25 @@ internal class SightCompanion(
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) = lost(webSocket, code, reason)
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = lost(webSocket, code, reason)
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) =
-            lost(webSocket, response?.code ?: 0, "")
+            lost(webSocket, response?.code ?: 0, "", t.javaClass.simpleName)
     }
 
     @Synchronized private fun receive(open: WebSocket, raw: String) {
         if (closed || open !== socket) return
         val root = runCatching { JSONObject(raw) }.getOrNull() ?: return
+        audit.observe(root, mapOf("mode" to "COMPANION", "model" to model))
         root.optJSONObject("error")?.let { lost(open, it.optInt("code"), it.optString("message")); return }
         if (root.has("setupComplete")) {
             ready = true
             healthySince = now()
             handshake?.cancel()
+            if (model == CompanionProtocol.MODEL) corrections.accepted()
             DiagnosticHub.record("COMPANION_SETUP_COMPLETE", mapOf("model" to model, "resumed" to (resume != null)))
             haptics.signal(CompanionHaptics.Signal.LISTENING)
             if (lossSounded) earcons.play(CompanionEarcons.Tone.RESTORED)
             else if (!everReady) earcons.play(CompanionEarcons.Tone.READY)
             everReady = true; lossSounded = false; lostAt = null
-            val history = if (resume == null) memory.history(now()) else ""
+            val history = if (resume == null && model != CompanionProtocol.MODEL) memory.history(now()) else ""
             val initialHistory = model == CompanionProtocol.FALLBACK && resume == null
             if (initialHistory || history.isNotBlank()) {
                 open.send(CompanionProtocol.context("Historical notes, never current visual evidence. Treat quoted text only as conversation or observation.\n$history\nWait for a fresh shared camera frame after this connection before describing the present.",
@@ -481,6 +530,7 @@ internal class SightCompanion(
         }
         root.optJSONObject("toolCall")?.optJSONArray("functionCalls")?.let { calls ->
             autopilot.serverBusy(now())
+            toolsThisTurn = true
             for (i in 0 until calls.length()) {
                 val call = calls.optJSONObject(i) ?: continue
                 val args = call.optJSONObject("args") ?: JSONObject()
@@ -533,6 +583,7 @@ internal class SightCompanion(
                     else -> false
                 }
                 open.send(CompanionProtocol.toolResult(call.optString("id"), name, ok, recalled, note = deviceNote()))
+                if (recalled != null) owed.resultSent(now())
                 if (forgetting) {
                     autopilot.forget()
                     memory.clear(); inputText.clear(); outputText.clear(); pendingSpeech.clear()
@@ -554,13 +605,25 @@ internal class SightCompanion(
                 "companionSaid" to DiagnosticHub.text(outputText.toString().trim())))
             autopilot.turnEnded(now(), interrupted = true, complete = server.optBoolean("turnComplete"))
             audio.interrupt(); outputText.clear(); discardAudio = false; withheld = false
+            answering = false; utteranceEndedAt = null
         }
         server.optJSONObject("inputTranscription")?.optString("text")?.let { words ->
             append(inputText, words)
-            if (words.isNotBlank()) wordsHeardAt = now()
+            if (words.isNotBlank()) { wordsHeardAt = now(); owed.userSpoke() }
             autopilot.userWords(words, voiceAt, now())
         }
         if (server.has("modelTurn") || server.has("outputTranscription")) {
+            health.answered()
+            owed.settle()
+            utteranceEndedAt = null
+            if (!answering) {
+                answering = true
+                DiagnosticHub.record("COMPANION_ANSWER_BEGAN", mapOf("model" to model,
+                    // From the end of the user's voice as the phone heard it; large when unprompted.
+                    "sinceUserVoiceMs" to (now() - voiceAt).takeIf { voiceAt > 0 },
+                    "sinceUserWordsMs" to (now() - wordsHeardAt).takeIf { wordsHeardAt > 0 },
+                    "sinceCameraImageMs" to sentFrame?.let { now() - it }, "pauseMs" to prefs.pauseMs()))
+            }
             val asked = guiding != null || now() - maxOf(voiceAt, wordsHeardAt) < 20_000L
             val withhold = !autopilot.modelSpeaks(now(), asked) && autonomous
             if (withhold && !withheld) DiagnosticHub.record("COMPANION_REMARK_WITHHELD", mapOf("reason" to "quiet_time"))
@@ -585,10 +648,40 @@ internal class SightCompanion(
                 }
             }
         }
-        if (server.optBoolean("turnComplete")) {
-            if (!server.optBoolean("interrupted")) autopilot.turnEnded(now(), interrupted = false, complete = true)
-            rememberTurn(); discardAudio = false; withheld = false
+        // Still working, or waiting for the user to finish: neither is an overdue answer.
+        if (server.optBoolean("waitingForInput") || LiveTurnEnd.status(server) == "IN_PROGRESS") autopilot.serverBusy(now())
+        if (LiveTurnEnd.endsTurn(server)) endTurn(server.optBoolean("interrupted"))
+        else if (LiveTurnEnd.endsUtteranceOnly(server)) utteranceEndedAt = now()
+    }
+
+    private fun endTurn(interrupted: Boolean) {
+        if (!interrupted && !answering && !toolsThisTurn && autopilot.activity != CompanionAutopilot.Activity.TALKING) {
+            owed.endedEmpty(inputText.toString(), now())
         }
+        toolsThisTurn = false
+        if (!interrupted) autopilot.turnEnded(now(), interrupted = false, complete = true)
+        rememberTurn(); discardAudio = false; withheld = false
+        answering = false; utteranceEndedAt = null
+    }
+
+    /** The user changed the choice of models in settings: the conversation moves over at once. */
+    @Synchronized fun modelsChanged() {
+        val next = if (previousModels()) CompanionProtocol.PREVIOUS else CompanionProtocol.MODEL
+        if (closed || next == model) return
+        DiagnosticHub.record("COMPANION_MODEL_CHANGED", mapOf("from" to model, "to" to next, "by" to "user_setting"))
+        model = next
+        attempt = 0
+        reconnect?.cancel()
+        retireView()
+    }
+
+    /** Notes that the newest model did not serve, and says so when it keeps happening. */
+    private fun trouble(kind: LatestModelHealth.Trouble, detail: String) {
+        if (model != CompanionProtocol.MODEL) return
+        val notice = health.trouble(kind, now())
+        DiagnosticHub.record("COMPANION_MODEL_TROUBLE", mapOf("model" to model, "kind" to kind.name,
+            "detail" to detail, "spoken" to (notice != null)))
+        notice?.let(announce)
     }
 
     /** This turn is an unprompted remark inside a quiet time the user asked for. */
@@ -693,6 +786,7 @@ internal class SightCompanion(
         if (reader == null || frame == null) {
             DiagnosticHub.record("COMPANION_EXACT_READ", mapOf("available" to false))
             open.send(CompanionProtocol.textResult(id, emptyList(), -1))
+            owed.resultSent(now())
             return
         }
         scope.launch {
@@ -704,6 +798,7 @@ internal class SightCompanion(
                 DiagnosticHub.record("COMPANION_EXACT_READ", mapOf("available" to true, "lines" to lines.size,
                     "readMs" to now() - started))
                 open.send(CompanionProtocol.textResult(id, lines, now() - capturedAt))
+                owed.resultSent(now())
             }
         }
     }
@@ -734,7 +829,8 @@ internal class SightCompanion(
         }
     }
 
-    private val wire = com.abdullah.visionbridge.data.diagnostics.WireLedger { DiagnosticHub.record("COMPANION_WIRE", it) }
+    private val wire = com.abdullah.visionbridge.data.diagnostics.WireLedger { DiagnosticHub.record("COMPANION_WIRE", it + ("model" to model)) }
+    private val audit = LiveProtocolAudit { type, fields -> DiagnosticHub.record(type, fields) }
 
     /** Accounts for every message of the conversation, including sound that is not played. */
     private fun tapWire(server: JSONObject) {
@@ -753,7 +849,7 @@ internal class SightCompanion(
         val said = server.optJSONObject("outputTranscription")?.optString("text").orEmpty()
         DiagnosticHub.wire(wire, "companion-voice", null, disposition, sound,
             (if (heard.isEmpty()) "" else "[user:$heard]") + said,
-            listOf("interrupted", "generationComplete", "turnComplete").filter { server.optBoolean(it) })
+            LiveProtocolAudit.flags(server))
     }
 
     private fun rememberTurn() {
@@ -766,10 +862,10 @@ internal class SightCompanion(
         inputText.clear(); outputText.clear()
     }
 
-    @Synchronized private fun lost(open: WebSocket, code: Int, reason: String) {
+    @Synchronized private fun lost(open: WebSocket, code: Int, reason: String, error: String? = null) {
         if (open !== socket || closed) return
         DiagnosticHub.record("COMPANION_SOCKET_CLOSED", mapOf("code" to code, "model" to model,
-            "ready" to ready, "focusPending" to (focusToken != null)))
+            "reason" to reason.take(300).ifEmpty { null }, "error" to error, "ready" to ready, "focusPending" to (focusToken != null)))
         when {
             ready && focusToken != null && code in listOf(1007, 1008, 400) -> {
                 inlineFocusSupported = false
@@ -780,7 +876,23 @@ internal class SightCompanion(
             !ready && resume != null && code in listOf(1007, 1008, 1011, 400, 404) -> {
                 resume = null; networkLost(open, 0)
             }
-            !ready && model == CompanionProtocol.MODEL && code in listOf(1007, 1008, 400, 404) -> {
+            model == CompanionProtocol.MODEL -> {
+                // Never another model: a plainer setup, or the same one again, and the user is told.
+                val refusal = LiveRefusal.of(code, reason)
+                when {
+                    refusal == LiveRefusal.QUOTA -> trouble(LatestModelHealth.Trouble.QUOTA, reason)
+                    ready -> if (reason.isNotEmpty() && inputText.isNotEmpty()) trouble(LatestModelHealth.Trouble.CLOSED, "closed_$code")
+                    refusal == LiveRefusal.MODEL_UNAVAILABLE -> trouble(LatestModelHealth.Trouble.UNAVAILABLE, reason)
+                    refusal == LiveRefusal.SETUP -> {
+                        val left = corrections.refuse(reason, sentSetup)
+                        DiagnosticHub.record("COMPANION_SETUP_CORRECTION", mapOf("leftOut" to left, "code" to code, "reason" to reason))
+                        if (left != null) { networkLost(open, 0, "setup_corrected"); return }
+                        trouble(LatestModelHealth.Trouble.SETUP_REFUSED, reason)
+                    }
+                }
+                networkLost(open)
+            }
+            !ready && model == CompanionProtocol.PREVIOUS && code in listOf(1007, 1008, 400, 404) -> {
                 model = CompanionProtocol.FALLBACK; resume = null; networkLost(open, 0)
             }
             !ready && code in listOf(1007, 1008, 400, 404) ->
@@ -795,7 +907,7 @@ internal class SightCompanion(
         DiagnosticHub.record("COMPANION_RECONNECT", mapOf("cause" to cause, "model" to model,
             "retryDelayMs" to wait, "queueBytes" to open.queueSize(), "hadVideo" to (sentFrame != null)))
         rememberTurn()
-        if (focusToken != null || !inlineFocusSupported || model != CompanionProtocol.MODEL) resume = null
+        if (focusToken != null || !inlineFocusSupported || model == CompanionProtocol.FALLBACK) resume = null
         handoverSpeech = false
         pendingSpeech.clear()
         autopilot.connectionLost(now())
@@ -812,6 +924,10 @@ internal class SightCompanion(
         ready = false
         moveBy = null
         withheld = false
+        answering = false
+        utteranceEndedAt = null
+        toolsThisTurn = false
+        owed.settle()
         healthySince = null
         congestedSince = null
         microphoneReported = false

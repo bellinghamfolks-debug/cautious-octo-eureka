@@ -14,4 +14,14 @@ internal object LiveFrameMessages {
         return JSONObject().put("clientContent", JSONObject().put("turns", JSONArray().put(content))
             .put("turnComplete", true)).toString()
     }
+
+    /**
+     * The same request as two messages of the live input stream, which keeps their order. Used for
+     * the newest model only if it closes the session over an image inside a conversation turn.
+     */
+    fun streamed(instruction: String, jpeg: String): List<String> = listOf(
+        JSONObject().put("realtimeInput", JSONObject().put("video",
+            JSONObject().put("mimeType", "image/jpeg").put("data", jpeg))).toString(),
+        JSONObject().put("realtimeInput", JSONObject().put("text", instruction)).toString(),
+    )
 }

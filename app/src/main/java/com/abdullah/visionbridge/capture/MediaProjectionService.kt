@@ -252,7 +252,11 @@ class MediaProjectionService : Service() {
             container.liveTransport.stop("capture_configuration_changed")
             container.runtime.clearDeliveryStatus()
         }
+        val modelsChanged = newSettings.previousModels != activeSettings.previousModels
         activeSettings = newSettings
+        // Reading and describing open the next turn's session on the chosen model by themselves;
+        // the companion holds one session open and has to be told.
+        if (modelsChanged) companionSession?.modelsChanged()
         if (!companionCapture && mediaProjection != null) ModeControl.entered(currentMode())
         if (viewportPolicyChanged && !companionCapture && mediaProjection != null) {
             prewarmReadingVerification(newSettings)
@@ -578,6 +582,11 @@ class MediaProjectionService : Service() {
         }, readText = { image -> container.exactLines(image) },
             voice = { com.abdullah.visionbridge.data.gemini.LiveVoices.resolve(activeSettings.liveVoice) },
             speechRate = { activeSettings.speechRate },
+            previousModels = { activeSettings.previousModels },
+            announce = { message ->
+                container.runtime.notice(message)
+                container.tts.speakUrgentNotice(message)
+            },
             chooseVoice = { chosen -> serviceScope.launch { container.settingsRepository.setLiveVoice(chosen) } },
             terminal = { reason ->
             Handler(mainLooper).post {
@@ -905,7 +914,7 @@ class MediaProjectionService : Service() {
                         "registrationMethod" to (smartDecision?.method ?: "SMART_OBSERVER_THROTTLED"),
                         "trackingMs" to 0.0,
                         "cloudLiveDirect" to true,
-                        "liveTransport" to "GEMINI_3_8_WEBSOCKET",
+                        "liveTransport" to container.liveTransport.servingModel(),
                         "smartTargetObserver" to true,
                         "backpressure" to "LIVE_LATEST_FRAME_ONLY",
                     ),
@@ -919,7 +928,7 @@ class MediaProjectionService : Service() {
                         mapOf(
                             "reason" to "live_turn_or_video_interval",
                             "cloudLiveDirect" to true,
-                            "transport" to "GEMINI_3_8_WEBSOCKET",
+                            "transport" to container.liveTransport.servingModel(),
                         ),
                     ),
                 )
@@ -937,7 +946,7 @@ class MediaProjectionService : Service() {
                         "captureProfile" to settings.captureProfile.name,
                         "targetChanged" to (smartDecision?.targetChanged ?: false),
                         "cloudLiveDirect" to true,
-                        "liveTransport" to "GEMINI_3_8_WEBSOCKET",
+                        "liveTransport" to container.liveTransport.servingModel(),
                         "smartTargetObserver" to true,
                         "frameMeanAbsoluteDifference" to changeDecision.meanAbsoluteDifference,
                         "frameChangedPixelRatio" to changeDecision.changedPixelRatio,
@@ -950,7 +959,7 @@ class MediaProjectionService : Service() {
                 trace.fields(
                     mapOf(
                         "cloudLiveDirect" to true,
-                        "transport" to "GEMINI_3_8_WEBSOCKET",
+                        "transport" to container.liveTransport.servingModel(),
                         "nativeAudio" to settings.speechEnabled,
                     ),
                 ),
@@ -1542,7 +1551,11 @@ class MediaProjectionService : Service() {
 
     private fun settingsMap(settings: AppSettings): Map<String, Any?> = mapOf(
         "mode" to settings.mode.name,
-        "model" to settings.model,
+        // What serves each mode; "frameModel" is only the unused per-frame path.
+        "modelSuite" to if (settings.previousModels) "PREVIOUS" else "LATEST",
+        "liveModel" to if (!settings.previousModels) com.abdullah.visionbridge.data.gemini.LatestLive.MODEL
+            else "build-97 choice; see LIVE_SOCKET_CONNECTING",
+        "frameModel" to settings.model,
         "forceCellular" to settings.forceCellular,
         "speechEnabled" to settings.speechEnabled,
         "useLocalOcr" to settings.useLocalOcr,

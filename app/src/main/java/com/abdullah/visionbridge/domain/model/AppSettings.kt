@@ -44,6 +44,11 @@ data class AppSettings(
     val speechRate: Float = 1.0f,
     /** The one Gemini voice for reading, describing and the companion; "" is the model's default. */
     val liveVoice: String = "",
+    /**
+     * Serve every mode with the models build 97 used instead of the newest one. The user's choice
+     * alone: nothing in the app turns it on or moves between the two by itself.
+     */
+    val previousModels: Boolean = false,
 ) {
     companion object {
         const val CURRENT_FRAME_MODEL = "gemini-3.6-flash"

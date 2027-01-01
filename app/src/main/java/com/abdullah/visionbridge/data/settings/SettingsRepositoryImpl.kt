@@ -40,6 +40,7 @@ class SettingsRepositoryImpl(private val context: Context) : SettingsRepository 
             speechRate = (values[Keys.SPEECH_RATE] ?: 1.0f)
                 .coerceIn(AppSettings.MIN_SPEECH_RATE, AppSettings.MAX_SPEECH_RATE),
             liveVoice = com.abdullah.visionbridge.data.gemini.LiveVoices.resolve(values[Keys.LIVE_VOICE]).orEmpty(),
+            previousModels = values[Keys.PREVIOUS_MODELS] ?: false,
         )
     }
 
@@ -64,6 +65,8 @@ class SettingsRepositoryImpl(private val context: Context) : SettingsRepository 
     override suspend fun setLiveVoice(voice: String) =
         update(Keys.LIVE_VOICE, com.abdullah.visionbridge.data.gemini.LiveVoices.resolve(voice).orEmpty())
 
+    override suspend fun setPreviousModels(enabled: Boolean) = update(Keys.PREVIOUS_MODELS, enabled)
+
     private suspend fun <T> update(key: Preferences.Key<T>, value: T) {
         context.settingsDataStore.edit { it[key] = value }
     }
@@ -80,5 +83,6 @@ class SettingsRepositoryImpl(private val context: Context) : SettingsRepository 
         val CAPTURE_FAILURE_EVIDENCE = booleanPreferencesKey("capture_failure_evidence")
         val SPEECH_RATE = floatPreferencesKey("speech_rate")
         val LIVE_VOICE = stringPreferencesKey("live_voice")
+        val PREVIOUS_MODELS = booleanPreferencesKey("previous_models")
     }
 }

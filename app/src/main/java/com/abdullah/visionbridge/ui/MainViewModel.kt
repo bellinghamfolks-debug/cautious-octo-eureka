@@ -129,6 +129,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
     fun setSpeechRate(rate: Float) = viewModelScope.launch { container.settingsRepository.setSpeechRate(rate) }
 
+    fun setPreviousModels(enabled: Boolean) = viewModelScope.launch {
+        container.settingsRepository.setPreviousModels(enabled)
+        message.value = if (enabled) "تعمل الآن النماذج السابقة في كل الأوضاع." else "يعمل الآن أحدث نموذج في كل الأوضاع."
+    }
+
     fun setLiveVoice(voice: String) = viewModelScope.launch {
         container.settingsRepository.setLiveVoice(voice)
         val name = com.abdullah.visionbridge.data.gemini.LiveVoices.resolve(voice) ?: "الافتراضي"
@@ -138,8 +143,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     /** Plays the voice's sample at the current speech rate; the result is announced. */
     fun previewVoice(voice: String) = viewModelScope.launch {
         message.value = "جارٍ تحميل معاينة الصوت…"
-        val rate = container.settingsRepository.settings.first().speechRate
-        message.value = when (container.voicePreview.play(voice, rate)) {
+        val settings = container.settingsRepository.settings.first()
+        message.value = when (container.voicePreview.play(voice, settings.speechRate, settings.previousModels)) {
             com.abdullah.visionbridge.data.gemini.VoicePreview.Result.PLAYED -> null
             com.abdullah.visionbridge.data.gemini.VoicePreview.Result.NO_KEY -> "أضف مفتاح Gemini أولًا لسماع المعاينة."
             com.abdullah.visionbridge.data.gemini.VoicePreview.Result.FAILED -> "تعذّر تشغيل المعاينة. تحقق من الإنترنت وحاول مرة أخرى."

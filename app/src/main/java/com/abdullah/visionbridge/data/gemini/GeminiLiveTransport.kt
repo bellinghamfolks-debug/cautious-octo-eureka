@@ -6,6 +6,7 @@ import android.util.Base64
 import com.abdullah.visionbridge.capture.CaptureRuntime
 import com.abdullah.visionbridge.data.diagnostics.DiagnosticHub
 import com.abdullah.visionbridge.data.diagnostics.DiagnosticProfile
+import com.abdullah.visionbridge.data.diagnostics.LiveProtocolAudit
 import com.abdullah.visionbridge.data.diagnostics.WireLedger
 import com.abdullah.visionbridge.data.diagnostics.DiagnosticTrace
 import com.abdullah.visionbridge.data.speech.LiveAudioOutput
@@ -133,6 +134,18 @@ class GeminiLiveTransport(
     /** Set once the newest model has failed to serve reading in this process; see [LiveTurnPolicy.READING_MODEL]. */
     private val readingModelRefused = AtomicBoolean(false)
     @Volatile private var onModelSinceElapsedMs = SystemClock.elapsedRealtime()
+
+    /** The user's choice in settings; false means [LatestLive.MODEL] and no other model, ever. */
+    @Volatile private var previousModels = false
+    private val health = LatestModelHealth()
+    /** The newest model refused an image inside a conversation turn; it goes by the live stream. */
+    @Volatile private var streamsImages = false
+    /** The newest model kept giving a superseded answer; a new session replaces it instead. */
+    @Volatile private var reopensToSupersede = false
+    private var staleMessages = 0
+    private fun onLatest() = !previousModels
+    /** What is serving or about to serve, for the diagnostic record. */
+    fun servingModel(): String = if (onLatest()) LatestLive.MODEL else socketModel
 
     /** Consecutive failures to hold a session open on [activeModel]; reset by `setupComplete`. */
     private val connectFailures = AtomicInteger(0)
@@ -295,13 +308,14 @@ class GeminiLiveTransport(
         val started = SystemClock.elapsedRealtimeNanos()
         audioPlayer.setSpeed(settings.speechRate)
         sessionVoice = LiveVoices.resolve(settings.liveVoice)
+        previousModels = settings.previousModels
         val connected = ensureConnected(apiKey, settings.mode)
         DiagnosticHub.record(
             "LIVE_PRECONNECT_COMPLETED",
             mapOf(
                 "connected" to connected,
                 "durationMs" to (SystemClock.elapsedRealtimeNanos() - started) / 1_000_000.0,
-                "model" to activeModel,
+                "model" to socketModel,
                 "mode" to settings.mode.name,
             ),
         )
@@ -371,6 +385,13 @@ class GeminiLiveTransport(
         return@withLock coroutineScope {
             audioPlayer.setSpeed(settings.speechRate)
             sessionVoice = LiveVoices.resolve(settings.liveVoice)
+            previousModels = settings.previousModels
+            if (onLatest() && reopensToSupersede) synchronized(messageLock) {
+                if (serverTurnOpen && (!responseInFlight || readingMaySupersede(settings))) {
+                    supersedeReading("drifted_reading_superseded")
+                    invalidateSocket("supersede_by_new_session")
+                }
+            }
             val connection = async(Dispatchers.IO) { ensureConnected(apiKey, settings.mode) }
             val encodedTask = async(Dispatchers.Default) { encoder.encode(bitmap, settings) }
             val sceneText = if (settings.mode == AnalysisMode.SCENE_DESCRIPTION) sceneTextFor(bitmap, expectedGeneration) else null
@@ -477,8 +498,11 @@ class GeminiLiveTransport(
 
                 // A generation still open on the socket is interrupted by this turn; its last
                 // packets, until the server marks the boundary, are not this turn's.
+                staleMessages = 0
                 if (serverTurnOpen) staleOutputUntilElapsedMs = SystemClock.elapsedRealtime() + STALE_OUTPUT_WINDOW_MS
-                val turnSent = currentSocket.send(LiveFrameMessages.turn(instruction, imageBase64))
+                val turnSent = if (streamsImages && model == LatestLive.MODEL)
+                    LiveFrameMessages.streamed(instruction, imageBase64).all { currentSocket.send(it) }
+                else currentSocket.send(LiveFrameMessages.turn(instruction, imageBase64))
                 if (!turnSent) {
                     DiagnosticHub.record(
                         "LIVE_FRAME_RETRY",
@@ -521,6 +545,7 @@ class GeminiLiveTransport(
                         "readingTool" to LiveTurnPolicy.declaresReadingTool(settings.mode),
                         "continuation" to (readingMode && instruction.contains("previous")),
                         "supersedingActiveResponse" to superseding,
+                        "delivery" to if (streamsImages && model == LatestLive.MODEL) "live_stream" else "conversation_turn",
                         "firstFrameOfSession" to firstOfSession,
                         "sinceLastSentMs" to previousSentAt.takeIf { it > 0L }?.let { sentAt - it },
                         "sinceSessionStartMs" to
@@ -665,7 +690,10 @@ class GeminiLiveTransport(
                     if (SystemClock.elapsedRealtime() - lastProgressAt >= deadline) {
                         DiagnosticHub.record(if (answered) "LIVE_TURN_BOUNDARY_TIMEOUT" else "LIVE_TURN_SILENT",
                             turn.fields() + mapOf("model" to model, "deadlineMs" to deadline, "ruledOut" to false))
-                        if (!answered) refuseReadingModel(model, "silent_turn")
+                        if (!answered) {
+                            refuseReadingModel(model, "silent_turn")
+                            trouble(LatestModelHealth.Trouble.SILENT, "silent_turn")
+                        }
                         dropResumption()
                         invalidateSocket("incomplete_live_turn")
                         return@launch
@@ -678,6 +706,7 @@ class GeminiLiveTransport(
     /** Records that the turn in flight was answered, on whichever channel. */
     private fun markAnswered(channel: String) {
         val model = socketModel
+        health.answered()
         if (answeringModels.add(model)) {
             DiagnosticHub.record("LIVE_MODEL_ANSWERED", mapOf("model" to model, "channel" to channel))
         }
@@ -836,8 +865,8 @@ class GeminiLiveTransport(
         val model: String
         synchronized(socketLock) {
             val now = SystemClock.elapsedRealtime()
-            val pinned = chooseModelLocked(now)
-            model = if (mode == AnalysisMode.TEXT_READING && !readingModelRefused.get()) LiveTurnPolicy.READING_MODEL else pinned
+            model = if (onLatest()) LatestLive.MODEL
+                else chooseModelLocked(now).let { pinned -> if (mode == AnalysisMode.TEXT_READING && !readingModelRefused.get()) LiveTurnPolicy.READING_MODEL else pinned }
             val profile = socketProfile(model, mode)
             if (socket != null && socketConfiguration != null && socketConfiguration != profile) {
                 DiagnosticHub.record(
@@ -890,7 +919,11 @@ class GeminiLiveTransport(
         }
         val connected = withTimeoutOrNull(LIVE_SETUP_TIMEOUT_MS) { ready.await() } == true
         if (!connected) {
-            if (!ready.isCompleted) ready.complete(false)
+            if (!ready.isCompleted) {
+                ready.complete(false)
+                // The socket opened and the setup went out, and the server never said a word.
+                if (currentAttempt?.setup != null) trouble(LatestModelHealth.Trouble.CLOSED, "setup_timeout")
+            }
             synchronized(socketLock) { lastSetupFailureAtElapsedMs = SystemClock.elapsedRealtime() }
             refuseReadingModel(model, "setup_failed")
             // The server's close frame, when there was one, already judged this attempt.
@@ -911,6 +944,9 @@ class GeminiLiveTransport(
     /** One connection attempt, judged at most once whichever of its failure signals comes first. */
     private inner class Attempt {
         private val judged = AtomicBoolean(false)
+        /** The server accepted the setup; a later close is about the conversation, not the setup. */
+        @Volatile var established = false
+        @Volatile var setup: JSONObject? = null
 
         fun failed(weight: Int) {
             if (judged.compareAndSet(false, true)) connectFailures.addAndGet(weight)
@@ -932,9 +968,13 @@ class GeminiLiveTransport(
         attempt: Attempt,
     ): WebSocketListener = object : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
-            val payload = setupMessage(model, mode)
+            val message = setupMessage(model, mode)
+            attempt.setup = message
             suppressResumption = false
-            if (!webSocket.send(payload) && !ready.isCompleted) ready.complete(false)
+            DiagnosticHub.record("LIVE_SETUP_SENT", mapOf("model" to model, "mode" to mode.name,
+                "leftOut" to corrections(model, mode).omitted().joinToString(",").ifEmpty { null }) +
+                LiveProtocolAudit.setup(message))
+            if (!webSocket.send(message.toString()) && !ready.isCompleted) ready.complete(false)
             DiagnosticHub.record(
                 "LIVE_SOCKET_OPEN",
                 mapOf("httpCode" to response.code, "protocol" to response.protocol.toString(), "model" to model),
@@ -959,6 +999,14 @@ class GeminiLiveTransport(
             if (!ready.isCompleted) ready.complete(false)
             val byApp = closedByApp.remove(webSocket)
             if (!byApp) attempt.failed(1)
+            if (!byApp && model == LatestLive.MODEL && response != null) {
+                when (LiveRefusal.of(response.code, "")) {
+                    LiveRefusal.KEY -> trouble(LatestModelHealth.Trouble.KEY, "http_${response.code}")
+                    LiveRefusal.QUOTA -> trouble(LatestModelHealth.Trouble.QUOTA, "http_${response.code}")
+                    LiveRefusal.MODEL_UNAVAILABLE -> trouble(LatestModelHealth.Trouble.UNAVAILABLE, "http_${response.code}")
+                    else -> Unit
+                }
+            }
             clearSocketIfCurrent(webSocket)
             DiagnosticHub.record(
                 "LIVE_SOCKET_FAILURE",
@@ -1007,6 +1055,7 @@ class GeminiLiveTransport(
      * to move to the other pinned model. Anything else is one failure among the three allowed.
      */
     private fun interpretClose(model: String, code: Int, reason: String, attempt: Attempt) {
+        if (model == LatestLive.MODEL) { interpretLatestClose(model, code, reason, attempt); return }
         val verdict = LiveCloseVerdict.of(code, reason)
         if (verdict.provesIncapable || !setupSucceeded) refuseReadingModel(model, "closed_$code")
         when {
@@ -1071,6 +1120,76 @@ class GeminiLiveTransport(
             "fallback" to activeModel))
     }
 
+    /**
+     * The newest model closed a session. It is never exchanged for another: a refused setup is
+     * sent again plainer, everything else is simply tried again, and a model that goes on not
+     * answering is said aloud so the user can choose; see [LatestModelHealth].
+     */
+    private fun interpretLatestClose(model: String, code: Int, reason: String, attempt: Attempt) {
+        if (attempt.established) {
+            dropResumption()
+            retryImmediately = true
+            if (!reason.contains("inactivity", ignoreCase = true) && responseInFlight && wireWaiting) {
+                when (LiveRefusal.of(code, reason)) {
+                    LiveRefusal.QUOTA -> trouble(LatestModelHealth.Trouble.QUOTA, reason)
+                    LiveRefusal.KEY -> trouble(LatestModelHealth.Trouble.KEY, reason)
+                    else -> {
+                        if (LiveRefusal.of(code, reason) == LiveRefusal.SETUP && model !in answeringModels && !streamsImages) {
+                            streamsImages = true
+                            DiagnosticHub.record("LIVE_DELIVERY_CHANGED", mapOf("model" to model, "to" to "live_stream",
+                                "code" to code, "reason" to reason))
+                        }
+                        trouble(LatestModelHealth.Trouble.CLOSED, "closed_$code")
+                    }
+                }
+            }
+            return
+        }
+        val resumed = attempt.setup?.optJSONObject("setup")?.optJSONObject("sessionResumption")?.has("handle") == true
+        dropResumption()
+        val refusal = LiveRefusal.of(code, reason)
+        // A handle the server will not take is the commonest refusal and costs nothing to drop.
+        if (resumed && refusal != LiveRefusal.KEY && refusal != LiveRefusal.QUOTA) {
+            attempt.excused()
+            retryImmediately = true
+            DiagnosticHub.record("LIVE_SETUP_CORRECTION", mapOf("model" to model, "leftOut" to "resumption handle",
+                "code" to code, "reason" to reason))
+            return
+        }
+        when (refusal) {
+            LiveRefusal.KEY -> trouble(LatestModelHealth.Trouble.KEY, reason)
+            LiveRefusal.QUOTA -> trouble(LatestModelHealth.Trouble.QUOTA, reason)
+            LiveRefusal.MODEL_UNAVAILABLE -> trouble(LatestModelHealth.Trouble.UNAVAILABLE, reason)
+            LiveRefusal.TRANSPORT -> attempt.failed(1)
+            LiveRefusal.SETUP -> {
+                val left = corrections(model, activeSetupMode(attempt)).refuse(reason, attempt.setup)
+                DiagnosticHub.record("LIVE_SETUP_CORRECTION", mapOf("model" to model, "leftOut" to left,
+                    "code" to code, "reason" to reason))
+                if (left != null) { attempt.excused(); retryImmediately = true }
+                else trouble(LatestModelHealth.Trouble.SETUP_REFUSED, reason)
+            }
+        }
+    }
+
+    private fun activeSetupMode(attempt: Attempt): AnalysisMode =
+        if (attempt.setup?.optJSONObject("setup")?.has("tools") == true) AnalysisMode.TEXT_READING
+        else AnalysisMode.SCENE_DESCRIPTION
+
+    /** Only the newest model's setup is corrected; the previous models keep their own rules. */
+    private fun corrections(model: String, mode: AnalysisMode): LiveSetupCorrections =
+        if (model == LatestLive.MODEL) LiveSetupCorrections.of(mode.name) else LiveSetupCorrections()
+
+    /** Notes that the newest model did not serve, and says so when it keeps happening. */
+    private fun trouble(kind: LatestModelHealth.Trouble, detail: String) {
+        if (!onLatest()) return
+        val notice = health.trouble(kind, SystemClock.elapsedRealtime())
+        DiagnosticHub.record("LIVE_MODEL_TROUBLE", mapOf("model" to LatestLive.MODEL, "kind" to kind.name,
+            "detail" to detail, "spoken" to (notice != null)))
+        if (notice == null) return
+        runtime.notice(notice)
+        speakNotice(notice)
+    }
+
     private fun dropResumption() {
         resumptionHandle = null
         resumptionOwner = null
@@ -1091,12 +1210,15 @@ class GeminiLiveTransport(
             setupSucceeded = true
             connectFailures.set(0)
             attempt.excused()
+            attempt.established = true
+            corrections(socketModel, activeSetupMode(attempt)).accepted()
             if (!ready.isCompleted) ready.complete(true)
             DiagnosticHub.record(
                 "LIVE_SETUP_COMPLETE",
                 mapOf("model" to socketModel, "transportSessionId" to transportSessionId),
             )
         }
+        audit.observe(root, mapOf("mode" to activeMode.name, "model" to socketModel, "turnId" to activeTurn?.turnId))
         if (root.has("error")) {
             DiagnosticHub.record(
                 "LIVE_API_ERROR",
@@ -1171,10 +1293,11 @@ class GeminiLiveTransport(
         }
         DiagnosticHub.wire(wire, channel, turnId, disposition, audio,
             server.optJSONObject("outputTranscription")?.optString("text").orEmpty(),
-            WIRE_FLAGS.filter { server.optBoolean(it, false) })
+            LiveProtocolAudit.flags(server))
     }
 
-    private val wire = WireLedger { DiagnosticHub.record("LIVE_WIRE", it) }
+    private val wire = WireLedger { DiagnosticHub.record("LIVE_WIRE", it + ("model" to socketModel)) }
+    private val audit = LiveProtocolAudit { type, fields -> DiagnosticHub.record(type, fields) }
     /** What [handleAudio] did with the sound of the message being handled. */
     private var audioDisposition: String? = null
 
@@ -1202,11 +1325,16 @@ class GeminiLiveTransport(
                 staleOutputUntilElapsedMs = 0L
                 // The old turn's turnComplete follows its interruption; it is not this turn's end.
                 if (wasInterrupted && !turnClosed) staleTurnCompletePending = true
+                if (!boundary && staleMessages > 0 && socketModel == LatestLive.MODEL && !reopensToSupersede) {
+                    reopensToSupersede = true
+                    DiagnosticHub.record("LIVE_SUPERSEDE_NEEDS_NEW_SESSION", mapOf("model" to socketModel, "staleMessages" to staleMessages))
+                }
                 DiagnosticHub.record("LIVE_SUPERSEDED_BOUNDARY", mapOf("seen" to boundary, "expired" to expired,
                     "interrupted" to wasInterrupted, "turnComplete" to turnClosed))
                 if (boundary) return "superseded_boundary"
             } else {
                 // The superseded page's last packets; the new turn's answer comes after the boundary.
+                staleMessages++
                 return "dropped_as_superseded"
             }
         }
@@ -1214,7 +1342,7 @@ class GeminiLiveTransport(
         if (staleTurnCompletePending && (server.has("modelTurn") || server.has("outputTranscription"))) {
             staleTurnCompletePending = false
         }
-        if (boundary) serverTurnOpen = false
+        if (wasInterrupted || LiveTurnEnd.endsTurn(server)) serverTurnOpen = false
         if (!responseInFlight || !wireWaiting) return "dropped_no_turn_waiting"
         lastProgressAt = SystemClock.elapsedRealtime()
         if (server.optBoolean("interrupted", false) && reading != null) {
@@ -1258,8 +1386,30 @@ class GeminiLiveTransport(
             DiagnosticHub.record("LIVE_READING_GENERATION_COMPLETE", cloud.turn.fields() + mapOf(
                 "packets" to cloud.packets, "cues" to cloud.segments.size))
         }
-        if (server.optBoolean("turnComplete", false)) completeTurn()
+        if (LiveTurnEnd.endsTurn(server)) completeTurn()
+        else if (LiveTurnEnd.endsUtteranceOnly(server)) awaitMoreOfTheTurn()
         return "accepted"
+    }
+
+    /**
+     * One sentence of the answer is over and the server says more may follow. It normally closes
+     * the turn itself; if it says nothing more for a while the turn is over all the same, so the
+     * next picture is not kept waiting for the whole silence watchdog.
+     */
+    private fun awaitMoreOfTheTurn() {
+        val turn = activeTurn ?: return
+        val epoch = activeEpoch
+        val heardAt = lastProgressAt
+        DiagnosticHub.record("LIVE_UTTERANCE_COMPLETE", turn.fields() + mapOf("model" to socketModel))
+        watchdogScope.launch {
+            delay(LiveTurnEnd.QUIET_AFTER_UTTERANCE_MS)
+            synchronized(messageLock) {
+                if (activeTurn !== turn || activeEpoch != epoch || !responseInFlight || !wireWaiting ||
+                    lastProgressAt != heardAt || !LiveTurnPolicy.answered(firstAudioSeen, firstTextSeen, toolCallSeen)) return@launch
+                DiagnosticHub.record("LIVE_TURN_CLOSED_BY_QUIET", turn.fields() + mapOf("model" to socketModel))
+                completeTurn()
+            }
+        }
     }
 
     private fun handleAudio(parts: JSONArray) {
@@ -1624,6 +1774,7 @@ class GeminiLiveTransport(
         wireWaiting = false
         serverTurnOpen = false
         val cloud = reading
+        val unanswered = !LiveTurnPolicy.answered(firstAudioSeen, firstTextSeen, toolCallSeen)
         if (!answerable(turn)) {
             cloud?.let { endReadingInput(it, generatedFully = false) }
             finishReading(false)
@@ -1669,7 +1820,9 @@ class GeminiLiveTransport(
             if (cloud.opening == CloudReading.Opening.READING && cloud.foundText) rememberContinuation(cloud, finished = true, reason = "turn_complete")
             finishReading(cloud.foundText)
         }
+        if (unanswered) trouble(LatestModelHealth.Trouble.EMPTY, "turn_without_output")
         DiagnosticHub.record("LIVE_TURN_COMPLETE", turn.fields() + mapOf("mode" to activeMode.name,
+            "model" to socketModel, "withoutOutput" to unanswered,
             "spoken" to DiagnosticHub.text(transcript.toString().trim())))
     }
 
@@ -1715,7 +1868,7 @@ class GeminiLiveTransport(
 
     // region messages to the server
 
-    private fun setupMessage(model: String, mode: AnalysisMode): String {
+    private fun setupMessage(model: String, mode: AnalysisMode): JSONObject {
         val profile = socketProfile(model, mode)
         val resumption = JSONObject()
         // Only ever offered back to the exact configuration that issued it.
@@ -1730,7 +1883,8 @@ class GeminiLiveTransport(
             .put("temperature", 0)
             .put("maxOutputTokens", MAX_OUTPUT_TOKENS)
         val speech = JSONObject()
-        if (mode != AnalysisMode.TEXT_READING && model !in languageUnsupported) speech.put("languageCode", SPOKEN_LANGUAGE)
+        // The newest model picks the spoken language itself; the instruction asks for Arabic.
+        if (mode != AnalysisMode.TEXT_READING && model !in languageUnsupported && model != LatestLive.MODEL) speech.put("languageCode", SPOKEN_LANGUAGE)
         sessionVoice?.let { voice ->
             speech.put("voiceConfig", JSONObject().put("prebuiltVoiceConfig", JSONObject().put("voiceName", voice)))
         }
@@ -1746,7 +1900,8 @@ class GeminiLiveTransport(
                     JSONArray().put(
                         JSONObject().put(
                             "text",
-                            if (reading) CloudReading.SYSTEM_INSTRUCTION else SYSTEM_INSTRUCTION,
+                            (if (reading) CloudReading.SYSTEM_INSTRUCTION else SYSTEM_INSTRUCTION) +
+                                if (model == LatestLive.MODEL) LatestLive.CLOUD_RULES else "",
                         ),
                     ),
                 ),
@@ -1764,7 +1919,7 @@ class GeminiLiveTransport(
             // The description's text, and the words of a reading, which say where a moved camera resumes.
             .put("outputAudioTranscription", JSONObject())
         if (reading) setup.put("tools", LiveReadingTool.declaration())
-        return JSONObject().put("setup", setup).toString()
+        return corrections(model, mode).apply(JSONObject().put("setup", setup))
     }
 
     /** Everything fixed at the handshake: a change to any of it is a new socket. */
@@ -1901,7 +2056,6 @@ class GeminiLiveTransport(
         private const val LIVE_SETUP_TIMEOUT_MS = 8_000L
         private const val LIVE_VIDEO_INTERVAL_MS = 1_000L
         private const val NORMAL_CLOSE_CODE = 1000
-        private val WIRE_FLAGS = listOf("interrupted", "generationComplete", "turnComplete")
         private val SAMPLE_RATE_REGEX = Regex("rate=(\\d+)", RegexOption.IGNORE_CASE)
 
         /** BCP-47 tag for the spoken answer. Both pinned models accept it. */

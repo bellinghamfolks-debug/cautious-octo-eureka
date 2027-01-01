@@ -180,6 +180,9 @@ class EvidenceStore(val directory: File) {
     }
 
     private val audioStreams = mutableMapOf<String, AudioStream>()
+    /** Why the last refused slice of sound was refused; only meaningful after a false [appendAudio]. */
+    var lastAudioLoss = ""
+        private set
     private val audioNumbers = mutableMapOf<String, Int>()
     private var sentImageNumber = 0
 
@@ -190,9 +193,13 @@ class EvidenceStore(val directory: File) {
      */
     fun appendAudio(channel: String, pcm: ByteArray, rate: Int, epochMs: Long, elapsedMs: Long,
                     fields: Map<String, Any?>): Boolean = synchronized(lock) {
+        lastAudioLoss = "profile_off_or_bad_format"
         if (!DiagnosticProfile.comprehensive || pcm.size < 2 || rate !in 8_000..96_000) return false
+        lastAudioLoss = "allowance_full"
         if (playbackBytes + pcm.size > PLAYBACK_BYTE_CAP) return false
+        lastAudioLoss = "bad_channel"
         if (!CHANNEL.matches(channel)) return false
+        lastAudioLoss = "file_unavailable"
         var stream = audioStreams[channel]
         if (stream != null && (stream.sessionId != currentSessionId || stream.rate != rate ||
                 elapsedMs - stream.lastAppendElapsedMs > AUDIO_GAP_MS || stream.frames >= rate * AUDIO_FILE_SECONDS)) {

@@ -37,12 +37,15 @@ class VoicePreview(private val keys: ApiKeyStore) {
     private val cache = ConcurrentHashMap<String, ByteArray>()
     @Volatile private var playing: AudioTrack? = null
 
-    suspend fun play(voice: String?, speed: Float): Result {
+    suspend fun play(voice: String?, speed: Float, previousModels: Boolean = false): Result {
         stop()
         val key = keys.get()?.takeIf { it.isNotBlank() } ?: return Result.NO_KEY
         val name = LiveVoices.resolve(voice)
-        val pcm = cache[name.orEmpty()] ?: fetch(key, name)?.also { cache[name.orEmpty()] = it }
-        DiagnosticHub.record("VOICE_PREVIEW", mapOf("voice" to (name ?: "default"), "speed" to speed,
+        // The sample comes from the model that will speak: the same voice can differ between models.
+        val model = if (previousModels) LiveTurnPolicy.PRIMARY_MODEL else LatestLive.MODEL
+        val entry = "$model/${name.orEmpty()}"
+        val pcm = cache[entry] ?: fetch(key, name, model)?.also { cache[entry] = it }
+        DiagnosticHub.record("VOICE_PREVIEW", mapOf("voice" to (name ?: "default"), "model" to model, "speed" to speed,
             "fetched" to (pcm != null), "bytes" to pcm?.size))
         if (pcm == null || pcm.isEmpty()) return Result.FAILED
         return withContext(Dispatchers.IO) { if (playPcm(pcm, speed)) Result.PLAYED else Result.FAILED }
@@ -54,15 +57,17 @@ class VoicePreview(private val keys: ApiKeyStore) {
     }
 
     /** One short Live session: set up with the voice, ask for the sentence, collect the audio. */
-    private suspend fun fetch(key: String, voice: String?): ByteArray? {
+    private suspend fun fetch(key: String, voice: String?, model: String): ByteArray? {
         val audio = ByteArrayOutputStream()
         val done = CompletableDeferred<Boolean>()
-        val speech = JSONObject().put("languageCode", "ar-XA")
+        val speech = JSONObject()
+        if (model != LatestLive.MODEL) speech.put("languageCode", "ar-XA")
         if (voice != null) speech.put("voiceConfig", JSONObject().put("prebuiltVoiceConfig", JSONObject().put("voiceName", voice)))
         val setup = JSONObject().put("setup", JSONObject()
-            .put("model", "models/${LiveTurnPolicy.PRIMARY_MODEL}")
+            .put("model", "models/$model")
             .put("generationConfig", JSONObject().put("responseModalities", JSONArray().put("AUDIO"))
-                .put("temperature", 0).put("speechConfig", speech))
+                .apply { if (model != LatestLive.MODEL) put("temperature", 0) }
+                .apply { if (speech.length() > 0) put("speechConfig", speech) })
             .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text",
                 "Say the user's sentence aloud exactly as written, once, with nothing before or after it.")))))
         val sentence = JSONObject().put("clientContent", JSONObject()
@@ -75,6 +80,11 @@ class VoicePreview(private val keys: ApiKeyStore) {
                 override fun onMessage(webSocket: WebSocket, text: String) = handle(webSocket, text)
                 override fun onMessage(webSocket: WebSocket, bytes: ByteString) = handle(webSocket, bytes.utf8())
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) { done.complete(false) }
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    if (!done.isCompleted) DiagnosticHub.record("VOICE_PREVIEW_CLOSED", mapOf("model" to model, "code" to code, "reason" to reason))
+                    done.complete(synchronized(audio) { audio.size() > 0 })
+                    webSocket.close(1000, null)
+                }
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { done.complete(audio.size() > 0) }
 
                 fun handle(webSocket: WebSocket, raw: String) {
@@ -90,7 +100,7 @@ class VoicePreview(private val keys: ApiKeyStore) {
                         }
                     }
                     // turnComplete, not generationComplete: the voice keeps streaming after generation ends.
-                    if (server.optBoolean("turnComplete")) done.complete(true)
+                    if (LiveTurnEnd.endsTurn(server)) done.complete(true)
                 }
             })
         val ok = withTimeoutOrNull(FETCH_TIMEOUT_MS) { done.await() } == true

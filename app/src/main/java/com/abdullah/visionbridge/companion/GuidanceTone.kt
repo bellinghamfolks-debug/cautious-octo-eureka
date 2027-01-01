@@ -19,7 +19,11 @@ import kotlin.math.sqrt
  * guiding a finger onto a button. Between updates the last offset is kept for [STALE_MS]; after
  * that the beeps stop, because a guess about where something was is worse than silence.
  */
-internal class GuidanceTone(private val clock: () -> Long) {
+internal class GuidanceTone(
+    /** Told of every beep as it is handed to the speaker, for the field-test record. */
+    private val played: (Beep) -> Unit = {},
+    private val clock: () -> Long,
+) {
     /** One position: x right-positive and y up-positive, each -1..1 of the picture's half-size. */
     data class Offset(val x: Float, val y: Float, val atMs: Long)
 
@@ -65,7 +69,7 @@ internal class GuidanceTone(private val clock: () -> Long) {
                 if (offset == null) { Thread.sleep(120); continue }
                 val beep = beepFor(offset)
                 val samples = if (beep.onTarget) chime(beep.pan) else tone(beep.frequencyHz, BEEP_MS, beep.pan)
-                track.write(samples, 0, samples.size)
+                if (track.write(samples, 0, samples.size) > 0) played(beep)
                 Thread.sleep(beep.gapMs + if (beep.onTarget) 2 * BEEP_MS else BEEP_MS)
             }
         } catch (_: InterruptedException) {

@@ -108,6 +108,7 @@ class MainActivity : ComponentActivity() {
                         onSceneDescriptionStyleChange = viewModel::setSceneDescriptionStyle,
                         onSpeechRateChange = viewModel::setSpeechRate,
                         onLiveVoiceChange = viewModel::setLiveVoice,
+                        onPreviousModelsChange = viewModel::setPreviousModels,
                         onPreviewVoice = viewModel::previewVoice,
                         onUseLocalOcrChange = viewModel::setUseLocalOcr,
                         onDescribeAlongsideTextChange = viewModel::setDescribeAlongsideText,

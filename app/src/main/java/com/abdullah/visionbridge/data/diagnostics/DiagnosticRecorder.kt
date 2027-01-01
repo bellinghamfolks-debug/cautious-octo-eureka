@@ -289,7 +289,8 @@ class DiagnosticRecorder(context: Context) {
                 val comprehensiveNote = if (soundPaths.size == playbackPaths.size) "" else
                     "\n\nتشخيص شامل: توجد ${soundPaths.size - playbackPaths.size} ملفات صوت مفهرسة في audio.jsonl. " +
                         "القنوات المنتهية بـ voice هي كل ما وصل من النموذج حتى لو لم يُشغَّل، وقنوات heard هي ما كُتب فعلًا إلى السماعة. " +
-                        "مصير كل رسالة في LIVE_WIRE وCOMPANION_WIRE. " +
+                        "مصير كل رسالة في LIVE_WIRE وCOMPANION_WIRE مع النموذج الذي أرسلها. استهلاك كل جواب في LIVE_USAGE. " +
+                        "ما سلّمه التطبيق للتسجيل وما حُفظ وما ضاع وسببه في EVIDENCE_INTEGRITY وفي كل PROCESS_HEARTBEAT. " +
                         if (microphoneIncluded) "يتضمن تسجيل الميكروفون: صوت المستخدم ومن حوله." else "لا يتضمن صوت الميكروفون."
                 writeZipText(zip, "README_AR.txt",
                     readmeFor(evidenceStore.frameCount(), evidenceStore.manifest()["evidenceFormat"] as? String) + playbackNote + comprehensiveNote)

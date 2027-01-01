@@ -102,6 +102,18 @@ assert on-device behaviour from unit tests alone.
   unprompted remarks inside a quiet time the user asked for; never add muting by guesswork. Its state lives in
   process memory only. `CompanionEarcons`: five state tones, none of which may ever mean "safe". Both have a
   switch in settings. Companion speech is queued up to two minutes: at ten seconds long answers were thrown away.
+- One model serves everything (`data/gemini/LatestLive.kt`, build 98): reading, describing, the companion
+  and the voice samples. The app never moves to an older model by itself. A refused setup is sent again
+  without the field the server named (`LiveSetupCorrections`); a model that goes on not answering is said
+  aloud (`LatestModelHealth`), and only the user's switch (`AppSettings.previousModels`) brings back the
+  models build 97 used, with their own fallback rules. Do not add a silent model fallback to the newest path.
+  What the newest models do differently is handled, not assumed: `turnComplete` with `interactionStatus`
+  IN_PROGRESS ends a sentence, not the answer (`LiveTurnEnd`); they decide for themselves whether to speak,
+  so the instructions say when an answer is due (`CLOUD_RULES`, `COMPANION_RULES`) and `OwedAnswer` asks once
+  for an answer that did not come; `historyConfig` and model-role turns do not exist, so the companion's
+  recent conversation goes into the setup's instruction. `LiveProtocolAudit` records tokens per answer,
+  status fields, the setup sent (never the instruction or the handle) and any field this build does not know.
+  `EvidenceTally` (EVIDENCE_INTEGRITY) counts what the diagnostic writer was given, kept and lost.
 - One Gemini voice (`AppSettings.liveVoice`, `LiveVoices`) serves reading, describing and the
   companion; it is part of the transport's socket profile, so a new choice opens a new session.
   `VoicePreview` plays each voice's real sample in settings. The speech-rate setting reaches Gemini's

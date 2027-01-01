@@ -65,6 +65,7 @@ fun VerifiedSettingsScreen(
     onSceneDescriptionStyleChange: (SceneDescriptionStyle) -> Unit,
     onSpeechRateChange: (Float) -> Unit,
     onLiveVoiceChange: (String) -> Unit,
+    onPreviousModelsChange: (Boolean) -> Unit,
     onPreviewVoice: (String) -> Unit,
     onUseLocalOcrChange: (Boolean) -> Unit,
     onDescribeAlongsideTextChange: (Boolean) -> Unit,
@@ -296,6 +297,19 @@ fun VerifiedSettingsScreen(
                     },
                     checked = state.settings.interruptSpeechOnVisualChange,
                     onCheckedChange = onInterruptSpeechChange,
+                )
+
+                SectionTitle("نموذج Gemini")
+                AccessibleSwitchRow(
+                    title = "العودة إلى النماذج السابقة",
+                    description = if (state.settings.previousModels) {
+                        "مفعّل: القراءة والوصف والرفيق على النماذج السابقة. أطفئه للعودة إلى أحدث نموذج."
+                    } else {
+                        "مطفأ: القراءة والوصف والرفيق على أحدث نموذج، Gemini Live 1. لا ينتقل التطبيق بينهما من نفسه. " +
+                            "فعّله إذا أخبرك التطبيق أن النموذج الجديد لا يستجيب."
+                    },
+                    checked = state.settings.previousModels,
+                    onCheckedChange = onPreviousModelsChange,
                 )
 
                 SectionTitle("النطق")

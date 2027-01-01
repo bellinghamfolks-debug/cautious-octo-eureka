@@ -190,7 +190,7 @@ class SightCompanionSessionTest {
         lateinit var input: (ByteArray) -> Unit
         val session = SightCompanion(context, keys, {}, { error(it) },
             socketFactory = WebSocket.Factory { req, listener -> Wire(req, listener).also(wires::add) },
-            audioFactory = { _, send, _ -> input = send; Mic() })
+            audioFactory = { _, send, _ -> input = send; Mic() }, previousModels = { true })
         val frame = Bitmap.createBitmap(200, 140, Bitmap.Config.ARGB_8888).apply {
             eraseColor(android.graphics.Color.GREEN)
         }
@@ -209,6 +209,43 @@ class SightCompanionSessionTest {
             input(ByteArray(1280))
             assertTrue(fallback.sent.last().getJSONObject("realtimeInput").has("audio"))
         } finally { session.close(); frame.recycle() }
+    }
+
+    @Test fun theNewestModelIsNeverExchangedAndItsSetupIsCorrectedInstead() {
+        val wires = LinkedBlockingQueue<Wire>()
+        val said = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val previous = java.util.concurrent.atomic.AtomicBoolean(false)
+        val session = SightCompanion(context, keys, {}, { error(it) },
+            socketFactory = WebSocket.Factory { r, l -> Wire(r, l).also(wires::add) },
+            audioFactory = { _, _, _ -> Mic() }, previousModels = previous::get, announce = { said.add(it) })
+        fun next() = requireNotNull(wires.poll(5, TimeUnit.SECONDS))
+        fun Wire.open() = listener.onOpen(this, Response.Builder().request(request()).protocol(Protocol.HTTP_1_1)
+            .code(101).message("Switching Protocols").build())
+        fun Wire.setup() = sent.first().getJSONObject("setup")
+        try {
+            session.start()
+            val first = next().also { it.open() }
+            assertEquals("models/gemini-live-1", first.setup().getString("model"))
+            assertTrue(first.setup().has("contextWindowCompression"))
+            first.listener.onClosing(first, 1007, "context_window_compression is not supported by this model")
+            val second = next().also { it.start() }
+            assertEquals("models/gemini-live-1", second.setup().getString("model"))
+            assertFalse(second.setup().has("contextWindowCompression"))
+            assertTrue(said.isEmpty())
+
+            // A question whose turn ends without a word is asked about once, on the same session.
+            second.message("""{"serverContent":{"inputTranscription":{"text":"كم السعر؟"}}}""")
+            second.message("""{"serverContent":{"turnComplete":true,"interactionStatus":"IDLE"}}""")
+            val until = SystemClock.elapsedRealtime() + 5_000
+            while (SystemClock.elapsedRealtime() < until && second.sent.toList().none { it.toString().contains("ended without a word") }) Thread.sleep(50)
+            assertEquals(1, second.sent.toList().count { it.toString().contains("ended without a word") })
+
+            // Only the user's own switch changes the model.
+            previous.set(true)
+            session.modelsChanged()
+            val third = next().also { it.start() }
+            assertEquals("models/gemini-4-live", third.setup().getString("model"))
+        } finally { session.close() }
     }
 
     @Test fun aNewViewNeitherMutesTheAnswerNorReopensTheConversation() {

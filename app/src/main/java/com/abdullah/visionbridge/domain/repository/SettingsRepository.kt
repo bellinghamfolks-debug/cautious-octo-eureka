@@ -21,4 +21,5 @@ interface SettingsRepository {
     suspend fun setCaptureFailureEvidence(enabled: Boolean)
     suspend fun setSpeechRate(rate: Float)
     suspend fun setLiveVoice(voice: String)
+    suspend fun setPreviousModels(enabled: Boolean)
 }

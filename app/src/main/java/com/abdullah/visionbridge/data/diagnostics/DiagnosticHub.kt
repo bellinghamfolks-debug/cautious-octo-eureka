@@ -86,6 +86,8 @@ object DiagnosticHub {
     }
 
     private val commands = Channel<Command>(Channel.UNLIMITED)
+    /** What the writer was given and what it kept; see [EvidenceTally]. */
+    private val tally = EvidenceTally()
     // Twelve: build 85 skipped nine clips, among them every long reading, at six.
     private val playbackWrites = java.util.concurrent.Semaphore(12)
     private val readingAudioEnabled = MutableStateFlow(false)
@@ -171,7 +173,7 @@ object DiagnosticHub {
                     "missedBeats" to
                         ((sinceElapsed - HEARTBEAT_INTERVAL_MS) / HEARTBEAT_INTERVAL_MS)
                             .coerceAtLeast(0L),
-                ) + vitals?.snapshot().orEmpty(),
+                ) + vitals?.snapshot().orEmpty() + ("evidence" to tally.summary().toString()),
             )
             lastWallMs = wallMs
             lastElapsedMs = elapsedMs
@@ -692,7 +694,15 @@ object DiagnosticHub {
         }
 
         when (command) {
-            is Command.Record -> runCatching { target.record(command.type, command.fields) }
+            is Command.Record -> {
+                tally.offered("events")
+                (command.fields["elapsedRealtimeNanos"] as? Long)?.let {
+                    tally.delay((SystemClock.elapsedRealtimeNanos() - it) / 1_000_000L)
+                }
+                runCatching { target.record(command.type, command.fields) }
+                    .onSuccess { tally.kept("events") }
+                    .onFailure { tally.lost("events", "${command.type}:${it.javaClass.simpleName}") }
+            }
             is Command.SaveReadingPlayback -> try {
                 val path = runCatching {
                     target.evidenceStore.savePlayback(command.permit, command.cueId, command.pcm,
@@ -707,12 +717,22 @@ object DiagnosticHub {
                     }
                 }
             } finally { playbackWrites.release() }
-            is Command.AppendAudio -> runCatching {
-                target.evidenceStore.appendAudio(command.channel, command.pcm, command.rate, command.epochMs,
-                    command.elapsedMs, command.fields)
+            is Command.AppendAudio -> {
+                val kind = "audioBytes:${command.channel}"
+                val bytes = command.pcm.size.toLong()
+                tally.offered(kind, bytes)
+                runCatching {
+                    target.evidenceStore.appendAudio(command.channel, command.pcm, command.rate, command.epochMs,
+                        command.elapsedMs, command.fields)
+                }.onSuccess { kept ->
+                    if (kept) tally.kept(kind, bytes)
+                    else tally.lost(kind, target.evidenceStore.lastAudioLoss, bytes)
+                }.onFailure { tally.lost(kind, it.javaClass.simpleName, bytes) }
             }
             is Command.SaveSentImage -> runCatching {
+                tally.offered("sentImages")
                 val path = target.evidenceStore.saveSentImage(command.jpeg, command.mode, command.epochMs, command.fields)
+                if (path != null) tally.kept("sentImages") else tally.lost("sentImages", "no_room_or_write_failed")
                 target.record(if (path != null) "SENT_IMAGE_SAVED" else "SENT_IMAGE_SKIPPED",
                     command.fields + mapOf("epochMs" to command.epochMs, "elapsedRealtimeNanos" to command.elapsedNanos,"mode" to command.mode, "bytes" to command.jpeg.size, "file" to path?.let { "evidence/$it" }))
             }
@@ -731,9 +751,11 @@ object DiagnosticHub {
                 lastTimelineEvidenceSecond.set(-1L)
                 timelineCompletionRecorded.set(0L)
                 target.evidenceStore.beginSessionWindow()
+                tally.reset()
                 target.startSession(command.settings)
             }
             is Command.EndSession -> complete(command.completion) {
+                target.record("EVIDENCE_INTEGRITY", tally.summary())
                 target.endSession(command.reason)
             }
             is Command.MarkProblem -> {

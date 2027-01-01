@@ -255,4 +255,50 @@ class LiveVoiceSessionTest {
             assertEquals("وصف", s.runtime.state.value.lastResult?.text)
         } finally { s.live.stop(); frame.recycle() }
     }
+
+    @Test fun theNewestModelServesBothModesAndOneSentenceIsNotTheWholeAnswer() = runBlocking {
+        val audio = Output()
+        val s = session(audio)
+        val settings = AppSettings(mode = AnalysisMode.SCENE_DESCRIPTION)
+        val frame = Bitmap.createBitmap(320, 260, Bitmap.Config.ARGB_8888)
+        try {
+            val wire = s.connect(settings)
+            val setup = wire.sent.first().getJSONObject("setup")
+            assertEquals("models/gemini-live-1", setup.getString("model"))
+            assertTrue(setup.getJSONObject("systemInstruction").toString().contains("never stay silent"))
+            s.submit(frame, settings)
+            wire.message(pcm); wire.message(words("باب أمامك."))
+            wire.message("""{"serverContent":{"turnComplete":true,"interactionStatus":"IN_PROGRESS"}}""")
+            // The rest of the same answer is still heard, and no new picture cuts in before it.
+            assertNull(s.live.reserveFrame(settings))
+            wire.message(pcm); wire.message(words(" وعن يمينك طاولة."))
+            assertEquals(2, audio.accepted)
+            assertEquals("باب أمامك. وعن يمينك طاولة.", s.runtime.state.value.lastResult?.text)
+            wire.message("""{"serverContent":{"turnComplete":true,"interactionStatus":"IDLE"}}""")
+            s.submit(frame, settings)
+            assertTrue(s.wires.isEmpty())
+
+            // The previous models come back only through the setting.
+            s.live.stop(); s.runtime.turnGate.invalidate()
+            val previous = s.connect(settings.copy(previousModels = true))
+            assertEquals("models/gemini-3.8-live", previous.sent.first().getJSONObject("setup").getString("model"))
+        } finally { s.live.stop(); frame.recycle() }
+    }
+
+    @Test fun aModelThatWillNotServeIsSaidAloudAndNeverReplacedInSecret() = runBlocking {
+        val said = CopyOnWriteArrayList<String>()
+        val s = session(Output()) { said.add(it) }
+        val settings = AppSettings(mode = AnalysisMode.TEXT_READING)
+        try {
+            val setup = launch(Dispatchers.Default) { s.live.preconnect(settings) }
+            val wire = checkNotNull(s.wires.poll(4, TimeUnit.SECONDS))
+            wire.listener.onClosing(wire, 1008, "models/gemini-live-1 is not found for API version v1beta")
+            setup.join()
+            assertEquals(listOf(LatestModelHealth.MODEL_NOTICE), said.toList())
+            val again = launch(Dispatchers.Default) { delay(3100); s.live.preconnect(settings) }
+            val retry = checkNotNull(s.wires.poll(8, TimeUnit.SECONDS))
+            retry.ready(); again.join()
+            assertEquals("models/gemini-live-1", retry.sent.first().getJSONObject("setup").getString("model"))
+        } finally { s.live.stop() }
+    }
 }
