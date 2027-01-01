@@ -49,10 +49,26 @@ internal class SightCompanion(
     private val registry = CompanionRegistry(load = { sealedRegistry.read() }, save = { text ->
         if (text.isBlank()) sealedRegistry.clear() else sealedRegistry.write(text)
     })
+    private val autonomous = prefs.autopilot()
+    private val autopilot = CompanionAutopilot(CompanionAutopilot.shared)
+    private val earcons = CompanionEarcons(prefs::tones) { SystemClock.elapsedRealtime() }
+    private val power = context.getSystemService(android.os.PowerManager::class.java)
+    private val battery = context.getSystemService(android.os.BatteryManager::class.java)
+    /** The network the open socket runs on; its loss is known here long before a ping fails. */
+    private var socketNetwork: android.net.Network? = null
+    private var networkWatch: ConnectivityManager.NetworkCallback? = null
+    private var lostAt: Long? = null
+    private var lossSounded = false
+    private var everReady = false
+    private var noPictureToneAt = -60_000L
+    private var deviceCheckedAt = -60_000L
+    /** Set when the service says it will close: the move waits for the end of a sentence. */
+    private var moveBy: Long? = null
     private val guidance = GuidanceTone { SystemClock.elapsedRealtime() }
     /** A find or finger task in progress: frames go at the detailed size, once a second. */
     private var guiding: String? = null
     private var guidingSince = 0L
+    private var guidingTarget = ""
     /** Muted by a long press on the mode button: nothing from the microphone is sent. */
     @Volatile private var microphoneMuted = false
     private val haptics = CompanionHaptics(context) { SystemClock.elapsedRealtime() }
@@ -108,21 +124,29 @@ internal class SightCompanion(
                     DiagnosticHub.record("COMPANION_AUDIO_READY")
                     restoreSightings()
                     memoryWindowAt = now()
+                    autopilot.begin(now())
+                    DiagnosticHub.record("COMPANION_AUTOPILOT", mapOf("enabled" to autonomous, "tones" to prefs.tones(),
+                        "activity" to autopilot.activity.wire, "goal" to DiagnosticHub.text(autopilot.goal)))
+                    watchNetwork()
                     inform("جارٍ اتصال الرفيق المبصر")
                     schedule(0)
                 }
                 while (isActive) {
-                    delay(1000)
+                    delay(500)
                     synchronized(this@SightCompanion) {
+                        supervise()
                         if (healthySince?.let { now() - it >= 15_000L } == true) {
                             attempt = 0
                             healthySince = null
                         }
                         if (ready && viewSeen == null && !waitingNotice && now()-memoryWindowAt >= 5000) {
                             waitingNotice = true
+                            noPictureTone()
                             inform("الرفيق ينتظر تحديث الصورة. افتح معاينة الكاميرا أو مشاركة المشهد في التطبيق الذي شاركته.")
                         }
-                        if (ready && now()-memoryWindowAt >= 15*60_000L) {
+                        // The renewal waits for a pause: it used to cut whatever was being said.
+                        val renewalAge = now() - memoryWindowAt
+                        if (ready && renewalAge >= 15*60_000L && (!autonomous || !conversing() || renewalAge >= 20*60_000L)) {
                             memoryWindowAt = now()
                             retireView()
                         }
@@ -131,6 +155,83 @@ internal class SightCompanion(
                 }
             } catch (_: Exception) { fail("تعذر تشغيل ميكروفون الرفيق المبصر. تحقق من إذن الميكروفون وجهاز الصوت.") }
         }
+    }
+
+    /** Self-management, twice a second under the lock: overdue answers, moves, heat, tones. */
+    private fun supervise() {
+        if (closed) return
+        val at = now()
+        if (lostAt?.let { at - it >= 2_000L } == true && !ready && !lossSounded) {
+            lossSounded = true
+            earcons.play(CompanionEarcons.Tone.LOST)
+        }
+        if (!autonomous) return
+        if (at - deviceCheckedAt >= 15_000L) {
+            deviceCheckedAt = at
+            val thermal = if (android.os.Build.VERSION.SDK_INT >= 29) power?.currentThermalStatus ?: 0 else 0
+            val level = battery?.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: 100
+            if (autopilot.deviceState(thermal, level, battery?.isCharging == true)) {
+                DiagnosticHub.record("COMPANION_DEVICE_STRAIN", mapOf("thermal" to thermal, "batteryPercent" to level))
+            }
+        }
+        val open = socket ?: return
+        if (!ready) return
+        moveBy?.let { deadline ->
+            if (!conversing() || at >= deadline) { networkLost(open, 0, "provider_go_away"); return }
+        }
+        if (microphoneMuted) return
+        // No picture is coming: the question may not need one.
+        if (sentFrame == null && healthySince?.let { at - it >= 3_000L } == true) askAgain(open)
+        when (autopilot.tick(at, prefs.pauseMs())) {
+            CompanionAutopilot.Action.THINKING_TONE -> earcons.play(CompanionEarcons.Tone.THINKING)
+            CompanionAutopilot.Action.RECOVER -> {
+                // Resuming brought the same silence back once; the second time starts clean.
+                if (autopilot.fruitlessRecoveries > 1) resume = null
+                networkLost(open, 0, "answer_overdue")
+            }
+            CompanionAutopilot.Action.NONE -> Unit
+        }
+    }
+
+    /** Someone is in the middle of a sentence: the companion, aloud or arriving, or the user. */
+    private fun conversing() = audio.pendingMs() > 0 || outputText.isNotEmpty() || inputText.isNotEmpty() || guiding != null
+
+    private fun askAgain(open: WebSocket) {
+        val question = autopilot.takeLostQuestion(now()) ?: return
+        open.send(CompanionProtocol.unanswered(question))
+        DiagnosticHub.record("COMPANION_QUESTION_ASKED_AGAIN", mapOf("question" to DiagnosticHub.text(question)))
+    }
+
+    private fun noPictureTone() {
+        if (now() - noPictureToneAt < 20_000L) return
+        noPictureToneAt = now()
+        earcons.play(CompanionEarcons.Tone.NO_PICTURE)
+    }
+
+    /**
+     * Follows the phone between Wi-Fi and cellular. A socket on a network that has gone fails only
+     * at the next ping, up to half a minute later, and a retry can be twenty seconds away when the
+     * network is already back; both are known here at once.
+     */
+    private fun watchNetwork() {
+        if (!autonomous || networkWatch != null) return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onLost(network: android.net.Network) = synchronized(this@SightCompanion) {
+                val open = socket
+                if (!closed && open != null && network == socketNetwork) networkLost(open, 300, "network_gone")
+            }
+            override fun onAvailable(network: android.net.Network) = synchronized(this@SightCompanion) {
+                if (!closed && socket == null && lostAt != null && attempt > 1) {
+                    DiagnosticHub.record("COMPANION_NETWORK_BACK", mapOf("attempt" to attempt))
+                    attempt = 1
+                    schedule(300)
+                }
+            }
+        }
+        val request = android.net.NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build()
+        networkWatch = callback.takeIf { runCatching { connectivity?.registerNetworkCallback(request, it) }.isSuccess }
     }
 
     /** Called on the ImageReader thread, at most five times a second. The caller owns the bitmap. */
@@ -156,16 +257,21 @@ internal class SightCompanion(
             // (losing its history) when it did not: in the field bundle the companion reconnected
             // fifteen times in sixty seconds of walking, and was silent in between.
             val open = socket ?: return
-            if (!ready || decision.reason == "awaiting_target_consensus" || open.queueSize() > 64_000L) return
+            if (!ready || decision.reason == "awaiting_target_consensus") return
+            if (open.queueSize() > 64_000L) { autopilot.uplinkCongested(now()); return }
             val guided = guiding != null
-            if (!frames.admit(luma, captured, now(), guided || now()-voiceAt < 3000, changed)) return
-            open to (guided || now()-voiceAt < 6000)
+            val asking = now() - voiceAt < 6000
+            val plan = if (autonomous) autopilot.framePlan(now(), guided, asking)
+                else CompanionAutopilot.FramePlan(1_000, 3_000, if (guided || asking) 1200 else 760, if (guided || asking) 84 else 74)
+            val admitted = frames.admit(luma, captured, now(), guided || now()-voiceAt < 3000, changed, plan.fastMs, plan.restMs)
+            if (frames.significant) autopilot.sceneMoved()
+            if (!admitted) return
+            open to plan
         }
         // More pixels while the wearer is asking about an item or label; ordinary monitoring
         // uses the lower-bandwidth scene size.
-        val (open, detailed) = owner
-        val firstEncoding = encoder.encode(bitmap, if (detailed) 1200 else 760, if (detailed) 84 else 74)
-        val encoded = if (firstEncoding.bytes.size > 90_000) encoder.encode(bitmap, 640, 66) else firstEncoding
+        val (open, plan) = owner
+        val encoded = encodeWithin(bitmap, plan)
         val jpeg = base64(encoded.bytes)
         synchronized(this) {
             if (closed || socket !== open || !ready || viewSeen != captured || now()-captured > CompanionFrames.MAX_FRAME_AGE_MS) return
@@ -193,6 +299,7 @@ internal class SightCompanion(
                     readableFrameAt = captured
                 }
             }
+            if (first && autonomous && !microphoneMuted) askAgain(open)
             if (visionState != true) {
                 visionState = true
                 waitingNotice = false
@@ -200,6 +307,20 @@ internal class SightCompanion(
                 inform("الرفيق يستقبل الصورة المباشرة ويستمع")
             }
         }
+    }
+
+    /**
+     * The plan's picture within what the uplink carries beside the microphone. A dense page at full
+     * detail used to fall straight to 640 pixels — smaller than an ordinary scene, exactly when the
+     * user asked what was written. It now gives up quality first, then size.
+     */
+    private fun encodeWithin(bitmap: Bitmap, plan: CompanionAutopilot.FramePlan): LiveFrameEncoder.EncodedFrame {
+        var encoded = encoder.encode(bitmap, plan.edge, plan.quality)
+        for ((edge, quality) in listOf(1_200 to 68, 960 to 68, 640 to 66)) {
+            if (encoded.bytes.size <= MAX_JPEG_BYTES) break
+            if (edge <= plan.edge) encoded = encoder.encode(bitmap, edge, quality)
+        }
+        return encoded
     }
 
     @Synchronized fun obscuredView() {
@@ -214,6 +335,7 @@ internal class SightCompanion(
         viewSeen = null
         DiagnosticHub.record("COMPANION_VIEW_MISSING")
         haptics.signal(CompanionHaptics.Signal.WAITING_FOR_IMAGE)
+        noPictureTone()
         tracker.reset()
         departure.reset()
         // The conversation stays open while the picture is away; the next frame resumes it.
@@ -226,6 +348,9 @@ internal class SightCompanion(
         // A missing view, expired history, or provider without an acknowledged focus update
         // needs a fresh socket. Late callbacks from its predecessor are rejected by identity.
         handoverSpeech = now() - voiceAt < prefs.pauseMs() && pendingSpeech.active(now())
+        // Speech handed over as sound is not also asked again as text.
+        autopilot.connectionLost(now())
+        if (handoverSpeech) autopilot.takeLostQuestion(now())
         rememberTurn()
         resume = null
         disconnect()
@@ -265,6 +390,7 @@ internal class SightCompanion(
                 val request = Request.Builder().url(CompanionProtocol.ENDPOINT).header("x-goog-api-key", key).build()
                 val open = (socketFactory ?: internetClient()).newWebSocket(request, listener)
                 socket = open
+                socketNetwork = boundNetwork ?: connectivity?.activeNetwork
                 handshake = scope.launch {
                     delay(14000)
                     synchronized(this@SightCompanion) { if (socket === open && !ready) networkLost(open, cause = "setup_timeout") }
@@ -276,8 +402,11 @@ internal class SightCompanion(
     // An eSight Wi-Fi link can carry the glasses picture without carrying internet.
     // Keep Android's default route (including a VPN) whenever possible. Bind only this
     // WebSocket and its DNS to an already validated cellular network on a local-only link.
+    private var boundNetwork: android.net.Network? = null
+
     @Suppress("DEPRECATION")
     private fun internetClient(): OkHttpClient {
+        boundNetwork = null
         val manager = connectivity ?: return client
         val active = manager.getNetworkCapabilities(manager.activeNetwork) ?: return client
         if (!active.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
@@ -288,6 +417,7 @@ internal class SightCompanion(
             caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
                 caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
         } ?: return client
+        boundNetwork = cellular
         return client.newBuilder().socketFactory(cellular.socketFactory)
             .dns(object : Dns {
                 override fun lookup(hostname: String) = cellular.getAllByName(hostname).toList()
@@ -299,7 +429,9 @@ internal class SightCompanion(
             if (socket === webSocket) {
                 if (now()-resumeTime >= 15*60_000L) resume = null
                 webSocket.send(CompanionProtocol.setup(model, resume, prefs.summary(), prefs.pauseMs(),
-                    registry = registry.summary(), today = java.time.LocalDate.now().toString(), voice = voice()))
+                    registry = registry.summary(), today = java.time.LocalDate.now().toString(), voice = voice(),
+                    autopilot = autonomous, carryOver = if (!autonomous) "" else
+                        autopilot.carryOver(guiding?.let { "$it ${JSONObject.quote(guidingTarget)}" }, now())))
             }
             Unit
         }
@@ -321,6 +453,9 @@ internal class SightCompanion(
             handshake?.cancel()
             DiagnosticHub.record("COMPANION_SETUP_COMPLETE", mapOf("model" to model, "resumed" to (resume != null)))
             haptics.signal(CompanionHaptics.Signal.LISTENING)
+            if (lossSounded) earcons.play(CompanionEarcons.Tone.RESTORED)
+            else if (!everReady) earcons.play(CompanionEarcons.Tone.READY)
+            everReady = true; lossSounded = false; lostAt = null
             val history = if (resume == null) memory.history(now()) else ""
             val initialHistory = model == CompanionProtocol.FALLBACK && resume == null
             if (initialHistory || history.isNotBlank()) {
@@ -337,8 +472,15 @@ internal class SightCompanion(
             resumeTime = now()
             resume = it.optString("newHandle").takeIf { handle -> it.optBoolean("resumable") && handle.isNotBlank() }
         }
-        if (root.has("goAway")) { networkLost(open, 0, "provider_go_away"); return }
+        root.optJSONObject("goAway")?.let { warning ->
+            val leftMs = (warning.optString("timeLeft").removeSuffix("s").toDoubleOrNull() ?: 0.0) * 1000
+            if (!autonomous || leftMs < 5_000 || !conversing()) { networkLost(open, 0, "provider_go_away"); return }
+            // Time enough to finish the sentence first; the move happens in supervise().
+            moveBy = now() + (leftMs - 2_500).toLong()
+            DiagnosticHub.record("COMPANION_MOVE_DEFERRED", mapOf("leftMs" to leftMs.toLong()))
+        }
         root.optJSONObject("toolCall")?.optJSONArray("functionCalls")?.let { calls ->
+            autopilot.serverBusy(now())
             for (i in 0 until calls.length()) {
                 val call = calls.optJSONObject(i) ?: continue
                 val args = call.optJSONObject("args") ?: JSONObject()
@@ -355,8 +497,12 @@ internal class SightCompanion(
                     readExactly(open, call.optString("id"))
                     continue
                 }
+                if (autonomous && name in setOf("set_activity", "track_task", "quiet_time")) {
+                    manage(open, call.optString("id"), name, args)
+                    continue
+                }
                 if (name == "guide_task" || name == "target_offset" || name == "remember_item" || name == "forget_item") {
-                    open.send(CompanionProtocol.toolResult(call.optString("id"), name, assist(name, args)))
+                    open.send(CompanionProtocol.toolResult(call.optString("id"), name, assist(name, args), note = deviceNote()))
                     continue
                 }
                 val ok = when {
@@ -386,8 +532,9 @@ internal class SightCompanion(
                     }
                     else -> false
                 }
-                open.send(CompanionProtocol.toolResult(call.optString("id"), name, ok, recalled))
+                open.send(CompanionProtocol.toolResult(call.optString("id"), name, ok, recalled, note = deviceNote()))
                 if (forgetting) {
+                    autopilot.forget()
                     memory.clear(); inputText.clear(); outputText.clear(); pendingSpeech.clear()
                     handoverSpeech = false; resume = null; disconnect(); schedule(0); return
                 }
@@ -399,21 +546,32 @@ internal class SightCompanion(
             }
         }
         val server = root.optJSONObject("serverContent") ?: return
-        if (com.abdullah.visionbridge.data.diagnostics.DiagnosticProfile.comprehensive) tapWire(server)
         if (server.optBoolean("interrupted")) {
             DiagnosticHub.record("COMPANION_TURN_INTERRUPTED", mapOf("reason" to "provider_detected_activity"))
             // What had been said before the cut is otherwise lost with the buffer.
             DiagnosticHub.record("COMPANION_CUT_TEXT", mapOf("characters" to outputText.length,
                 "userSaid" to DiagnosticHub.text(inputText.toString().trim()),
                 "companionSaid" to DiagnosticHub.text(outputText.toString().trim())))
-            audio.interrupt(); outputText.clear(); discardAudio = false
+            autopilot.turnEnded(now(), interrupted = true, complete = server.optBoolean("turnComplete"))
+            audio.interrupt(); outputText.clear(); discardAudio = false; withheld = false
         }
-        append(inputText, server.optJSONObject("inputTranscription")?.optString("text"))
-        if (!discardAudio && focusToken == null) append(outputText, server.optJSONObject("outputTranscription")?.optString("text"))
+        server.optJSONObject("inputTranscription")?.optString("text")?.let { words ->
+            append(inputText, words)
+            if (words.isNotBlank()) wordsHeardAt = now()
+            autopilot.userWords(words, voiceAt, now())
+        }
+        if (server.has("modelTurn") || server.has("outputTranscription")) {
+            val asked = guiding != null || now() - maxOf(voiceAt, wordsHeardAt) < 20_000L
+            val withhold = !autopilot.modelSpeaks(now(), asked) && autonomous
+            if (withhold && !withheld) DiagnosticHub.record("COMPANION_REMARK_WITHHELD", mapOf("reason" to "quiet_time"))
+            withheld = withhold
+        }
+        if (com.abdullah.visionbridge.data.diagnostics.DiagnosticProfile.comprehensive) tapWire(server)
+        if (!discardAudio && !withheld && focusToken == null) append(outputText, server.optJSONObject("outputTranscription")?.optString("text"))
         server.optJSONObject("modelTurn")?.optJSONArray("parts")?.let { parts ->
             for (i in 0 until parts.length()) {
                 val inline = parts.optJSONObject(i)?.optJSONObject("inlineData") ?: continue
-                if (focusToken != null || discardAudio || !inline.optString("mimeType").startsWith("audio/pcm")) continue
+                if (focusToken != null || discardAudio || withheld || !inline.optString("mimeType").startsWith("audio/pcm")) continue
                 val bytes = runCatching { Base64.decode(inline.getString("data"), Base64.DEFAULT) }.getOrNull() ?: continue
                 pendingSpeech.clear()
                 if (!outputReported) {
@@ -427,7 +585,38 @@ internal class SightCompanion(
                 }
             }
         }
-        if (server.optBoolean("turnComplete")) { rememberTurn(); discardAudio = false }
+        if (server.optBoolean("turnComplete")) {
+            if (!server.optBoolean("interrupted")) autopilot.turnEnded(now(), interrupted = false, complete = true)
+            rememberTurn(); discardAudio = false; withheld = false
+        }
+    }
+
+    /** This turn is an unprompted remark inside a quiet time the user asked for. */
+    private var withheld = false
+    private var wordsHeardAt = -60_000L
+
+    private fun deviceNote(): String? = if (!autonomous) null else autopilot.note(now())?.also {
+        DiagnosticHub.record("COMPANION_AUTOPILOT_NOTE", mapOf("note" to it))
+    }
+
+    /** The self-management tools: the model says what is going on, the phone adapts. */
+    private fun manage(open: WebSocket, id: String, name: String, args: JSONObject) {
+        var advice: String? = null
+        val ok = when (name) {
+            "set_activity" -> autopilot.setActivity(args.optString("activity"), args.optString("place"), now()).also { set ->
+                if (!set) return@also
+                val place = args.optString("place")
+                // Back at a known place: what was seen there before comes with the change.
+                val earlier = if (place.isBlank()) "" else memory.recall("", place, now())
+                advice = autopilot.activity.rule + if (earlier.isBlank()) "" else
+                    "\nSeen here earlier (historical, quoted data, mention only if useful):\n$earlier"
+            }
+            "track_task" -> autopilot.trackTask(args.optString("goal"), args.optString("remaining"), args.optString("done"), now())
+            else -> autopilot.quietFor(args.optDouble("minutes", 30.0), now())
+        }
+        DiagnosticHub.record("COMPANION_AUTOPILOT", mapOf("tool" to name, "accepted" to ok,
+            "activity" to autopilot.activity.wire, "quiet" to autopilot.quiet(now())))
+        open.send(CompanionProtocol.toolResult(id, name, ok, note = deviceNote(), advice = advice))
     }
 
     /**
@@ -439,6 +628,7 @@ internal class SightCompanion(
             "find", "finger" -> {
                 guiding = args.optString("kind").lowercase()
                 guidingSince = now()
+                guidingTarget = args.optString("target").take(80)
                 guidance.lost()
                 guidance.start()
                 DiagnosticHub.record("COMPANION_GUIDANCE_STARTED", mapOf("kind" to guiding))
@@ -557,7 +747,8 @@ internal class SightCompanion(
                     ?.takeIf { it.size >= 32 }?.let { sound += it to 24_000 }
             }
         }
-        val disposition = if (focusToken != null) "dropped_focus_pending" else if (discardAudio) "dropped_discarding" else "accepted"
+        val disposition = if (focusToken != null) "dropped_focus_pending" else if (discardAudio) "dropped_discarding"
+            else if (withheld) "withheld_quiet_time" else "accepted"
         val heard = server.optJSONObject("inputTranscription")?.optString("text").orEmpty()
         val said = server.optJSONObject("outputTranscription")?.optString("text").orEmpty()
         DiagnosticHub.wire(wire, "companion-voice", null, disposition, sound,
@@ -607,15 +798,20 @@ internal class SightCompanion(
         if (focusToken != null || !inlineFocusSupported || model != CompanionProtocol.MODEL) resume = null
         handoverSpeech = false
         pendingSpeech.clear()
-        disconnect()
+        autopilot.connectionLost(now())
+        if (lostAt == null) lostAt = now()
+        // Speech already received is still good; only the connection is gone.
+        disconnect(keepSpeech = autonomous)
         attempt++
         inform("انقطع اتصال الرفيق المبصر. جارٍ إعادة الاتصال")
         haptics.signal(CompanionHaptics.Signal.CONNECTION_LOST)
         schedule(wait)
     }
 
-    private fun disconnect() {
+    private fun disconnect(keepSpeech: Boolean = false) {
         ready = false
+        moveBy = null
+        withheld = false
         healthySince = null
         congestedSince = null
         microphoneReported = false
@@ -627,7 +823,7 @@ internal class SightCompanion(
         sentFrame = null; visionState = null; discardAudio = false
         focusToken = null; focusSentAt = null
         frames.reset()
-        audio.interrupt()
+        if (!keepSpeech) audio.interrupt()
     }
 
     @Synchronized private fun recoverAudio() {
@@ -648,6 +844,8 @@ internal class SightCompanion(
         if (closed) return
         closed = true
         guidance.stop()
+        networkWatch?.let { runCatching { connectivity?.unregisterNetworkCallback(it) } }
+        earcons.close()
         scope.cancel()
         disconnect()
         audio.close()
@@ -665,5 +863,7 @@ internal class SightCompanion(
     private companion object {
         /** A guidance task ends by itself after this long. */
         const val GUIDANCE_MAX_MS = 120_000L
+        /** As base64 this stays under the queue size at which microphone sound would be skipped. */
+        const val MAX_JPEG_BYTES = 120_000
     }
 }

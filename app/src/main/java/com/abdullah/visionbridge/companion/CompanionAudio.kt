@@ -19,6 +19,8 @@ internal interface DuplexAudio {
     fun interrupt()
     fun offer(bytes: ByteArray): Boolean
     fun close()
+    /** Speech accepted but not yet played. */
+    fun pendingMs(): Long = 0
     /** The speech-rate setting, applied to the companion's voice without changing its pitch. */
     fun setSpeed(rate: Float) {}
 }
@@ -199,13 +201,15 @@ internal class CompanionAudio(
     }
 
     override fun offer(bytes: ByteArray): Boolean = synchronized(lock) {
-        if (!running || bytes.size + queued > 48000 * 10) return false
+        if (!running || bytes.size + queued > MAX_QUEUED_BYTES) return false
         level.adjust(bytes, 24000)
         queue.addLast(bytes)
         queued += bytes.size
         lock.notifyAll()
         true
     }
+
+    override fun pendingMs(): Long = synchronized(lock) { queued * 1000L / 48_000 }
 
     override fun interrupt() = synchronized(lock) {
         if (queued > 0) DiagnosticHub.record("COMPANION_AUDIO_DISCARDED", mapOf("queuedMs" to queued * 1000L / 48_000))
@@ -242,5 +246,13 @@ internal class CompanionAudio(
         scoStarted = false
         if (ownsMode && manager.mode == AudioManager.MODE_IN_COMMUNICATION) manager.mode = previousMode
         ownsMode = false
+    }
+
+    private companion object {
+        /**
+         * Two minutes of speech. The service sends faster than speech is played; at the earlier ten
+         * seconds a long answer — a menu, a full label — filled the queue and was thrown away whole.
+         */
+        const val MAX_QUEUED_BYTES = 48_000 * 120
     }
 }

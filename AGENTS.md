@@ -94,6 +94,14 @@ assert on-device behaviour from unit tests alone.
   items, medicines and places the user dictates, as text only, sealed under Keystore, and is given to
   the model at setup. A long press on the mode button silences (`LiveTransport.silence`) or, in the
   companion, closes and reopens the microphone.
+- `companion/CompanionAutopilot.kt`: the companion's self-management, pure and unit-tested. The model reports
+  the activity, goal and quiet time through tools (`set_activity`, `track_task`, `quiet_time`); the phone picks
+  picture size and pace, asks a question again when its connection was lost before the answer, reopens a session
+  that owes an answer for 12 s (at most twice), and defers a `goAway` to the end of a sentence. Notes to the model
+  ride on tool results (`deviceNote`): a `clientContent` message would cut off speech. It withholds sound only for
+  unprompted remarks inside a quiet time the user asked for; never add muting by guesswork. Its state lives in
+  process memory only. `CompanionEarcons`: five state tones, none of which may ever mean "safe". Both have a
+  switch in settings. Companion speech is queued up to two minutes: at ten seconds long answers were thrown away.
 - One Gemini voice (`AppSettings.liveVoice`, `LiveVoices`) serves reading, describing and the
   companion; it is part of the transport's socket profile, so a new choice opens a new session.
   `VoicePreview` plays each voice's real sample in settings. The speech-rate setting reaches Gemini's

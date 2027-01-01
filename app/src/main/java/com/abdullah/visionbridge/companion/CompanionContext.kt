@@ -141,7 +141,10 @@ internal class CompanionFrames {
     private var sentAt: Long? = null
     private var previous: FloatArray? = null
 
-    fun admit(sample: FloatArray, captured: Long, now: Long, interactive: Boolean, changed: Boolean): Boolean {
+    fun admit(
+        sample: FloatArray, captured: Long, now: Long, interactive: Boolean, changed: Boolean,
+        fastMs: Long = 1_000L, restMs: Long = 3_000L,
+    ): Boolean {
         if (now - captured !in 0..MAX_FRAME_AGE_MS) return false
         val last = sentAt
         val old = previous
@@ -149,7 +152,7 @@ internal class CompanionFrames {
             sample.indices.count { kotlin.math.abs(sample[it] - old[it]) > 14 }
         } else sample.size
         significant = changed || changedCells > sample.size / 16
-        val minimum = if (interactive || significant) 1_000L else 3_000L
+        val minimum = if (interactive || significant) fastMs else restMs
         if (last != null && now - last < minimum) return false
         sentAt = now
         previous = sample
@@ -184,5 +187,17 @@ internal class CompanionPreferences(private val prefs: android.content.SharedPre
     fun remembersAcrossSessions() = prefs.getString("memory", null) == "week"
     /** The local approach tone: experimental, off unless switched on. */
     fun approachAlert() = prefs.getString("approach_alert", null) == "on"
-    fun clear() = prefs.edit().clear().apply()
+    /** Self-management and state tones: the user's switches in settings, on unless turned off. */
+    fun autopilot() = prefs.getBoolean(AUTOPILOT, true)
+    fun tones() = prefs.getBoolean(TONES, true)
+    fun clear() {
+        val autopilot = autopilot()
+        val tones = tones()
+        prefs.edit().clear().putBoolean(AUTOPILOT, autopilot).putBoolean(TONES, tones).apply()
+    }
+
+    companion object {
+        const val AUTOPILOT = "autopilot"
+        const val TONES = "state_tones"
+    }
 }

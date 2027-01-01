@@ -28,6 +28,8 @@ class SightCompanionSessionTest {
         var interruptions = 0
         var packets = 0
         var closed = false
+        @Volatile var pending = 0L
+        override fun pendingMs() = pending
         override fun start() { closed = false }
         override fun close() { closed = true }
         override fun interrupt() { interruptions++ }
@@ -244,6 +246,53 @@ class SightCompanionSessionTest {
             first.recycle()
             second.recycle()
         }
+    }
+
+    /** What the user asked before the connection went is answered after it, and the sentence being heard goes on. */
+    @Test fun aQuestionLostWithTheConnectionIsAskedAgainAndTheTaskIsCarriedOver() {
+        CompanionAutopilot.shared.clear()
+        val wires = LinkedBlockingQueue<Wire>()
+        val mic = Mic()
+        val session = SightCompanion(context, keys, {}, { error(it) },
+            socketFactory = WebSocket.Factory { r, l -> Wire(r, l).also(wires::add) }, audioFactory = { _, _, _ -> mic })
+        val frame = Bitmap.createBitmap(220, 120, Bitmap.Config.ARGB_8888).apply { eraseColor(android.graphics.Color.BLUE) }
+        try {
+            session.start()
+            val first = requireNotNull(wires.poll(5, TimeUnit.SECONDS)).also { it.start() }
+            assertTrue(first.sent.first().toString().contains("track_task"))
+            session.frame(frame, SystemClock.elapsedRealtime())
+            first.message("""{"toolCall":{"functionCalls":[{"id":"a","name":"set_activity","args":{"activity":"shopping","place":"بنده"}}]}}""")
+            assertTrue(first.sent.last().toString().contains("howToBehave"))
+            first.message("""{"toolCall":{"functionCalls":[{"id":"b","name":"track_task","args":{"goal":"مقاضي","remaining":"حليب، خبز","done":""}}]}}""")
+            first.message("""{"serverContent":{"inputTranscription":{"text":"وين الحليب"}}}""")
+            val interruptions = mic.interruptions
+            first.listener.onFailure(first, java.io.IOException("gone"), null)
+            assertEquals("speech already received is not cut", interruptions, mic.interruptions)
+            val second = requireNotNull(wires.poll(5, TimeUnit.SECONDS)).also { it.start() }
+            val instruction = second.sent.first().getJSONObject("setup").getJSONObject("systemInstruction").toString()
+            assertTrue(instruction.contains("activity=shopping") && instruction.contains("حليب، خبز"))
+            session.frame(frame, SystemClock.elapsedRealtime())
+            val again = second.sent.last().getJSONObject("clientContent")
+            assertTrue(again.getBoolean("turnComplete") && again.toString().contains("وين الحليب"))
+        } finally { session.close(); frame.recycle(); CompanionAutopilot.shared.clear() }
+    }
+
+    @Test fun aServiceMoveWaitsForTheEndOfTheSentence() {
+        val wires = LinkedBlockingQueue<Wire>()
+        val mic = Mic()
+        val session = SightCompanion(context, keys, {}, { error(it) },
+            socketFactory = WebSocket.Factory { r, l -> Wire(r, l).also(wires::add) }, audioFactory = { _, _, _ -> mic })
+        try {
+            session.start()
+            val first = requireNotNull(wires.poll(5, TimeUnit.SECONDS)).also { it.start() }
+            mic.pending = 4_000
+            first.message("""{"goAway":{"timeLeft":"50s"}}""")
+            assertNull(wires.poll(1_500, TimeUnit.MILLISECONDS))
+            assertFalse(first.cancelled)
+            mic.pending = 0
+            requireNotNull(wires.poll(5, TimeUnit.SECONDS)).start()
+            assertTrue(first.cancelled)
+        } finally { session.close() }
     }
 
     @Test fun visualPreferencesRememberHowToDescribeThingsAndCanBeErased() {
