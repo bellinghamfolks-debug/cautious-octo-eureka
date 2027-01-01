@@ -79,4 +79,33 @@ class FieldNinetyEightTest {
         assertFalse("clipped sound", ok("لا يوجد نص", 120))
         assertEquals(SpokenNotices.ALL.size, SpokenNotices.ALL.distinct().size)
     }
+
+    private fun line(l: Int, t: Int, w: Int, h: Int) = com.abdullah.visionbridge.data.paddleocr.TextBox(l, t, l + w, t + h, .9f)
+
+    @Test fun `small print is sent enlarged and large print is left alone`() {
+        // The back of a bottle on the left half of the glasses' view, as in the field test.
+        val bottle = (0 until 22).map { line(430, 20 + it * 38, 620, 20) }
+        val parts = TextZoom.parts(bottle, 1930, 916)
+        assertEquals(1, parts.size)
+        assertTrue(parts[0].left in 380..430 && parts[0].right >= 1050 && parts[0].area < 1930L * 916 * .5)
+        val page = (0 until 30).map { line(40, 10 + it * 30, 1850, 16) }
+        val halves = TextZoom.parts(page, 1930, 916)
+        assertTrue("a full page of small lines is cut in parts", halves.size >= 2)
+        assertTrue(halves.first().left <= 20); assertTrue(halves.last().right >= 1_880 && halves.last().bottom >= 890)
+        assertTrue("the parts overlap", halves[1].left < halves[0].right || halves[1].top < halves[0].bottom)
+        assertTrue(TextZoom.parts((0 until 5).map { line(40, 20 + it * 170, 1850, 120) }, 1930, 916).isEmpty())
+        assertTrue(TextZoom.parts(emptyList(), 1930, 916).isEmpty())
+        assertTrue(CloudReading.instruction(null, false, 1, 2).contains("The last 2 images are parts"))
+    }
+
+    @Test fun `a view without print does not occupy the reader, and is not forgotten`() {
+        val views = BlankViews()
+        assertFalse(views.ask(0, 0, false)); assertFalse(views.ask(0, 1_000, false))
+        assertTrue("asked once it has settled", views.ask(0, 2_000, false))
+        assertFalse(views.ask(0, 4_000, true)); assertTrue(views.ask(0, 6_100, true)); assertFalse(views.ask(0, 12_000, true))
+        assertTrue("print is asked about at once", views.ask(9_000, 12_100, true))
+        assertFalse("the same specks, called nothing, wait", views.ask(9_100, 13_000, true))
+        assertTrue("a label does not", views.ask(60_000, 13_100, true))
+        assertTrue(views.ask(60_000, 13_600, false))
+    }
 }

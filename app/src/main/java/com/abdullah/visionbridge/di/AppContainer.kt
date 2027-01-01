@@ -81,6 +81,7 @@ class AppContainer(context: Context) {
             runtime, apiKeyStore, liveAudio,
             opticalEvidence = { image, onLine -> readOptical(image, onLine) },
             speakNotice = { notice -> notices.say(notice) },
+            locateText = { image -> localOcrEngine.locateText(image) },
         )
     }
     val coordinator = FrameBoundCoordinator(FrameTurnTransport(CellularNetworkManager(appContext)),

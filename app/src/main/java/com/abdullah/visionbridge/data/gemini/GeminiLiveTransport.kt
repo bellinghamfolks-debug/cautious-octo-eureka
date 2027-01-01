@@ -9,6 +9,7 @@ import com.abdullah.visionbridge.data.diagnostics.DiagnosticProfile
 import com.abdullah.visionbridge.data.diagnostics.LiveProtocolAudit
 import com.abdullah.visionbridge.data.network.LiveConnector
 import com.abdullah.visionbridge.data.network.UplinkMeter
+import com.abdullah.visionbridge.data.paddleocr.TextBox
 import com.abdullah.visionbridge.capture.BitmapFrames
 import com.abdullah.visionbridge.capture.SpokenNotices
 import com.abdullah.visionbridge.data.diagnostics.WireLedger
@@ -67,6 +68,8 @@ class GeminiLiveTransport(
     private val socketFactory: WebSocket.Factory? = null,
     /** The system voice, for the short number warning after a reading. */
     private val speakNotice: (String) -> Unit = {},
+    /** Where the phone sees print in a picture; null when it cannot say. */
+    private val locateText: suspend (Bitmap) -> List<TextBox>? = { null },
 ) {
     private val gate = runtime.turnGate
     private val encoder = LiveFrameEncoder()
@@ -83,6 +86,9 @@ class GeminiLiveTransport(
     private var networkToldAt = -60_000L
     /** Pictures of the page that passed the camera while it was being read aloud. */
     private val follower = PageFollower()
+    private val blankViews = BlankViews()
+    /** The turn in flight asks about a view without print; the first print to appear takes its place. */
+    @Volatile private var askingAboutNothing = false
 
     // region socket
 
@@ -334,7 +340,8 @@ class GeminiLiveTransport(
      */
     fun reserveFrame(settings: AppSettings): Long? {
         if (!supports(settings) || draining != null) return null
-        if (responseInFlight && !readingMaySupersede(settings)) return null
+        val lookingFirst = onLatest() && settings.mode == AnalysisMode.TEXT_READING
+        if (responseInFlight && !readingMaySupersede(settings) && !(lookingFirst && askingAboutNothing)) return null
         if (settings.mode == AnalysisMode.SCENE_DESCRIPTION && audioPlayer.pendingMs() > 220L) return null
         val now = SystemClock.elapsedRealtime()
         synchronized(stateLock) {
@@ -345,11 +352,13 @@ class GeminiLiveTransport(
             // A page that has been read is not read again while the camera stays on it. Only a
             // view that came back with nothing to read is looked at again, after a moment.
             // Pictures kept while the page was being read are a continuation, not the same look.
-            if (sameGeneration && settings.mode == AnalysisMode.TEXT_READING && lastSent != null && follower.isEmpty &&
+            // With the phone looking first, only a page that was read is a reason not to look.
+            val looked = lookingFirst && !lastAnswerHadText
+            if (sameGeneration && settings.mode == AnalysisMode.TEXT_READING && lastSent != null && follower.isEmpty && !looked &&
                 !LiveTurnPolicy.resendsSameView(settings.mode, false, lastAnswerHadText, now - lastSent, emptyAnswersOnView)
             ) return null
 
-            if (lastReservedAtElapsedMs > 0L && now - lastReservedAtElapsedMs < LIVE_VIDEO_INTERVAL_MS) {
+            if (lastReservedAtElapsedMs > 0L && now - lastReservedAtElapsedMs < if (lookingFirst) LOOK_INTERVAL_MS else LIVE_VIDEO_INTERVAL_MS) {
                 return null
             }
             if (!LiveTurnPolicy.frameMaySend(now, lastSent)) return null
@@ -391,11 +400,30 @@ class GeminiLiveTransport(
             audioPlayer.setSpeed(settings.speechRate)
             sessionVoice = LiveVoices.resolve(settings.liveVoice)
             previousModels = settings.previousModels
+            val spots = if (onLatest() && settings.mode == AnalysisMode.TEXT_READING) {
+                withTimeoutOrNull(LOOK_BUDGET_MS) { locateText(bitmap) }
+            } else null
+            if (spots != null) {
+                val now = SystemClock.elapsedRealtime()
+                val printed = TextZoom.printed(spots)
+                val wanted = synchronized(messageLock) {
+                    // While nothing is being asked about, only print is worth interrupting for.
+                    if (responseInFlight && printed == 0L && !readingMaySupersede(settings)) false
+                    else blankViews.ask(printed, now, lastAnswerEmpty = emptyAnswersOnView > 0)
+                }
+                if (!wanted) {
+                    // The connection is kept ready, so the first print to appear does not wait for one.
+                    if (socket == null) watchdogScope.launch { submitMutex.withLock { if (socket == null) ensureConnected(apiKey, settings.mode) } }
+                    DiagnosticHub.record("LIVE_VIEW_WITHOUT_NEW_PRINT", trace.fields(mapOf("spots" to spots.size, "printed" to printed)))
+                    return@coroutineScope true
+                }
+            }
             val connection = async(Dispatchers.IO) { ensureConnected(apiKey, settings.mode) }
-            val encodedTask = async(Dispatchers.Default) { encodeForUplink(bitmap, settings) }
+            val encodedTask = async(Dispatchers.Default) { encodeForUplink(bitmap, settings, spots.orEmpty()) }
             val sceneText = if (settings.mode == AnalysisMode.SCENE_DESCRIPTION) sceneTextFor(bitmap, expectedGeneration) else null
             val connected = connection.await()
-            val encoded = encodedTask.await()
+            val pictures = encodedTask.await()
+            val encoded = pictures.view
 
             if (!connected) {
                 DiagnosticHub.record("LIVE_FRAME_RETRY", trace.fields(mapOf("reason" to "setup_not_ready")))
@@ -442,7 +470,7 @@ class GeminiLiveTransport(
                 if (uplink.level(SystemClock.elapsedRealtime()) == UplinkMeter.Level.GOOD) PageFollower.MAX_SENT else 1) else emptyList()
             val instruction = if (settings.mode == AnalysisMode.SCENE_DESCRIPTION) {
                 sceneInstruction(settings, expectedGeneration, sceneText)
-            } else CloudReading.instruction(offered, settings.describeAlongsideText, passed.size + 1)
+            } else CloudReading.instruction(offered, settings.describeAlongsideText, passed.size + 1, pictures.enlarged.size)
             val submittedAt = SystemClock.elapsedRealtimeNanos()
             val bound = capture.copy(submittedAtNanos = submittedAt, imageHash = encoded.imageHash)
 
@@ -454,7 +482,8 @@ class GeminiLiveTransport(
 
             synchronized(messageLock) {
                 val readingMode = settings.mode == AnalysisMode.TEXT_READING
-                val supersedesReading = responseInFlight && readingMaySupersede(settings)
+                val supersedesReading = responseInFlight && (readingMaySupersede(settings) ||
+                    (askingAboutNothing && spots?.isNotEmpty() == true && reading != null))
                 if (socket !== currentSocket || draining != null || (responseInFlight && !supersedesReading) ||
                     gate.generation() != expectedGeneration || ticket != latestTicket.get()) return@coroutineScope true
                 if (!gate.activate(capture) { runtime.clearVisualResult() }) {
@@ -506,7 +535,8 @@ class GeminiLiveTransport(
                 val turnSent = if (streamsImages && model == LatestLive.MODEL)
                     LiveFrameMessages.streamed(instruction, imageBase64).all { currentSocket.send(it) }
                 else currentSocket.send(LiveFrameMessages.pages(instruction,
-                    passed.map { Base64.encodeToString(it, Base64.NO_WRAP) } + imageBase64))
+                    passed.map { Base64.encodeToString(it, Base64.NO_WRAP) } + imageBase64 +
+                        pictures.enlarged.map { Base64.encodeToString(it.bytes, Base64.NO_WRAP) }))
                 if (!turnSent) {
                     DiagnosticHub.record(
                         "LIVE_FRAME_RETRY",
@@ -526,10 +556,15 @@ class GeminiLiveTransport(
 
                 serverTurnOpen = true
                 saidAgain = null
+                askingAboutNothing = spots != null && spots.isEmpty()
                 if (readingMode && onLatest()) follower.begin(pageSample(bitmap), SystemClock.elapsedRealtime())
                 passed.forEachIndexed { index, jpeg ->
                     DiagnosticHub.sentImage(jpeg, settings.mode.name, mapOf("turnId" to bound.turnId, "model" to model,
                         "earlierPageImage" to index + 1, "of" to passed.size))
+                }
+                pictures.enlarged.forEachIndexed { index, part ->
+                    DiagnosticHub.sentImage(part.bytes, settings.mode.name, mapOf("turnId" to bound.turnId, "model" to model,
+                        "enlargedPart" to index + 1, "of" to pictures.enlarged.size, "width" to part.width, "height" to part.height))
                 }
                 DiagnosticHub.sentImage(encoded.bytes, settings.mode.name, mapOf("turnId" to bound.turnId,
                     "visualGeneration" to bound.visualGeneration, "model" to model, "width" to encoded.width,
@@ -546,6 +581,8 @@ class GeminiLiveTransport(
                         "ticket" to ticket,
                         "encodedBytes" to encoded.bytes.size,
                         "earlierPageImages" to passed.size,
+                        "enlargedParts" to pictures.enlarged.size,
+                        "textSpots" to spots?.size,
                         "uplink" to uplink.level(sentAt).name,
                         "uplinkBytesPerSecond" to uplink.bytesPerSecond,
                         "outputWidth" to encoded.width,
@@ -568,7 +605,7 @@ class GeminiLiveTransport(
                 )
                 runtime.beginLiveFrame(model)
                 watchFirstAnswer(bound, epoch, model)
-                watchUpload(currentSocket, bound, encoded.bytes.size + passed.sumOf { it.size })
+                watchUpload(currentSocket, bound, encoded.bytes.size + passed.sumOf { it.size } + pictures.enlarged.sumOf { it.bytes.size })
                 reading?.let { cloud ->
                     // The phone reads the captured pixels themselves, not the JPEG made for the wire.
                     // A copy, because the caller recycles the frame when this returns.
@@ -580,14 +617,27 @@ class GeminiLiveTransport(
     }
 
     /** Only a link measured as too slow costs the picture quality, and it never costs reading its size. */
-    private fun encodeForUplink(bitmap: Bitmap, settings: AppSettings): LiveFrameEncoder.EncodedFrame {
+    private fun encodeForUplink(bitmap: Bitmap, settings: AppSettings, spots: List<TextBox>): Pictures {
         val reading = settings.mode == AnalysisMode.TEXT_READING
-        return when (uplink.level(SystemClock.elapsedRealtime())) {
+        val level = uplink.level(SystemClock.elapsedRealtime())
+        val parts = TextZoom.parts(spots, bitmap.width, bitmap.height)
+            .take(if (level == UplinkMeter.Level.POOR) 1 else TextZoom.MAX_PARTS)
+        if (parts.isNotEmpty()) {
+            // The print goes at its own size; the whole view only has to show what is around it.
+            val quality = when (level) { UplinkMeter.Level.GOOD -> 90; UplinkMeter.Level.WEAK -> 84; UplinkMeter.Level.POOR -> 78 }
+            return Pictures(encoder.encode(bitmap, 1_024, 72), parts.map { part ->
+                val cut = Bitmap.createBitmap(bitmap, part.left, part.top, part.width, part.height)
+                try { encoder.encode(cut, 1_800, quality) } finally { if (cut !== bitmap) cut.recycle() }
+            })
+        }
+        return Pictures(when (level) {
             UplinkMeter.Level.GOOD -> encoder.encode(bitmap, settings)
             UplinkMeter.Level.WEAK -> if (reading) encoder.encode(bitmap, 1_800, 85) else encoder.encode(bitmap, 1_024, 74)
             UplinkMeter.Level.POOR -> if (reading) encoder.encode(bitmap, 1_800, 78) else encoder.encode(bitmap, 768, 70)
-        }
+        })
     }
+
+    private class Pictures(val view: LiveFrameEncoder.EncodedFrame, val enlarged: List<LiveFrameEncoder.EncodedFrame> = emptyList())
 
     private fun pageSample(bitmap: Bitmap): FloatArray = BitmapFrames.aspectPlane(bitmap, 48).luma
 
@@ -897,6 +947,8 @@ class GeminiLiveTransport(
         watchdogJob = null
         uploadJob?.cancel()
         follower.clear()
+        blankViews.reset()
+        askingAboutNothing = false
         voicelessAnswers = 0
         synchronized(stateLock) {
             lastReservedAtElapsedMs = 0L
@@ -1988,6 +2040,8 @@ class GeminiLiveTransport(
     private fun finishReading(delivered: Boolean) {
         wireWaiting = false
         lastAnswerHadText = delivered
+        if (delivered) blankViews.readSomething()
+        askingAboutNothing = false
         responseInFlight = false
         driftedAtElapsedMs = 0L
         driftChanges = 0
@@ -2227,6 +2281,10 @@ class GeminiLiveTransport(
 
         /** Counted from when the request has left the phone. The slowest good answer in the build-98 field test took 5 s. */
         private const val LATEST_ANSWER_DEADLINE_MS = 7_000L
+
+        /** How often the phone looks for print, and how long it may take over it. */
+        private const val LOOK_INTERVAL_MS = 450L
+        private const val LOOK_BUDGET_MS = 600L
 
         /** An upload that has not moved for this long is given up. */
         private const val UPLOAD_STALLED_MS = 3_000L

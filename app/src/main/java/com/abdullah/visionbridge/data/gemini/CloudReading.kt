@@ -74,6 +74,10 @@ internal object CloudReading {
      */
     val VOICE_ONLY_INSTRUCTION: String = SYSTEM_INSTRUCTION
         .replace(" Never put «لا يوجد نص» or «النص صغير» in report_visible_text.", "")
+        .replace("If the text is too small or blurred to read reliably, say only " +
+            "«النص صغير، قرّب قليلًا». ", "Small print is there to be read: read every line you can make out, and for a word " +
+            "or part you cannot, say «غير واضح» and carry on. Say only «النص صغير، قرّب قليلًا» when not even one line can " +
+            "be made out. ")
         .replace(" After you have finished speaking, call report_visible_text once with the exact lines " +
             "you read, character for character; it is used only to check numbers.", "") +
         " EXACTNESS. Your voice is the only way the user learns what is printed, so say only what you can see. " +
@@ -90,11 +94,22 @@ internal object CloudReading {
     const val SAY_IT_ALOUD = "No sound reached the user. Read the text of the last image aloud now, from its beginning, " +
         "under the same rules. Speak; do not answer in writing and do not mention this message."
 
-    /** The text that goes with one image, or with [pages] images of one page the camera moved along. */
-    fun instruction(continuation: Continuation?, describe: Boolean, pages: Int = 1): String {
+    /**
+     * The text that goes with one image, or with [pages] images of one page the camera moved along;
+     * the last [enlarged] images are parts of the current view, sent larger.
+     */
+    fun instruction(continuation: Continuation?, describe: Boolean, pages: Int = 1, enlarged: Int = 0): String {
+        val closer = when (enlarged) {
+            0 -> ""
+            1 -> " The last image is the printed part of the current view, enlarged: read from it. The image before it is the " +
+                "whole view, only to show what is around the print. They are one picture: read each line once."
+            else -> " The last $enlarged images are parts of the current view, enlarged, from first to last: read from them, one " +
+                "after another. The image before them is the whole view, only to show how the parts belong together. They are " +
+                "one picture and the parts overlap a little: read each line once."
+        }
         val place = when {
             continuation != null && pages > 1 ->
-                "These $pages images show one page in the order the camera moved along it; the last is the view now. " +
+                "The first $pages images show one page in the order the camera moved along it; the last is the view now. " +
                     "The user has heard the page up to these words: " + quote(continuation.heardTail) +
                     ". Find them, and read aloud everything printed after them, through all the images in page order, " +
                     "each line once: lines that two images share are not repeated, and nothing already heard is. " +
@@ -117,7 +132,7 @@ internal object CloudReading {
             " After the text, say «الوصف» and describe in two or three Arabic sentences what the " +
                 "object or document is, its colours and layout, and where the text sits on it."
         } else ""
-        return "$place$scene"
+        return "$place$closer$scene"
     }
 
     /**

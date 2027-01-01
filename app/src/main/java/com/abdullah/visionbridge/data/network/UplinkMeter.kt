@@ -66,8 +66,9 @@ class UplinkMeter(private val sentBytes: () -> Long = ::appBytesSent) {
         const val POOR_BYTES = 50_000L
         const val WEAK_BYTES = 130_000L
 
-        private fun appBytesSent(): Long = runCatching {
-            android.net.TrafficStats.getUidTxBytes(android.os.Process.myUid())
-        }.getOrDefault(0L).coerceAtLeast(0L)
+        /** Replaced only where there is no Android to count, in the recorded field trials. */
+        internal var counter: () -> Long = { android.net.TrafficStats.getUidTxBytes(android.os.Process.myUid()) }
+
+        private fun appBytesSent(): Long = runCatching { counter() }.getOrDefault(0L).coerceAtLeast(0L)
     }
 }

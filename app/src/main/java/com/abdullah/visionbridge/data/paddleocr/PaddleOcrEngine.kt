@@ -268,6 +268,22 @@ class PaddleOcrEngine(
      *   tracker. Used to anticipate a zoom so the resolution follows a moving hand rather than
      *   trailing it by a frame.
      */
+    /**
+     * Where the print is, without reading it: one detector pass, about a fifth of a second. Null when
+     * the models are not loaded or another reading holds them, which says nothing about the picture.
+     */
+    suspend fun locateText(bitmap: Bitmap): List<TextBox>? {
+        val active = sessions ?: return null
+        if (!inferenceMutex.tryLock()) return null
+        return try {
+            withContext(Dispatchers.Default) { terminable { detect(active, bitmap, LIVE_FULL_EDGE).boxes } }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        } finally { inferenceMutex.unlock() }
+    }
+
     suspend fun read(
         bitmap: Bitmap,
         quality: LocalReadingQuality = LocalReadingQuality.AUTO,

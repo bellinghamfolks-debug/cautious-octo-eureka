@@ -343,10 +343,13 @@ internal class SightCompanion(
             val level = if (latest) uplink.level(now()) else UplinkMeter.Level.GOOD
             if (level != UplinkMeter.Level.GOOD && gate.open && pictureInVoice) return
             val guided = guiding != null
-            val asking = now() - voiceAt < 6000
+            // One detailed picture belongs to a question, taken as the user begins to speak and again if
+            // the view changes; the same one used to be sent every second until the answer was over.
+            val asking = if (latest) gate.open || (!answering && now() - voiceAt < 6000) else now() - voiceAt < 6000
             val plan = autopilot.forUplink(if (autonomous) autopilot.framePlan(now(), guided, asking)
                 else CompanionAutopilot.FramePlan(1_000, 3_000, if (guided || asking) 1200 else 760, if (guided || asking) 84 else 74), level, guided || asking)
-            val admitted = frames.admit(luma, captured, now(), guided || now()-voiceAt < 3000, changed, plan.fastMs, plan.restMs)
+            val admitted = frames.admit(luma, captured, now(),
+                guided || if (latest) gate.open && !pictureInVoice else now()-voiceAt < 3000, changed, plan.fastMs, plan.restMs)
             if (frames.significant) autopilot.sceneMoved()
             if (!admitted) return
             open to plan

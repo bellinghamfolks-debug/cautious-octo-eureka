@@ -127,6 +127,8 @@ android {
         }
         unitTests.isIncludeAndroidResources = true
     }
+
+    if (providers.gradleProperty("fieldTrial").isPresent) sourceSets.getByName("test").java.srcDir("src/trial/java")
 }
 
 dependencies {
@@ -151,6 +153,9 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp-sse:5.4.0")
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.28.0")
     testImplementation("junit:junit:4.13.2")
+    // The field trial: the app's own transports on this machine, against the live service. Compiled
+    // and run only with -PfieldTrial; see app/src/trial.
+    if (providers.gradleProperty("fieldTrial").isPresent) testImplementation("org.robolectric:robolectric:4.16")
     // A real org.json on the JVM: Android's copy is a stub in local unit tests.
     testImplementation("org.json:json:20240303")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
