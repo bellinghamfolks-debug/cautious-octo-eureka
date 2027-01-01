@@ -86,6 +86,7 @@ class GeminiLiveTransport(
     private var networkToldAt = -60_000L
     /** Pictures of the page that passed the camera while it was being read aloud. */
     private val follower = PageFollower()
+    private val samePage = com.abdullah.visionbridge.capture.vision.SamePage()
     private val blankViews = BlankViews()
     /** The turn in flight asks about a view without print; the first print to appear takes its place. */
     @Volatile private var askingAboutNothing = false
@@ -441,6 +442,7 @@ class GeminiLiveTransport(
             // Ordinary print goes at once. Only for very small print is a moment spent on a clearer picture.
             val clear = if (spots.isNullOrEmpty()) null
                 else clearer?.invoke(if (TextZoom.smallPrint(spots, bitmap.width)) CLEAR_WAIT_MS else 0L)
+            val points = if (onLatest() && settings.mode == AnalysisMode.TEXT_READING) async(Dispatchers.Default) { pointsOf(bitmap) } else null
             val encodedTask = async(Dispatchers.Default) {
                 try { encodeForUplink(clear ?: bitmap, settings, spots.orEmpty()) } finally { clear?.recycle() }
             }
@@ -488,14 +490,23 @@ class GeminiLiveTransport(
                 sessionId = transportSessionId,
             )
             // Prepared before any lock: it may wait briefly for the device's read of the print.
-            val offered = continuation?.takeIf { SystemClock.elapsedRealtime() - it.second < CloudReading.CONTINUATION_MAX_AGE_MS }?.first
+            val remembered = continuation?.takeIf { SystemClock.elapsedRealtime() - it.second < CloudReading.CONTINUATION_MAX_AGE_MS }?.first
+            val here = points?.await()
+            // Whether it is still the same page is for the phone to say; asked, the model went on with the old one.
+            val page = if (remembered == null || here == null) null else samePage.compare(here)
+            val offered = remembered?.takeIf {
+                page == null || page == com.abdullah.visionbridge.capture.vision.SamePage.Answer.SAME ||
+                    (page == com.abdullah.visionbridge.capture.vision.SamePage.Answer.TOO_PLAIN && (it.finished || !follower.isEmpty))
+            }
+            if (page != null) DiagnosticHub.record("LIVE_SAME_PAGE", trace.fields(mapOf("answer" to page.name, "points" to here?.size, "continued" to (offered != null))))
+            if (remembered != null && offered == null) follower.clear()
             // What passed the camera while the last page was being read goes with this picture.
             val passed = if (settings.mode == AnalysisMode.TEXT_READING && offered != null) follower.take(
                 if (uplink.level(SystemClock.elapsedRealtime()) == UplinkMeter.Level.GOOD) PageFollower.MAX_SENT else 1) else emptyList()
             val instruction = if (settings.mode == AnalysisMode.SCENE_DESCRIPTION) {
                 sceneInstruction(settings, expectedGeneration, sceneText)
             } else CloudReading.instruction(offered, settings.describeAlongsideText, passed.size + 1, pictures.enlarged.size,
-                newest = model == LatestLive.MODEL)
+                newest = model == LatestLive.MODEL, other = remembered != null && offered == null)
             val submittedAt = SystemClock.elapsedRealtimeNanos()
             val bound = capture.copy(submittedAtNanos = submittedAt, imageHash = encoded.imageHash)
 
@@ -586,7 +597,10 @@ class GeminiLiveTransport(
                 serverTurnOpen = true
                 saidAgain = null
                 askingAboutNothing = spots != null && spots.isEmpty()
-                if (readingMode && onLatest()) follower.begin(pageSample(bitmap), SystemClock.elapsedRealtime())
+                if (readingMode && onLatest()) {
+                    follower.begin(pageSample(bitmap), SystemClock.elapsedRealtime())
+                    here?.let(samePage::begin)
+                }
                 passed.forEachIndexed { index, jpeg ->
                     DiagnosticHub.sentImage(jpeg, settings.mode.name, mapOf("turnId" to bound.turnId, "model" to model,
                         "earlierPageImage" to index + 1, "of" to passed.size))
@@ -668,6 +682,9 @@ class GeminiLiveTransport(
 
     private class Pictures(val view: LiveFrameEncoder.EncodedFrame, val enlarged: List<LiveFrameEncoder.EncodedFrame> = emptyList())
 
+    private fun pointsOf(bitmap: Bitmap) = com.abdullah.visionbridge.capture.vision.SamePage.points(
+        BitmapFrames.aspectPlane(bitmap, com.abdullah.visionbridge.capture.vision.SamePage.WIDTH))
+
     private fun pageSample(bitmap: Bitmap): FloatArray = BitmapFrames.aspectPlane(bitmap, 48).luma
 
     /**
@@ -680,6 +697,7 @@ class GeminiLiveTransport(
         if (!follower.due(now)) return
         synchronized(messageLock) { if (reading?.opening != CloudReading.Opening.READING || !responseInFlight) return }
         if (follower.offer(pageSample(bitmap), now) { encoder.encode(bitmap, 1_800, 85).bytes }) {
+            samePage.moved(pointsOf(bitmap))
             DiagnosticHub.record("LIVE_PAGE_FOLLOWED", activeTurn?.fields().orEmpty())
         }
     }

@@ -178,7 +178,7 @@ internal object CloudReading {
      * the last [enlarged] images are parts of the current view, sent larger.
      */
     fun instruction(continuation: Continuation?, describe: Boolean, pages: Int = 1, enlarged: Int = 0,
-                    newest: Boolean = false): String {
+                    newest: Boolean = false, other: Boolean = false): String {
         val closer = when (enlarged) {
             0 -> ""
             1 -> " The last image is the printed part of the current view, enlarged: read from it. The image before it is the " +
@@ -195,6 +195,7 @@ internal object CloudReading {
                     "each line once: lines that two images share are not repeated, and nothing already heard is. " +
                     "If those words are in none of the images, read only the last image from its beginning. " +
                     "If nothing follows them, say only «نفس النص». Never continue from memory."
+            other -> "This is a new image of something else; the reading before it is over. Say nothing of it. Read the text in this image from the beginning."
             continuation == null -> "Read the text in this image from the beginning."
             continuation.finished ->
                 "The previous image's text was read to its end and the user heard all of it; it " +

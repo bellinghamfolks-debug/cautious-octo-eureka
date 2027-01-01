@@ -118,6 +118,15 @@ class LiveVoiceSessionTest {
         wire.ready(); setup.join(); wire
     }
 
+    /** A page of made-up strokes, with enough in it to be known again. */
+    private fun printed(seed: Long): Bitmap = Bitmap.createBitmap(960, 520, Bitmap.Config.ARGB_8888).apply {
+        eraseColor(0xffe8e4d8.toInt())
+        val random = java.util.SplittableRandom(seed * 7_919); val canvas = android.graphics.Canvas(this)
+        val paint = android.graphics.Paint().apply { color = 0xff202020.toInt() }
+        repeat(220) { val x = random.nextInt(900) + 20f; val y = random.nextInt(460) + 20f
+            canvas.drawRect(x, y, x + 6 + random.nextInt(34), y + 5 + random.nextInt(24), paint) }
+    }
+
     private var id = 0
     private suspend fun Session.submit(frame: Bitmap, settings: AppSettings) {
         val seq = (++id).toString()
@@ -198,7 +207,7 @@ class LiveVoiceSessionTest {
         val audio = Output()
         val s = session(audio)
         val settings = AppSettings(mode = AnalysisMode.TEXT_READING, describeAlongsideText = false)
-        val frame = Bitmap.createBitmap(320, 260, Bitmap.Config.ARGB_8888)
+        val frame = printed(1)
         try {
             val wire = s.connect(settings)
             s.submit(frame, settings)
@@ -361,6 +370,23 @@ class LiveVoiceSessionTest {
             s.retire(interrupt = true); s.submit(frame, settings)
             assertTrue(wire.lastInstruction().contains("THAMEEN CARVED OUD\""))
         } finally { s.live.stop(); frame.recycle() }
+    }
+
+    /** In the trial the old page was read on over a telephone's lock screen. */
+    @Test fun somethingElseInFrontOfTheCameraIsReadFromItsStart() = runBlocking {
+        val audio = Output()
+        val s = session(audio)
+        val settings = AppSettings(mode = AnalysisMode.TEXT_READING, describeAlongsideText = false)
+        val page = printed(1); val other = printed(2)
+        try {
+            val wire = s.connect(settings)
+            s.submit(page, settings)
+            wire.message(words("المادة الكيميائية لها تركيب محدد")); wire.message(sound(4_000))
+            s.retire(interrupt = true)
+            s.submit(other, settings)
+            assertTrue(wire.lastInstruction().contains("something else"))
+            assertFalse(wire.lastInstruction().contains("المادة الكيميائية"))
+        } finally { s.live.stop(); page.recycle(); other.recycle() }
     }
 
     @Test fun nothingNewInASceneIsNotSaid() = runBlocking {
