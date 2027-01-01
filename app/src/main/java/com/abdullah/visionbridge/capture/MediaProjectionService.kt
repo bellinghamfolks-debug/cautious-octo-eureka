@@ -985,9 +985,9 @@ class MediaProjectionService : Service() {
             )
             val submittedGeneration = container.runtime.turnGate.generation()
             serviceScope.launch {
-                val clearer = if (scene) null else clearView.of(view, captured)
                 try {
-                    val sent = container.liveTransport.submitFrame(clearer ?: view, trace, settings, ticket, submittedGeneration)
+                    val sent = container.liveTransport.submitFrame(view, trace, settings, ticket, submittedGeneration,
+                        clearer = if (scene) null else { waitMs -> clearView.soon(view, waitMs) })
                     if (!sent && !companionCapture && mediaProjection != null &&
                         submittedGeneration == container.runtime.turnGate.generation()) {
                         container.runtime.liveStatus(streaming = false, exactText = false)
@@ -997,7 +997,7 @@ class MediaProjectionService : Service() {
                     throw cancelled
                 } catch (error: Exception) {
                     DiagnosticHub.failure("LIVE_SUBMISSION", error, trace.fields())
-                } finally { view.recycle(); clearer?.recycle() }
+                } finally { view.recycle() }
             }
             return
         }

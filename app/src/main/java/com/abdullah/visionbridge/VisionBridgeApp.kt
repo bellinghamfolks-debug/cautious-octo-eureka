@@ -33,6 +33,13 @@ class VisionBridgeApp : Application() {
 
         scope.launch { container.followNoticeVoice() }
 
+        // Once after an installation the reader times this phone's processors, for a quarter of a minute or
+        // more. Done now, so that the first reading does not go without it.
+        scope.launch {
+            kotlinx.coroutines.delay(5_000)
+            container.localOcrEngine.prepareOnce()
+        }
+
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
             DiagnosticHub.recordFatalBlocking(error)

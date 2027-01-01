@@ -95,6 +95,12 @@ class PaddleOcrEngine(
 
     val isPackaged: Boolean get() = BundledOcrModels.allPresent(context)
 
+    /** Loads the reader now if it has never been loaded on this phone with this version of its choices. */
+    suspend fun prepareOnce() {
+        val known = context.getSharedPreferences(RUNTIME_PREFERENCES, Context.MODE_PRIVATE).getString(RUNTIME_PROFILE_KEY, null)
+        if (known == null && sessions == null) ensureLoaded()
+    }
+
     suspend fun ensureLoaded(): Result<Unit> = lifecycleMutex.withLock {
         if (sessions != null) return@withLock Result.success(Unit)
         if (!BundledOcrModels.allPresent(context)) {

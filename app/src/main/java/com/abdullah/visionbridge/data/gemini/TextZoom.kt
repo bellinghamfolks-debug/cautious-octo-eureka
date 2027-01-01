@@ -81,6 +81,14 @@ internal object TextZoom {
         }
     }
 
+    /** Print so small that single frames begin to lose its letters: most lines under [SMALL_LINE] of the view's width. */
+    fun smallPrint(boxes: List<TextBox>, width: Int): Boolean {
+        if (boxes.isEmpty() || width <= 0) return false
+        val heights = boxes.map { minOf(it.height, it.width) }.sorted()
+        return heights[heights.size / 2] < width * SMALL_LINE
+    }
+    private const val SMALL_LINE = .0135
+
     /** How much print there is, to tell a label that came into view from the specks seen before it. */
     fun printed(boxes: List<TextBox>): Long = boxes.sumOf { it.width.toLong() * it.height }
 }

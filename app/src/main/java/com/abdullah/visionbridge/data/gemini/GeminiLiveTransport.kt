@@ -404,6 +404,8 @@ class GeminiLiveTransport(
         settings: AppSettings,
         ticket: Long,
         expectedGeneration: Long = gate.generation(),
+        /** The clearer picture of this view if it is ready, or becomes ready within the milliseconds given. */
+        clearer: (suspend (Long) -> Bitmap?)? = null,
     ): Boolean = submitMutex.withLock {
         if (!supports(settings)) return@withLock false
         // Checked again after every wait: a frame that queued behind the handshake or behind the
@@ -434,7 +436,12 @@ class GeminiLiveTransport(
                 }
             }
             val connection = async(Dispatchers.IO) { ensureConnected(apiKey, settings.mode) }
-            val encodedTask = async(Dispatchers.Default) { encodeForUplink(bitmap, settings, spots.orEmpty()) }
+            // Ordinary print goes at once. Only for very small print is a moment spent on a clearer picture.
+            val clear = if (spots.isNullOrEmpty()) null
+                else clearer?.invoke(if (TextZoom.smallPrint(spots, bitmap.width)) CLEAR_WAIT_MS else 0L)
+            val encodedTask = async(Dispatchers.Default) {
+                try { encodeForUplink(clear ?: bitmap, settings, spots.orEmpty()) } finally { clear?.recycle() }
+            }
             val sceneText = if (settings.mode == AnalysisMode.SCENE_DESCRIPTION) sceneTextFor(bitmap, expectedGeneration) else null
             val connected = connection.await()
             val pictures = encodedTask.await()
@@ -2361,6 +2368,7 @@ class GeminiLiveTransport(
         /** How often the phone looks for print, and how long it may take over it. */
         private const val LOOK_INTERVAL_MS = 450L
         private const val LOOK_BUDGET_MS = 600L
+        private const val CLEAR_WAIT_MS = 450L
 
         /** An upload that has not moved for this long is given up. */
         private const val UPLOAD_STALLED_MS = 3_000L

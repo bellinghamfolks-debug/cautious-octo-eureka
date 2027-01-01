@@ -76,6 +76,16 @@ internal class ClearView {
         Bitmap.createBitmap(out, width, height, Bitmap.Config.ARGB_8888)
     }
 
+    /** The same, given up to [waitMs] for the frames that are still coming in. */
+    suspend fun soon(now: Bitmap, waitMs: Long): Bitmap? {
+        val until = SystemClock.elapsedRealtime() + waitMs
+        while (true) {
+            of(now, SystemClock.elapsedRealtime())?.let { return it }
+            if (tooSlow || SystemClock.elapsedRealtime() >= until) return null
+            kotlinx.coroutines.delay(40)
+        }
+    }
+
     fun reset() = synchronized(this) { stack.reset(); joinedAt = 0L }
 
     fun close() { worker.shutdownNow() }

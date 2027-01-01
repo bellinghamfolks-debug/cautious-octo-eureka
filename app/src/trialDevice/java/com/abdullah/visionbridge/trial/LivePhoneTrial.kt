@@ -127,10 +127,10 @@ class LivePhoneTrial {
                     if (ticket == null) { live.followPage(view, settings); view.recycle() } else {
                         val generation = runtime.turnGate.generation(); val id = "P$number-$frame"
                         scope.launch {
-                            val better = clear.of(view, at); if (better != null) used++
-                            runCatching { live.submitFrame(better ?: view, DiagnosticTrace(id, id, System.currentTimeMillis(), SystemClock.elapsedRealtimeNanos()), settings, ticket, generation) }
+                            runCatching { live.submitFrame(view, DiagnosticTrace(id, id, System.currentTimeMillis(), SystemClock.elapsedRealtimeNanos()), settings, ticket, generation,
+                                clearer = { wait -> clear.soon(view, wait).also { note("clearer wait=$wait given=${it != null} after ${SystemClock.elapsedRealtime() - at} ms"); if (it != null) used++ } }) }
                                 .onFailure { note("error $it") }
-                            view.recycle(); better?.recycle()
+                            view.recycle()
                         }
                     }
                     val text = runtime.state.value.lastResult?.text.orEmpty().replace('\n', ' ')
