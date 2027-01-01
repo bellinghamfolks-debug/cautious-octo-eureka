@@ -119,7 +119,7 @@ class LivePcmAudioPlayer : LiveAudioOutput {
                                 }
                                 writtenFrames += it / 2
                                 DiagnosticHub.heard("heard-live", packet.bytes, offset, it, packet.sampleRateHz)
-                                gaps.wrote(packet.epoch, it / 2, packet.sampleRateHz, appliedSpeed, SystemClock.elapsedRealtime())
+                                gaps.wrote(packet.epoch, it / 2, packet.sampleRateHz, appliedSpeed ?: 1f, SystemClock.elapsedRealtime())
                             }
                         }
                 } catch (_: RuntimeException) { AudioTrack.ERROR_INVALID_OPERATION }
