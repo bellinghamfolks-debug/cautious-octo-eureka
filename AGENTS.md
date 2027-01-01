@@ -116,6 +116,11 @@ assert on-device behaviour from unit tests alone.
 - `capture/vision/FrameStack.kt` and `capture/ClearView.kt`: a clearer picture from the last moment of video, averaged in
   the background and never waited for. It may only average what the camera sent. No model that draws missing letters:
   a made-up digit on a medicine looks as real as a true one.
+- `capture/vision/SamePage.kt`: the phone decides whether a view is still the page being read. Never ask the model:
+  it read the old text on over something else. `NumberCheck.unconfirmed` has long numbers of very small print called
+  uncertain when the phone did not read them too; the model fills in digits of a blur and says them like any other.
+- The reader never tries the GPU: ONNX Runtime's WebGPU crashed in the Vulkan driver of two phones of three in Test Lab.
+  `app/src/trialDevice` is the trial on real phones (`-PfieldTrial`, Firebase Test Lab); run it before a release.
 - App notices are spoken in the chosen Gemini voice from kept clips (`NoticeVoice`, `SpokenNotices`); the phone's voice only
   until a clip exists, and never for content. The companion's microphone sends speech only (`VoiceGate`), and a question
   is kept until it is answered (`SpokenQuestion`).

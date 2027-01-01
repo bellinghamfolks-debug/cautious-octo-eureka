@@ -361,6 +361,7 @@ class GeminiLiveTransport(
         val now = SystemClock.elapsedRealtime()
         synchronized(stateLock) {
             val currentGeneration = gate.generation()
+            if (onLatest() && onItsWay?.let { it.generation == currentGeneration && now - it.since < ON_ITS_WAY_MS } == true) return null
             val sameGeneration = activeTurn?.visualGeneration == currentGeneration
             val lastSent = lastSentAtElapsedMs.takeIf { it > 0L }
 
@@ -410,6 +411,28 @@ class GeminiLiveTransport(
         expectedGeneration: Long = gate.generation(),
         /** The clearer picture of this view if it is ready, or becomes ready within the milliseconds given. */
         clearer: (suspend (Long) -> Bitmap?)? = null,
+    ): Boolean {
+        val mine = OnItsWay(expectedGeneration, SystemClock.elapsedRealtime())
+        onItsWay = mine
+        return try { submit(bitmap, trace, settings, ticket, expectedGeneration, clearer) }
+            finally { if (onItsWay === mine) onItsWay = null }
+    }
+
+    /**
+     * A picture of this view being looked at, encoded and sent. Until it is out no other of the same view
+     * is taken: a newer one puts the older aside, and on real phones, where all that takes longer than the
+     * pause between two looks, each was put aside by the next and nothing was sent for seconds.
+     */
+    private class OnItsWay(val generation: Long, val since: Long)
+    @Volatile private var onItsWay: OnItsWay? = null
+
+    private suspend fun submit(
+        bitmap: Bitmap,
+        trace: DiagnosticTrace,
+        settings: AppSettings,
+        ticket: Long,
+        expectedGeneration: Long,
+        clearer: (suspend (Long) -> Bitmap?)?,
     ): Boolean = submitMutex.withLock {
         if (!supports(settings)) return@withLock false
         // Checked again after every wait: a frame that queued behind the handshake or behind the
@@ -2404,6 +2427,7 @@ class GeminiLiveTransport(
         private const val LOOK_INTERVAL_MS = 450L
         private const val LOOK_BUDGET_MS = 600L
         private const val CLEAR_WAIT_MS = 450L
+        private const val ON_ITS_WAY_MS = 2_000L
         private const val STALLED_ANSWER_MS = 6_000L
 
         /** An upload that has not moved for this long is given up. */
