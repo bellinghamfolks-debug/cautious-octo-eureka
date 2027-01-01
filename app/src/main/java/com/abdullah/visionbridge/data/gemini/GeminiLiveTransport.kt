@@ -227,6 +227,7 @@ class GeminiLiveTransport(
         var quoted: String? = null
         /** The phone's detector found print in this view. */
         var printSeen = false
+        var smallPrint = false
     }
 
     private var reading: CloudTurn? = null
@@ -560,6 +561,7 @@ class GeminiLiveTransport(
                     reading = if (readingMode) CloudTurn(bound).also {
                         it.quoted = offered?.heardTail
                         it.printSeen = spots?.isNotEmpty() == true
+                        it.smallPrint = spots != null && TextZoom.smallPrint(spots, bitmap.width)
                     } else null
                     sceneHeld = if (!readingMode && SceneInstruction.asksOnlyForNews(instruction)) mutableListOf() else null
                     sceneUnchanged = false
@@ -1937,7 +1939,8 @@ class GeminiLiveTransport(
         DiagnosticHub.record("LIVE_NUMBER_CHECK", cloud.turn.fields() + mapOf(
             "cloudNumbers" to reported.sumOf { NumberCheck.numbers(it).size },
             "deviceLines" to cloud.device.size, "contradictions" to found.size))
-        val warning = NumberCheck.warning(found) ?: return
+        val unsure = cloud.smallPrint && onLatest() && NumberCheck.unconfirmed(reported, cloud.device).isNotEmpty()
+        val warning = NumberCheck.warning(found) ?: if (unsure) SpokenNotices.SMALL_NUMBERS else return
         if (!speechEnabled || gate.generation() != cloud.turn.visualGeneration) return
         speakNotice(warning)
     }

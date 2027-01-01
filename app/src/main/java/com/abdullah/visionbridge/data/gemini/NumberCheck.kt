@@ -70,6 +70,20 @@ internal object NumberCheck {
         return found.values.take(MAX_WARNINGS)
     }
 
+    /**
+     * Long numbers of very small print that the phone did not read as well: a telephone, a licence, a
+     * batch. Where the letters are a blur the model fills such a number in and says it like any other; on
+     * one blurred bottle it gave a telephone number that is not printed there.
+     */
+    fun unconfirmed(cloudLines: List<String>, device: List<TextGroundingGate.OpticalLine>): List<String> {
+        val seen = device.flatMap { numbers(it.text) }.map(::digits).filter { it.length >= LONG_NUMBER }
+        val joined = device.joinToString(" ") { digits(normalize(it.text)) }
+        return cloudLines.flatMap(::numbers).distinct().filter { said ->
+            digits(said).length >= LONG_NUMBER && digits(said) !in seen && !joined.contains(digits(said)) }
+    }
+
+    private const val LONG_NUMBER = 5
+
     /** The punctuation of a number, with every digit run collapsed: "12.50" → "#.#". */
     private fun shape(token: String): String = token.replace(Regex("[0-9]+"), "#")
 

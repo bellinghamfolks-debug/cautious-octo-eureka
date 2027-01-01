@@ -143,6 +143,14 @@ class FieldNinetyEightTest {
         assertFalse(CloudReading.repeatsWhatWasHeard("THAMEEN CARVED OUD انتهى النص", "THAMEEN CARVED OUD"))
     }
 
+    @Test fun aLongNumberOfSmallPrintThatThePhoneDidNotReadIsCalledUncertain() {
+        fun line(text: String) = com.abdullah.visionbridge.data.vision.TextGroundingGate.OpticalLine(text, .8f, 14)
+        val said = listOf("رقم الهاتف 0097148813657", "EXP 02/2029", "15 ml")
+        assertEquals(listOf("0097148813657"), NumberCheck.unconfirmed(said, listOf(line("02/2029"))))
+        assertTrue(NumberCheck.unconfirmed(listOf("هاتف 97022963621+"), listOf(line("رقم الهاتف 97022963621"))).isEmpty())
+        assertTrue("split by the phone into parts", NumberCheck.unconfirmed(listOf("6281047930562"), listOf(line("6281047 930562"))).isEmpty())
+    }
+
     @Test fun anUnchangedSceneIsNotSaidAgain() {
         assertEquals(true, SceneInstruction.unchanged("نفس المشهد.", false))
         assertEquals(true, SceneInstruction.unchanged("لا يوجد أي تغيير.", true))

@@ -6,6 +6,7 @@ import com.abdullah.visionbridge.data.gemini.LatestModelHealth
 internal object SpokenNotices {
     const val NO_TEXT = "لا يوجد نص."
     const val COME_CLOSER = "النص صغير، قرّب قليلًا."
+    const val SMALL_NUMBERS = "الأرقام الدقيقة هنا غير مؤكدة. قرّب أكثر للتأكد منها."
     const val IMAGE_UNAVAILABLE = "الصورة غير متاحة"
     const val WEAK_NETWORK = "الإنترنت ضعيف الآن، وما زلت أحاول."
     const val COMPANION_WAITING = "الرفيق ينتظر تحديث الصورة. افتح معاينة الكاميرا أو مشاركة المشهد في التطبيق الذي شاركته."
@@ -16,7 +17,7 @@ internal object SpokenNotices {
 
     /** Most needed first: they are fetched in this order. */
     val ALL: List<String> = ModeControl.Mode.entries.map { it.announcement } + listOf(
-        NO_TEXT, COME_CLOSER, WEAK_NETWORK, COMPANION_LOST, COMPANION_WAITING, IMAGE_UNAVAILABLE,
+        NO_TEXT, COME_CLOSER, SMALL_NUMBERS, WEAK_NETWORK, COMPANION_LOST, COMPANION_WAITING, IMAGE_UNAVAILABLE,
         MICROPHONE_CLOSED, MICROPHONE_OPEN, ModeControl.NOT_SHARING,
         LatestModelHealth.MODEL_NOTICE, LatestModelHealth.QUOTA_NOTICE, LatestModelHealth.KEY_NOTICE,
         SILENCED,
