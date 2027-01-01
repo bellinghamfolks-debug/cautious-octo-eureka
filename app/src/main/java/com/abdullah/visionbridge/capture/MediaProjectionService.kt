@@ -1509,6 +1509,9 @@ class MediaProjectionService : Service() {
             if (region == null) {
                 val now = SystemClock.elapsedRealtime()
                 val missing = glassesMissingSince ?: now.also { glassesMissingSince = it }
+                // A frame refused for showing no camera picture used to leave no trace at all: the
+                // build-93 bundle held 145 acquired frames, one decision and no reason.
+                if (!privateSession) reportCaptureGap("no_camera_picture_on_screen")
                 if (!privateSession && !glassesViewRetired && now - missing >= 450L) {
                     glassesViewRetired = true
                     container.coordinator.onVisualTargetChanged(true)
@@ -1556,6 +1559,9 @@ class MediaProjectionService : Service() {
         "legacyCloudFallbackAllowed" to false,
         "captureFailureEvidence" to settings.captureFailureEvidence,
         "speechRate" to settings.speechRate,
+        "liveVoice" to settings.liveVoice,
+        "versionCode" to com.abdullah.visionbridge.BuildConfig.VERSION_CODE,
+        "comprehensiveDiagnostics" to com.abdullah.visionbridge.data.diagnostics.DiagnosticProfile.comprehensive,
     )
 
     private fun startAsForeground() {

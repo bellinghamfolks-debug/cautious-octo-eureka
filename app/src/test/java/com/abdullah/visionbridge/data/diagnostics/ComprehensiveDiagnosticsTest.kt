@@ -78,4 +78,36 @@ class ComprehensiveDiagnosticsTest {
         DiagnosticProfile.comprehensive = true
         assertFalse(store().appendAudio("../escape", ByteArray(100), 24_000, 0, 0, emptyMap()))
     }
+
+    @Test fun soundBeingWrittenWhenTheProcessDiedIsRecovered() {
+        DiagnosticProfile.comprehensive = true
+        val dying = store()
+        assertTrue(dying.appendAudio("description-voice", ByteArray(24_000), 24_000, 1_000, 10_000, emptyMap()))
+        // No close: the process is gone. The next start finds the half-written file.
+        store()
+        val file = File(root, "evidence/s1/audio-description-voice-0001.wav")
+        assertEquals(44 + 24_000L, file.length())
+        assertEquals(24_000, ByteBuffer.wrap(file.readBytes(), 0, 44).order(ByteOrder.LITTLE_ENDIAN).getInt(40))
+        val entry = JSONObject(File(root, "evidence/s1/audio.jsonl").readLines().single())
+        assertTrue(entry.getBoolean("recoveredAfterProcessDeath"))
+        assertEquals("description-voice", entry.getString("channel"))
+        assertEquals(500L, entry.getLong("durationMs"))
+    }
+
+    @Test fun theLedgerAccountsForEveryMessageAndKeepsBoundaries() {
+        val entries = mutableListOf<Map<String, Any?>>()
+        val ledger = WireLedger { entries += it }
+        ledger.add(0, "t1", "dropped_as_superseded", 960, "أمامك ", emptyList())
+        ledger.add(40, "t1", "dropped_as_superseded", 960, "طاولة", emptyList())
+        ledger.add(80, "t1", "accepted", 960, " سلك أسود", emptyList())
+        ledger.add(90, "t1", "accepted", 0, "", listOf("turnComplete"))
+        ledger.add(5_000, "t2", "accepted", 960, "x", emptyList())
+        ledger.add(5_600, "t2", "accepted", 960, "y", emptyList())
+        ledger.flush(); ledger.flush()
+        assertEquals(listOf("dropped_as_superseded", "accepted", "accepted", "accepted"), entries.map { it["disposition"] })
+        assertEquals("أمامك طاولة", entries[0]["text"])
+        assertEquals(1_920L, entries[0]["audioBytes"])
+        assertEquals("turnComplete", entries[1]["flags"])
+        assertEquals(6, entries.sumOf { it["messages"] as Int })
+    }
 }

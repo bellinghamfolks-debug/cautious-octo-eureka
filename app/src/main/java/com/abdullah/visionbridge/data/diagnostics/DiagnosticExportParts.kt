@@ -76,11 +76,12 @@ object DiagnosticExportParts {
         val name = path.substringAfterLast('/')
         return when {
             name.startsWith("sent-") -> 0
-            name.startsWith("reading-") || (name.startsWith("audio-") && "-voice-" in name) -> 1
-            name.startsWith("inputs-") -> 2
-            name.startsWith("timeline-") -> 3
-            name.startsWith("audio-") -> 4
-            else -> 5
+            name.startsWith("audio-heard-") || name.startsWith("reading-") -> 1
+            name.startsWith("audio-") && "-voice-" in name -> 2
+            name.startsWith("inputs-") -> 3
+            name.startsWith("timeline-") -> 4
+            name.startsWith("audio-") -> 5
+            else -> 6
         }
     }
 

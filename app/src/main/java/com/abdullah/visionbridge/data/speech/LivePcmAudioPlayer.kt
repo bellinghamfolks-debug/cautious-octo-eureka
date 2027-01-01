@@ -118,6 +118,7 @@ class LivePcmAudioPlayer : LiveAudioOutput {
                                     }
                                 }
                                 writtenFrames += it / 2
+                                DiagnosticHub.heard("heard-live", packet.bytes, offset, it, packet.sampleRateHz)
                             }
                         }
                 } catch (_: RuntimeException) { AudioTrack.ERROR_INVALID_OPERATION }
@@ -295,7 +296,9 @@ class LivePcmAudioPlayer : LiveAudioOutput {
      */
     override fun interrupt(reason: String) {
         val started = SystemClock.elapsedRealtimeNanos()
+        var discardedMs = 0L
         val track = synchronized(trackLock) {
+            discardedMs = queuedMs
             epoch.incrementAndGet()
             firstPlayedEpoch.set(Long.MIN_VALUE)
             queuedMs = 0
@@ -314,6 +317,7 @@ class LivePcmAudioPlayer : LiveAudioOutput {
                 runCatching { track.flush() }
             }
             DiagnosticHub.record("LIVE_AUDIO_FLUSHED", mapOf("reason" to reason, "durationMs" to lockedMs,
+                "discardedQueuedMs" to discardedMs,
                 "trackFlushMs" to (SystemClock.elapsedRealtimeNanos() - flushStarted) / 1_000_000.0))
         }
     }

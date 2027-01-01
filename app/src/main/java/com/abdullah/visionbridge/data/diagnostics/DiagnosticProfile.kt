@@ -28,7 +28,7 @@ object DiagnosticProfile {
      * longer window (about 2.5 MB a minute), so the room in [evidenceByteCap] goes to the exact
      * sent images and the audio rather than to a sharper screen recording.
      */
-    val videoPacingCap: Long get() = if (comprehensive) 110_000_000L else 24_000_000L
+    val videoPacingCap: Long get() = if (comprehensive) 70_000_000L else 24_000_000L
     val audioByteCap: Long get() = if (comprehensive) 260_000_000L else 4_000_000L
     val maxFrames: Int get() = if (comprehensive) 30_000 else 8_000
 

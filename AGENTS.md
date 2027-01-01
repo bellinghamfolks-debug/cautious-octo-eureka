@@ -102,7 +102,13 @@ assert on-device behaviour from unit tests alone.
   test — 40 minutes, every sent JPEG byte for byte (`sent.jsonl`), every model voice in every mode as
   one WAV per utterance (`audio.jsonl`), transcripts and companion tool calls as text, the companion's
   screen; its microphone only with its own switch. Off, nothing of this is kept and the bundle stays
-  within 30 MB.
+  within 30 MB. Sound is recorded as it arrives, before any decision to drop it (`reading-voice`,
+  `description-voice`, `companion-voice`), and again as written to the speaker (`heard-*`);
+  `WireLedger` (`LIVE_WIRE`, `COMPANION_WIRE`) gives every model message its disposition. Any new
+  early return in `routeServerContent` must name one. Events are stamped when they happen, not when
+  written. Also kept: `DeviceVitals` in heartbeats, earlier process exits, the app's own logcat.
+  `ComprehensiveBundleTest` exports a real bundle on a device and opens it; extend it with any new kind
+  of evidence. Sound becomes AAC at export.
   `DiagnosticExportParts` splits a bundle over 28 MB into numbered parts that each open alone (part 1
   holds every text file), or makes one compact file under 28 MB: text, sent images, Gemini's voice,
   screen video, microphone last. Uploads to the assistant are capped at about 30 MB.

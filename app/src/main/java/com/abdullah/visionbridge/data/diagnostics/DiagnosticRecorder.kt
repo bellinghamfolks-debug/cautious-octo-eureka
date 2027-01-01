@@ -60,6 +60,7 @@ class DiagnosticRecorder(context: Context) {
     private val sessions = File(root, "sessions").apply { mkdirs() }
     /** Frames kept for named failures, when the user has asked for them. Empty unless switched on. */
     val evidenceStore = EvidenceStore(File(root, "evidence"))
+    internal val ownLogcat = OwnLogcat(File(root, "logcat"))
 
     private val mutex = Mutex()
     private val processId = UUID.randomUUID().toString()
@@ -166,6 +167,7 @@ class DiagnosticRecorder(context: Context) {
     /** Called through the diagnostic actor after its evidence barrier. */
     suspend fun clearHistory() = withContext(Dispatchers.IO) {
         mutex.withLock {
+            ownLogcat.clear()
             closeWriterLocked()
             sessionId = null
             sessionDir = null
@@ -207,18 +209,25 @@ class DiagnosticRecorder(context: Context) {
             // A growing segment is not playable until it is finished; the bundle gets finished ones.
             evidenceStore.finishOpenSegments()
             evidenceStore.closeAudioStreams()
+            val audioStarted = SystemClock.elapsedRealtime()
+            val compacted = evidenceStore.compactAudio()
+            appendLocked("EXPORT_AUDIO_COMPACTED", mapOf("files" to compacted,
+                "elapsedMs" to SystemClock.elapsedRealtime() - audioStarted))
             val selection=EvidenceExportSelection.select(
                 evidenceStore.files().map { EvidenceExportSelection.Item(
                     it.relativeTo(evidenceStore.directory).invariantSeparatorsPath,it.length(),it.lastModified()) },
                 EvidenceVideoPlan.EVIDENCE_BYTE_CAP)
             val evidencePaths=selection.included.map { it.path }.filter(EvidenceExportSelection::isMedia)
-            val playbackPaths = evidencePaths.filter { it.endsWith(".wav") }
+            val soundPaths = evidencePaths.filter { it.endsWith(".wav") || it.endsWith(".m4a") }
+            val playbackPaths = soundPaths.filter { it.substringAfterLast('/').startsWith("reading-") }
+            val microphoneIncluded = soundPaths.any { DiagnosticHub.MICROPHONE_CHANNEL in it }
+            val companionIncluded = evidencePaths.any { "companion" in it.substringAfterLast('/') }
             val evidenceReferences=mutableListOf<String>()
             sessionFiles().forEach { session -> forEachEvent(session) { e ->
                 if(e.optString("type")=="EVIDENCE_FRAME_CAPTURED") evidenceReferences+=e.optString("file")
             } }
             val absent=evidenceStore.absentReferences()
-            val evidenceAudit=EvidenceArchiveAudit.check(evidencePaths - playbackPaths.toSet(),evidenceReferences,
+            val evidenceAudit=EvidenceArchiveAudit.check(evidencePaths - soundPaths.toSet(),evidenceReferences,
                 accountedFor=absent.keys+selection.omitted.map { it.path })
             val summary = buildSummaryLocked()
             val findings = buildAutomaticFindingsLocked()
@@ -246,6 +255,11 @@ class DiagnosticRecorder(context: Context) {
                         zip.closeEntry()
                     }
                 }
+                ownLogcat.files().forEach { log ->
+                    zip.putNextEntry(ZipEntry("logcat/${log.name}"))
+                    log.inputStream().use { it.copyTo(zip) }
+                    zip.closeEntry()
+                }
                 // Evidence, when the user switched capture on. Video and JPEG are already
                 // compressed; deflating them again costs time and saves nothing.
                 selection.included.forEach { item ->
@@ -271,9 +285,14 @@ class DiagnosticRecorder(context: Context) {
                 val playbackNote = if (playbackPaths.isEmpty()) "" else
                     "\n\nصوت القراءة: توجد ${playbackPaths.size} عينة WAV في evidence/. اربطها بحدث " +
                         "READING_PLAYBACK_EVIDENCE_SAVED. الملف ينتهي عند آخر عينة أكدها مؤشر تشغيل أندرويد. " +
-                        "لا يتضمن صوت الميكروفون أو الرفيق، ولا يقيس علو الصوت عند الأذن."
+                        "لا يقيس علو الصوت عند الأذن."
+                val comprehensiveNote = if (soundPaths.size == playbackPaths.size) "" else
+                    "\n\nتشخيص شامل: توجد ${soundPaths.size - playbackPaths.size} ملفات صوت مفهرسة في audio.jsonl. " +
+                        "القنوات المنتهية بـ voice هي كل ما وصل من النموذج حتى لو لم يُشغَّل، وقنوات heard هي ما كُتب فعلًا إلى السماعة. " +
+                        "مصير كل رسالة في LIVE_WIRE وCOMPANION_WIRE. " +
+                        if (microphoneIncluded) "يتضمن تسجيل الميكروفون: صوت المستخدم ومن حوله." else "لا يتضمن صوت الميكروفون."
                 writeZipText(zip, "README_AR.txt",
-                    readmeFor(evidenceStore.frameCount(), evidenceStore.manifest()["evidenceFormat"] as? String) + playbackNote)
+                    readmeFor(evidenceStore.frameCount(), evidenceStore.manifest()["evidenceFormat"] as? String) + playbackNote + comprehensiveNote)
                 writeZipText(
                     zip,
                     "export_manifest.json",
@@ -295,11 +314,12 @@ class DiagnosticRecorder(context: Context) {
                         put("includesReadingPlaybackAudio", playbackPaths.isNotEmpty())
                         put("readingPlaybackClipCount", playbackPaths.size)
                         put("readingPlaybackAudioSource", "app_pcm_confirmed_by_android_playback_head")
-                        put("includesMicrophoneAudio", false)
+                        put("includesMicrophoneAudio", microphoneIncluded)
+                        put("comprehensiveAudioFileCount", soundPaths.size - playbackPaths.size)
                         put("includesAutomaticFindings", true)
                         put("includesPerTraceAnalysis", true)
                         put("includesModeCoverage", true)
-                        put("companionDiagnosticsContainAudioOrTranscripts", false)
+                        put("companionDiagnosticsContainAudioOrTranscripts", companionIncluded || DiagnosticProfile.keepsText)
                         put("includesSessionVerdict", true)
                         // The truth about images, whichever way it falls. A bundle that carries
                         // screen frames must never look like one that does not.
@@ -319,7 +339,9 @@ class DiagnosticRecorder(context: Context) {
                                 "Contains recognized text, model output, app settings, timing data and opt-in screen evidence frames, stored as compressed video. Excludes API keys and authorization headers."
                             } else {
                                 "Contains recognized text, model output, app settings and timing data. It contains no screen images and excludes API keys and authorization headers."
-                            }) + if (playbackPaths.isNotEmpty()) " Includes opt-in reading playback audio." else "",
+                            }) + (if (playbackPaths.isNotEmpty()) " Includes opt-in reading playback audio." else "") +
+                                (if (soundPaths.size > playbackPaths.size) " Comprehensive test: includes everything the model said, the exact images sent, and conversation text." else "") +
+                                (if (microphoneIncluded) " Includes MICROPHONE recordings of the user and people nearby." else ""),
                         )
                     }.toString(2),
                 )

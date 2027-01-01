@@ -80,7 +80,7 @@ object DiagnosticHub {
         data class ClearReadingPlayback(val completion: CompletableDeferred<Unit>) : Command
         data class AppendAudio(val channel: String, val pcm: ByteArray, val rate: Int, val epochMs: Long,
                                val elapsedMs: Long, val fields: Map<String, Any?>) : Command
-        data class SaveSentImage(val jpeg: ByteArray, val mode: String, val epochMs: Long,
+        data class SaveSentImage(val jpeg: ByteArray, val mode: String, val epochMs: Long, val elapsedNanos: Long,
                                  val fields: Map<String, Any?>) : Command
         data object CloseAudio : Command
     }
@@ -171,7 +171,7 @@ object DiagnosticHub {
                     "missedBeats" to
                         ((sinceElapsed - HEARTBEAT_INTERVAL_MS) / HEARTBEAT_INTERVAL_MS)
                             .coerceAtLeast(0L),
-                ),
+                ) + vitals?.snapshot().orEmpty(),
             )
             lastWallMs = wallMs
             lastElapsedMs = elapsedMs
@@ -208,6 +208,7 @@ object DiagnosticHub {
      * in the archive name, and [discardEvidence] deletes on demand.
      */
     fun setEvidenceCapture(requested: Boolean) {
+        screenEvidenceRequested = requested
         val store = evidence ?: return
         // The comprehensive profile keeps screen evidence on whatever the per-mode switch says.
         val enabled = requested || DiagnosticProfile.comprehensive
@@ -247,16 +248,22 @@ object DiagnosticHub {
 
     // region comprehensive diagnostics
 
+    @Volatile private var screenEvidenceRequested = false
     private val comprehensiveState = MutableStateFlow(false)
     private val microphoneState = MutableStateFlow(false)
     val comprehensive = comprehensiveState.asStateFlow()
     val comprehensiveMicrophone = microphoneState.asStateFlow()
+    @Volatile private var vitals: DeviceVitals? = null
     @Volatile private var profileStore: android.content.SharedPreferences? = null
 
     /** Restores the user's choice; called once at start-up. */
     fun restoreProfile(context: android.content.Context) {
         val prefs = context.getSharedPreferences("diagnostic_profile", android.content.Context.MODE_PRIVATE)
         profileStore = prefs
+        val source = DeviceVitals(context)
+        vitals = source
+        // Off the main thread: an ANR's trace is read from disk here.
+        scope.launch { source.previousExits().forEach { record("PREVIOUS_PROCESS_EXIT", it) } }
         applyProfile(prefs.getBoolean("comprehensive", false), prefs.getBoolean("microphone", false), persist = false)
     }
 
@@ -275,9 +282,11 @@ object DiagnosticHub {
         if (persist) profileStore?.edit()?.putBoolean("comprehensive", enabled)
             ?.putBoolean("microphone", enabled && microphone)?.apply()
         evidence?.let { store ->
-            if (enabled) { store.enabled = true; store.setPlaybackCapture(true); readingAudioEnabled.value = true }
-            else commands.trySend(Command.CloseAudio)
+            // Off again, screen capture returns to what the user's own switch says.
+            if (enabled) store.enabled = true
+            else { commands.trySend(Command.CloseAudio); setEvidenceCapture(screenEvidenceRequested) }
         }
+        recorder?.ownLogcat?.let { log -> scope.launch { if (enabled) log.start() else log.stop() } }
         record("COMPREHENSIVE_DIAGNOSTICS_SETTING", mapOf("enabled" to enabled, "microphone" to (enabled && microphone),
             "windowMs" to DiagnosticProfile.windowMs, "evidenceByteCap" to DiagnosticProfile.evidenceByteCap,
             "exportByteLimit" to DiagnosticProfile.exportByteLimit))
@@ -291,10 +300,28 @@ object DiagnosticHub {
             android.os.SystemClock.elapsedRealtime(), fields))
     }
 
+    /**
+     * One message from the model: its sound as received — before any decision to drop it — and what
+     * became of it. [audio] holds the message's PCM parts.
+     */
+    internal fun wire(ledger: WireLedger, channel: String, turnId: String?, disposition: String,
+                      audio: List<Pair<ByteArray, Int>>, text: String, flags: List<String>) {
+        if (!DiagnosticProfile.comprehensive) return
+        audio.forEach { (pcm, rate) -> audio(channel, pcm, rate, mapOf("turnId" to turnId)) }
+        ledger.add(SystemClock.elapsedRealtime(), turnId, disposition, audio.sumOf { it.first.size }, text, flags)
+    }
+
+    /** What was actually written to the speaker, a slice at a time. */
+    fun heard(channel: String, pcm: ByteArray, offset: Int, length: Int, rate: Int) {
+        if (!DiagnosticProfile.comprehensive || length <= 0) return
+        audio(channel, pcm.copyOfRange(offset, offset + length), rate)
+    }
+
     /** The exact image a mode sent to Gemini, for the comprehensive bundle. */
     fun sentImage(jpeg: ByteArray, mode: String, fields: Map<String, Any?> = emptyMap()) {
         if (!DiagnosticProfile.comprehensive) return
-        commands.trySend(Command.SaveSentImage(jpeg, mode, System.currentTimeMillis(), fields))
+        commands.trySend(Command.SaveSentImage(jpeg, mode, System.currentTimeMillis(),
+            SystemClock.elapsedRealtimeNanos(), fields))
     }
 
     /** [text] when the comprehensive profile keeps text, otherwise nothing. */
@@ -416,7 +443,7 @@ object DiagnosticHub {
                         "elapsedMs" to elapsed,
                         "framesHeld" to store.frameCount(),
                         "targetFrames" to TIMELINE_EVIDENCE_WINDOW_MS / TIMELINE_EVIDENCE_INTERVAL_MS,
-                        "coverageWindowSeconds" to 600,
+                        "coverageWindowSeconds" to TIMELINE_EVIDENCE_WINDOW_MS / 1_000,
                     ),
                 )
             }
@@ -464,11 +491,16 @@ object DiagnosticHub {
     }
 
     fun record(type: String, fields: Map<String, Any?> = emptyMap()) {
-        commands.trySend(Command.Record(type, fields))
+        // Stamped here, where it happened. The writer shares its queue with images and sound, and
+        // an event stamped when written could carry a time seconds after the fact.
+        commands.trySend(Command.Record(type, stamp() + fields))
     }
 
+    private fun stamp(): Map<String, Any?> = mapOf("epochMs" to System.currentTimeMillis(),
+        "elapsedRealtimeNanos" to SystemClock.elapsedRealtimeNanos(), "thread" to Thread.currentThread().name)
+
     fun failure(stage: String, error: Throwable, fields: Map<String, Any?> = emptyMap()) {
-        commands.trySend(Command.Failure(stage, error, fields))
+        commands.trySend(Command.Failure(stage, error, stamp() + fields))
     }
 
     /**
@@ -503,6 +535,9 @@ object DiagnosticHub {
     ) {
         val store = evidence ?: return
         if (!store.enabled) return
+        // The comprehensive profile already keeps the very bytes sent to the cloud (sent-*.jpg);
+        // a second, re-encoded copy would only make the bundle larger.
+        if (DiagnosticProfile.comprehensive && metadata["cloudLiveDirect"] == true) return
         val safeStage = stage.replace(Regex("[^A-Za-z0-9_-]"), "_").take(20)
         evidence(
             bitmap = bitmap,
@@ -679,7 +714,7 @@ object DiagnosticHub {
             is Command.SaveSentImage -> runCatching {
                 val path = target.evidenceStore.saveSentImage(command.jpeg, command.mode, command.epochMs, command.fields)
                 target.record(if (path != null) "SENT_IMAGE_SAVED" else "SENT_IMAGE_SKIPPED",
-                    command.fields + mapOf("mode" to command.mode, "bytes" to command.jpeg.size, "file" to path?.let { "evidence/$it" }))
+                    command.fields + mapOf("epochMs" to command.epochMs, "elapsedRealtimeNanos" to command.elapsedNanos,"mode" to command.mode, "bytes" to command.jpeg.size, "file" to path?.let { "evidence/$it" }))
             }
             Command.CloseAudio -> runCatching { target.evidenceStore.closeAudioStreams() }
             is Command.ClearReadingPlayback -> complete(command.completion) {
@@ -695,6 +730,7 @@ object DiagnosticHub {
                 timelineWindowStartedAtElapsedMs.set(0L)
                 lastTimelineEvidenceSecond.set(-1L)
                 timelineCompletionRecorded.set(0L)
+                target.evidenceStore.beginSessionWindow()
                 target.startSession(command.settings)
             }
             is Command.EndSession -> complete(command.completion) {

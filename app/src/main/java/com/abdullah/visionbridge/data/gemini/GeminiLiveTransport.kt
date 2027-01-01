@@ -5,6 +5,8 @@ import android.os.SystemClock
 import android.util.Base64
 import com.abdullah.visionbridge.capture.CaptureRuntime
 import com.abdullah.visionbridge.data.diagnostics.DiagnosticHub
+import com.abdullah.visionbridge.data.diagnostics.DiagnosticProfile
+import com.abdullah.visionbridge.data.diagnostics.WireLedger
 import com.abdullah.visionbridge.data.diagnostics.DiagnosticTrace
 import com.abdullah.visionbridge.data.speech.LiveAudioOutput
 import com.abdullah.visionbridge.data.speech.LivePcmAudioPlayer
@@ -1148,14 +1150,43 @@ class GeminiLiveTransport(
         }
 
         val server = root.optJSONObject("serverContent") ?: return
+        val owner = activeTurn?.turnId
+        val channel = if (activeMode == AnalysisMode.TEXT_READING) "reading-voice" else "description-voice"
+        audioDisposition = null
+        val disposition = routeServerContent(server)
+        if (DiagnosticProfile.comprehensive) tapWire(server, channel, owner, audioDisposition ?: disposition)
+    }
 
+    /** Accounts for every message from the model, including the ones that were thrown away. */
+    private fun tapWire(server: JSONObject, channel: String, turnId: String?, disposition: String) {
+        val audio = mutableListOf<Pair<ByteArray, Int>>()
+        server.optJSONObject("modelTurn")?.optJSONArray("parts")?.let { parts ->
+            for (index in 0 until parts.length()) {
+                val inline = parts.optJSONObject(index)?.optJSONObject("inlineData") ?: continue
+                val mime = inline.optString("mimeType")
+                if (!mime.startsWith("audio/pcm")) continue
+                runCatching { Base64.decode(inline.optString("data"), Base64.DEFAULT) }.getOrNull()
+                    ?.takeIf { it.size >= 32 }?.let { audio += it to sampleRateFromMime(mime) }
+            }
+        }
+        DiagnosticHub.wire(wire, channel, turnId, disposition, audio,
+            server.optJSONObject("outputTranscription")?.optString("text").orEmpty(),
+            WIRE_FLAGS.filter { server.optBoolean(it, false) })
+    }
+
+    private val wire = WireLedger { DiagnosticHub.record("LIVE_WIRE", it) }
+    /** What [handleAudio] did with the sound of the message being handled. */
+    private var audioDisposition: String? = null
+
+    /** Handles one message and says what became of it. */
+    private fun routeServerContent(server: JSONObject): String {
         if (draining != null) {
             if (server.optBoolean("turnComplete")) {
                 drainJob?.cancel()
                 draining = null
                 serverTurnOpen = false
             }
-            return
+            return "dropped_draining"
         }
         val wasInterrupted = server.optBoolean("interrupted", false)
         val turnClosed = server.optBoolean("turnComplete", false)
@@ -1163,7 +1194,7 @@ class GeminiLiveTransport(
         if (staleTurnCompletePending && turnClosed) {
             staleTurnCompletePending = false
             DiagnosticHub.record("LIVE_SUPERSEDED_TURN_CLOSED", activeTurn?.fields().orEmpty())
-            return
+            return "superseded_turn_closed"
         }
         if (staleOutputUntilElapsedMs > 0L) {
             val expired = SystemClock.elapsedRealtime() > staleOutputUntilElapsedMs
@@ -1173,10 +1204,10 @@ class GeminiLiveTransport(
                 if (wasInterrupted && !turnClosed) staleTurnCompletePending = true
                 DiagnosticHub.record("LIVE_SUPERSEDED_BOUNDARY", mapOf("seen" to boundary, "expired" to expired,
                     "interrupted" to wasInterrupted, "turnComplete" to turnClosed))
-                if (boundary) return
+                if (boundary) return "superseded_boundary"
             } else {
                 // The superseded page's last packets; the new turn's answer comes after the boundary.
-                return
+                return "dropped_as_superseded"
             }
         }
         // Output of the new turn means the old one's closing message is no longer coming.
@@ -1184,7 +1215,7 @@ class GeminiLiveTransport(
             staleTurnCompletePending = false
         }
         if (boundary) serverTurnOpen = false
-        if (!responseInFlight || !wireWaiting) return
+        if (!responseInFlight || !wireWaiting) return "dropped_no_turn_waiting"
         lastProgressAt = SystemClock.elapsedRealtime()
         if (server.optBoolean("interrupted", false) && reading != null) {
             val cloud = reading
@@ -1197,7 +1228,7 @@ class GeminiLiveTransport(
                 endReadingInput(cloud, generatedFully = false)
                 finishReading(cloud.foundText)
             }
-            return
+            return "interrupted"
         }
         if (server.optBoolean("interrupted", false)) {
             onVisualTargetChanged(true)
@@ -1207,7 +1238,7 @@ class GeminiLiveTransport(
                 activeTurn?.fields().orEmpty() + mapOf("epoch" to activeEpoch),
             )
             // Anything carried in the same message belongs to the generation that was cut off.
-            return
+            return "interrupted"
         }
 
         // The words first: whether a reply's audio is played can depend on its opening words, and
@@ -1228,6 +1259,7 @@ class GeminiLiveTransport(
                 "packets" to cloud.packets, "cues" to cloud.segments.size))
         }
         if (server.optBoolean("turnComplete", false)) completeTurn()
+        return "accepted"
     }
 
     private fun handleAudio(parts: JSONArray) {
@@ -1245,9 +1277,11 @@ class GeminiLiveTransport(
             val epoch: Long
             val first: Boolean
             synchronized(stateLock) {
+                audioDisposition = "dropped_turn_gone"
                 val current = activeTurn ?: return
                 if (!answerable(current)) return
                 if (cloud != null && (cloud.turn !== current || cloud.inputEnded)) return
+                audioDisposition = "accepted"
                 turn = current
                 epoch = activeEpoch
                 first = !firstAudioSeen
@@ -1271,9 +1305,7 @@ class GeminiLiveTransport(
                     ),
                 )
             }
-            DiagnosticHub.audio(if (cloud != null) "reading-voice" else "description-voice", bytes,
-                sampleRateFromMime(mime), mapOf("turnId" to turn.turnId, "model" to socketModel))
-            if (!speechEnabled) continue
+            if (!speechEnabled) { audioDisposition = "dropped_speech_off"; continue }
             val rate = sampleRateFromMime(mime)
             if (cloud == null) audioPlayer.enqueue(epoch, bytes, rate)
             else routeReadingAudio(turn, cloud, epoch, bytes, rate)
@@ -1282,11 +1314,15 @@ class GeminiLiveTransport(
 
     /** Holds a reply's audio until its opening words say whether it is a reading or a status. */
     private fun routeReadingAudio(turn: AnalysisTurn, cloud: CloudTurn, epoch: Long, bytes: ByteArray, rate: Int) {
-        if (cloud.suppressed || cloud.looped) return
+        if (cloud.suppressed || cloud.looped) {
+            audioDisposition = if (cloud.looped) "dropped_loop" else "dropped_status_phrase"
+            return
+        }
         if (cloud.opening == CloudReading.Opening.UNDECIDED) {
             cloud.held += bytes to rate
             cloud.heldFrames += bytes.size / 2
             settleOpening(cloud, final = cloud.heldFrames >= rate * OPENING_HOLD_MAX_MS / 1000)
+            audioDisposition = if (cloud.suppressed) "dropped_status_phrase" else "held_for_opening"
             return
         }
         enqueueReading(turn, cloud, epoch, bytes, rate)
@@ -1351,6 +1387,7 @@ class GeminiLiveTransport(
                 turn.fields() + mapOf("cueId" to segment.playout.id, "source" to "GEMINI_PCM"))
         } else {
             cloud.framesRefused += frames
+            audioDisposition = "refused_by_player"
         }
     }
 
@@ -1760,6 +1797,7 @@ class GeminiLiveTransport(
         setupReady = null
         setupSucceeded = false
         socketConfiguration = null
+        wire.flush()
         forgetServerTurn()
     }
 
@@ -1863,6 +1901,7 @@ class GeminiLiveTransport(
         private const val LIVE_SETUP_TIMEOUT_MS = 8_000L
         private const val LIVE_VIDEO_INTERVAL_MS = 1_000L
         private const val NORMAL_CLOSE_CODE = 1000
+        private val WIRE_FLAGS = listOf("interrupted", "generationComplete", "turnComplete")
         private val SAMPLE_RATE_REGEX = Regex("rate=(\\d+)", RegexOption.IGNORE_CASE)
 
         /** BCP-47 tag for the spoken answer. Both pinned models accept it. */

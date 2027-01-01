@@ -74,6 +74,8 @@ class EvidenceStore(val directory: File) {
     private val segmentNumbers = mutableMapOf<String, Int>()
     private val lastJpegAtMs = mutableMapOf<EvidenceVideoPlan.Stream, Long>()
     private var windowStartedAtMs = 0L
+    /** What earlier sessions left behind; the comprehensive window is paced on its own spending. */
+    private var bytesAtWindowStart = 0L
     private var lastBitrateAtMs = 0L
     private var bytesAtBitrate = 0L
     private var framesSinceBitrate = 0
@@ -97,7 +99,10 @@ class EvidenceStore(val directory: File) {
             part.delete()
         }
         // Persisted evidence survives process death; its privacy declaration must survive too.
-        directory.walkTopDown().filter { it.isFile && it.name.endsWith(".wav.part") }.forEach { it.delete() }
+        directory.walkTopDown().filter { it.isFile && it.name.endsWith(".m4a.part") }.forEach { it.delete() }
+        // The sound being written when the process died is the sound of the failure itself.
+        directory.walkTopDown().filter { it.isFile && it.name.endsWith(".wav.part") }.toList()
+            .forEach { part -> if (!runCatching { recoverAudio(part) }.getOrDefault(false)) part.delete() }
         val earliest = System.currentTimeMillis() - 14L * 24L * 60L * 60L * 1_000
         playbackFiles().forEach { file -> if (file.lastModified() < earliest) file.delete() }
         playbackBytes = playbackFiles().sumOf { it.length() }
@@ -130,7 +135,7 @@ class EvidenceStore(val directory: File) {
         .toList()
 
     fun playbackFiles(): List<File> = directory.walkTopDown()
-        .filter { it.isFile && it.extension == "wav" }.toList()
+        .filter { it.isFile && it.extension in AUDIO_EXTENSIONS }.toList()
 
     data class PlaybackPermit(val epoch: Long, val sessionId: String)
 
@@ -211,7 +216,7 @@ class EvidenceStore(val directory: File) {
         audioNumbers[key] = number
         val file = File(folder, "audio-$channel-${"%04d".format(number)}.wav")
         val part = File(folder, "${file.name}.part")
-        val out = runCatching { java.io.RandomAccessFile(part, "rw").apply { setLength(0); write(ByteArray(PlaybackWav.HEADER_BYTES)) } }
+        val out = runCatching { java.io.RandomAccessFile(part, "rw").apply { setLength(0); write(PlaybackWav.header(rate, 0)) } }
             .getOrNull() ?: return null
         playbackBytes += PlaybackWav.HEADER_BYTES
         return AudioStream(channel, currentSessionId, file, part, out, rate, epochMs, elapsedMs, fields)
@@ -222,13 +227,8 @@ class EvidenceStore(val directory: File) {
         audioStreams.remove(stream.channel)
         runCatching {
             val bytes = stream.frames * 2
-            val header = java.nio.ByteBuffer.allocate(PlaybackWav.HEADER_BYTES).order(java.nio.ByteOrder.LITTLE_ENDIAN)
-            header.put("RIFF".toByteArray(Charsets.US_ASCII)).putInt((36 + bytes).toInt())
-            header.put("WAVEfmt ".toByteArray(Charsets.US_ASCII))
-            header.putInt(16).putShort(1).putShort(1).putInt(stream.rate).putInt(stream.rate * 2).putShort(2).putShort(16)
-            header.put("data".toByteArray(Charsets.US_ASCII)).putInt(bytes.toInt())
             stream.out.seek(0)
-            stream.out.write(header.array())
+            stream.out.write(PlaybackWav.header(stream.rate, bytes.toInt()))
             stream.out.close()
             if (stream.frames > 0 && stream.part.renameTo(stream.file)) {
                 appendLine(File(stream.file.parentFile, AUDIO_INDEX), JSONObject(stream.fields + mapOf(
@@ -242,6 +242,39 @@ class EvidenceStore(val directory: File) {
 
     /** Closes every open audio file, so what was recorded is playable and indexed. */
     fun closeAudioStreams() = synchronized(lock) { audioStreams.values.toList().forEach(::closeAudio) }
+
+    /** Finishes a file whose process died while writing it; its start is counted back from its end. */
+    private fun recoverAudio(part: File): Boolean {
+        if (!part.name.startsWith("audio-") || part.length() <= PlaybackWav.HEADER_BYTES + 1) return false
+        val endedAt = part.lastModified()
+        val bytes = (part.length() - PlaybackWav.HEADER_BYTES) / 2 * 2
+        val rate = java.io.RandomAccessFile(part, "rw").use { file ->
+            val header = ByteArray(PlaybackWav.HEADER_BYTES).also(file::readFully)
+            val rate = java.nio.ByteBuffer.wrap(header).order(java.nio.ByteOrder.LITTLE_ENDIAN).getInt(24)
+            if (rate !in 8_000..96_000) return false
+            file.seek(0)
+            file.write(PlaybackWav.header(rate, bytes.toInt()))
+            rate
+        }
+        val target = File(part.parentFile, part.name.removeSuffix(".part"))
+        if (!part.renameTo(target)) return false
+        target.setLastModified(endedAt)
+        val durationMs = bytes / 2 * 1000 / rate
+        appendLine(File(target.parentFile, AUDIO_INDEX), JSONObject(mapOf(
+            "file" to target.relativeTo(directory).invariantSeparatorsPath,
+            "channel" to target.name.removePrefix("audio-").substringBeforeLast('-'), "sampleRateHz" to rate,
+            "startEpochMs" to endedAt - durationMs, "durationMs" to durationMs,
+            "recoveredAfterProcessDeath" to true)).toString())
+        return true
+    }
+
+    /** Converts recorded sound to AAC for sending; see [AudioCompactor]. */
+    fun compactAudio(): Int {
+        val waiting = playbackFiles().filter { it.extension == "wav" && it.name.startsWith("audio-") }
+        val converted = waiting.count { AudioCompactor.compact(it).extension == "m4a" }
+        synchronized(lock) { playbackBytes = playbackFiles().sumOf { it.length() } }
+        return converted
+    }
 
     /**
      * Keeps the exact JPEG a mode sent to Gemini — the bytes themselves, not a re-encoded copy —
@@ -265,6 +298,7 @@ class EvidenceStore(val directory: File) {
     // endregion
 
     fun clearPlayback() = synchronized(lock) {
+        closeAudioStreams()
         // Keep the current choice but invalidate the permits already handed to the player.
         playbackConsent.addAndGet(2)
         check(playbackFiles().all { it.delete() }) { "تعذر حذف بعض عينات صوت القراءة" }
@@ -295,7 +329,10 @@ class EvidenceStore(val directory: File) {
         val role = roleOf(reason)
         if (written.get() >= MAX_FRAMES || !EvidenceVideoPlan.hasRoom(bytes.get())) return skip(role, "evidence_budget_full")
         val now = SystemClock.elapsedRealtime()
-        if (windowStartedAtMs == 0L) windowStartedAtMs = now
+        if (windowStartedAtMs == 0L) {
+            windowStartedAtMs = now
+            bytesAtWindowStart = bytes.get()
+        }
         val stream = EvidenceVideoPlan.Stream.forReason(reason)
         if (!videoUnavailable) {
             val reference = try {
@@ -314,6 +351,12 @@ class EvidenceStore(val directory: File) {
     }
 
     /** Closes every growing segment so the files on disk are complete. Called before an export. */
+    /** A new session gets its own pacing window. */
+    fun beginSessionWindow() = synchronized(lock) { if (DiagnosticProfile.comprehensive) windowStartedAtMs = 0L }
+
+    private fun pacedBytes(): Long =
+        if (DiagnosticProfile.comprehensive) (bytes.get() - bytesAtWindowStart).coerceAtLeast(0L) else bytes.get()
+
     fun finishOpenSegments() = synchronized(lock) {
         open.keys.toList().forEach { finishSegment(it) }
     }
@@ -375,7 +418,7 @@ class EvidenceStore(val directory: File) {
             absentLedger.delete()
         }
         if (recordAsDiscarded && playbackFiles().isNotEmpty()) {
-            check(files().filterNot { it.extension == "wav" }.all { it.delete() }) { "تعذر حذف بعض صور التشخيص" }
+            check(files().filterNot { it.extension in AUDIO_EXTENSIONS }.all { it.delete() }) { "تعذر حذف بعض صور التشخيص" }
         } else {
             clearPlayback()
             check(directory.listFiles()?.all { it.deleteRecursively() } != false) { "تعذر حذف بعض صور التشخيص" }
@@ -451,7 +494,7 @@ class EvidenceStore(val directory: File) {
         } + 1
         segmentNumbers[key] = number
         val relativePath = "$safeSession/${stream.fileStem}-${number.toString().padStart(4, '0')}.mp4"
-        targetBitrate = EvidenceVideoPlan.totalBitrate(bytes.get(), nowMs - windowStartedAtMs)
+        targetBitrate = EvidenceVideoPlan.totalBitrate(pacedBytes(), nowMs - windowStartedAtMs)
         requestedBitrate = correction.request(targetBitrate)
         val segment = EvidenceVideoSegment.open(
             File(directory, relativePath),
@@ -533,7 +576,7 @@ class EvidenceStore(val directory: File) {
         lastBitrateAtMs = nowMs
         bytesAtBitrate = bytes.get()
         framesSinceBitrate = 0
-        targetBitrate = EvidenceVideoPlan.totalBitrate(bytes.get(), nowMs - windowStartedAtMs)
+        targetBitrate = EvidenceVideoPlan.totalBitrate(pacedBytes(), nowMs - windowStartedAtMs)
         val request = correction.request(targetBitrate)
         if (requestedBitrate != 0 && kotlin.math.abs(request - requestedBitrate) < requestedBitrate / 10) return
         requestedBitrate = request
@@ -649,6 +692,7 @@ class EvidenceStore(val directory: File) {
         const val SEGMENTS_FILE = "segments.jsonl"
         const val AUDIO_INDEX = "audio.jsonl"
         const val SENT_INDEX = "sent.jsonl"
+        private val AUDIO_EXTENSIONS = setOf("wav", "m4a")
         /** A silence longer than this ends an audio file; the next sound starts a new one. */
         private const val AUDIO_GAP_MS = 1_500L
         private const val AUDIO_FILE_SECONDS = 60

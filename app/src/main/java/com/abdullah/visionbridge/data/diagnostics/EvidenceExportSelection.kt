@@ -18,7 +18,7 @@ object EvidenceExportSelection {
 
     fun isMedia(path: String): Boolean =
         path.endsWith(".mp4", ignoreCase = true) || path.endsWith(".jpg", ignoreCase = true) ||
-            path.endsWith(".wav", ignoreCase = true)
+            path.endsWith(".wav", ignoreCase = true) || path.endsWith(".m4a", ignoreCase = true)
 
     fun select(items: List<Item>, byteCap: Long): Result {
         val (media, text) = items.partition { isMedia(it.path) }

@@ -11,12 +11,16 @@ internal object PlaybackWav {
     fun write(output: OutputStream, pcm: ByteArray, playedFrames: Int, rate: Int) {
         require(playedFrames in 1..pcm.size / 2 && rate in 8_000..96_000)
         val bytes = playedFrames * 2
+        output.write(header(rate, bytes))
+        output.write(pcm, 0, bytes)
+    }
+
+    fun header(rate: Int, bytes: Int): ByteArray {
         val header = ByteBuffer.allocate(HEADER_BYTES).order(ByteOrder.LITTLE_ENDIAN)
         header.put("RIFF".toByteArray(Charsets.US_ASCII)).putInt(36 + bytes)
         header.put("WAVEfmt ".toByteArray(Charsets.US_ASCII))
         header.putInt(16).putShort(1).putShort(1).putInt(rate).putInt(rate * 2).putShort(2).putShort(16)
         header.put("data".toByteArray(Charsets.US_ASCII)).putInt(bytes)
-        output.write(header.array())
-        output.write(pcm, 0, bytes)
+        return header.array()
     }
 }

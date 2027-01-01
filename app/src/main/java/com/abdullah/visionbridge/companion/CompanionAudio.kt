@@ -186,6 +186,7 @@ internal class CompanionAudio(
                 if (n < 0) { reportFailure(id); return }
                 if (n == 0) Thread.sleep(8)
                 else {
+                    DiagnosticHub.heard("heard-companion", bytes, offset, n, 24_000)
                     offset += n
                     if (reportedGeneration != epoch) {
                         reportedGeneration = epoch
@@ -207,6 +208,7 @@ internal class CompanionAudio(
     }
 
     override fun interrupt() = synchronized(lock) {
+        if (queued > 0) DiagnosticHub.record("COMPANION_AUDIO_DISCARDED", mapOf("queuedMs" to queued * 1000L / 48_000))
         level.reset()
         generation++
         queue.clear()

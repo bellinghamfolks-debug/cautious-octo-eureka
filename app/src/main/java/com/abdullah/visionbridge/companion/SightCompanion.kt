@@ -399,8 +399,13 @@ internal class SightCompanion(
             }
         }
         val server = root.optJSONObject("serverContent") ?: return
+        if (com.abdullah.visionbridge.data.diagnostics.DiagnosticProfile.comprehensive) tapWire(server)
         if (server.optBoolean("interrupted")) {
             DiagnosticHub.record("COMPANION_TURN_INTERRUPTED", mapOf("reason" to "provider_detected_activity"))
+            // What had been said before the cut is otherwise lost with the buffer.
+            DiagnosticHub.record("COMPANION_CUT_TEXT", mapOf("characters" to outputText.length,
+                "userSaid" to DiagnosticHub.text(inputText.toString().trim()),
+                "companionSaid" to DiagnosticHub.text(outputText.toString().trim())))
             audio.interrupt(); outputText.clear(); discardAudio = false
         }
         append(inputText, server.optJSONObject("inputTranscription")?.optString("text"))
@@ -415,7 +420,6 @@ internal class SightCompanion(
                     outputReported = true
                     DiagnosticHub.record("COMPANION_MODEL_AUDIO_RECEIVED", mapOf("packetBytes" to bytes.size))
                 }
-                DiagnosticHub.audio("companion-voice", bytes, 24_000, mapOf("model" to model))
                 if (!audio.offer(bytes)) {
                     DiagnosticHub.record("COMPANION_AUDIO_REJECTED", mapOf("reason" to "output_queue_unavailable"))
                     audio.interrupt()
@@ -538,6 +542,27 @@ internal class SightCompanion(
             buffer.append(delta)
             if (buffer.length > 900) buffer.delete(0, buffer.length - 900)
         }
+    }
+
+    private val wire = com.abdullah.visionbridge.data.diagnostics.WireLedger { DiagnosticHub.record("COMPANION_WIRE", it) }
+
+    /** Accounts for every message of the conversation, including sound that is not played. */
+    private fun tapWire(server: JSONObject) {
+        val sound = mutableListOf<Pair<ByteArray, Int>>()
+        server.optJSONObject("modelTurn")?.optJSONArray("parts")?.let { parts ->
+            for (i in 0 until parts.length()) {
+                val inline = parts.optJSONObject(i)?.optJSONObject("inlineData") ?: continue
+                if (!inline.optString("mimeType").startsWith("audio/pcm")) continue
+                runCatching { Base64.decode(inline.optString("data"), Base64.DEFAULT) }.getOrNull()
+                    ?.takeIf { it.size >= 32 }?.let { sound += it to 24_000 }
+            }
+        }
+        val disposition = if (focusToken != null) "dropped_focus_pending" else if (discardAudio) "dropped_discarding" else "accepted"
+        val heard = server.optJSONObject("inputTranscription")?.optString("text").orEmpty()
+        val said = server.optJSONObject("outputTranscription")?.optString("text").orEmpty()
+        DiagnosticHub.wire(wire, "companion-voice", null, disposition, sound,
+            (if (heard.isEmpty()) "" else "[user:$heard]") + said,
+            listOf("interrupted", "generationComplete", "turnComplete").filter { server.optBoolean(it) })
     }
 
     private fun rememberTurn() {
