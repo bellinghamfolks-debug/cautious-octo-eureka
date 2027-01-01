@@ -1,0 +1,32 @@
+name: Publish VisionBridge 3.18.7 build 99 candidate
+on:
+  push:
+    branches: [codex/visionbridge-sight-companion]
+    paths: [.github/workflows/publish-visionbridge-3.18.7-build99.yml]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify and publish the signed APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api repos/${{ github.repository }}/actions/artifacts/18428897697/zip > candidate.zip
+          echo 'bc6853d3a6db50eaeeae7156daf9852575ffad8282b246b1ad9d3b14f1148e35  candidate.zip' | sha256sum --check -
+          unzip -q candidate.zip -d candidate
+          cat candidate/candidate-info.txt
+          grep -Fx 'commit=a02e663' candidate/candidate-info.txt >/dev/null || grep -F 'commit=a02e663' candidate/candidate-info.txt
+          grep -Fx 'signingCertificateSha256=5d3b5d7f4843534bfd537b9d4c0e3234e7a67cfb79ef1c8b4ae40c0c50369dfb' candidate/candidate-info.txt
+          grep -Fx 'stableSigningKey=yes' candidate/candidate-info.txt
+          mv candidate/VisionBridge-3.18.7-stable-signing-test30-arm64.apk VisionBridge-3.18.7-build99.apk
+          sha256sum VisionBridge-3.18.7-build99.apk
+          commit=$(sed -n 's/^commit=//p' candidate/candidate-info.txt)
+          gh release create v3.18.7-build99 VisionBridge-3.18.7-build99.apk --repo ${{ github.repository }} \
+            --target "$commit" --prerelease --latest=false \
+            --title 'VisionBridge 3.18.7 Build 99 — heard to the last word (test candidate)' \
+            --notes 'Signed ARM64 test candidate (stable key, installs over earlier builds). Tried with the live Gemini service by an automated listener and on real phones (Xiaomi 14, Galaxy A55, Galaxy A36). Every reading is heard to its end or said again; small print goes enlarged; the companion gets the print with the question and keeps a question through a lost connection; the phone decides whether it is still the same page; notices in the chosen Gemini voice; less network use. Lint, unit tests, assemble and all emulator tests passed. Not yet tried with the glasses. Very blurred print can still be misread: not to be relied on alone for medicine or crossing a street.'
