@@ -103,6 +103,8 @@ class LivePhoneTrial {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         var heard = 0
         try {
+            val loading = SystemClock.elapsedRealtime()
+            note("reader loaded=${reader.ensureLoaded().isSuccess} in ${SystemClock.elapsedRealtime() - loading} ms")
             live.preconnect(settings)
             val scenes = listOf(
                 Triple(listOf("SAMARA NIGHT"), 54f, listOf("SAMARA", "NIGHT")),
@@ -116,7 +118,7 @@ class LivePhoneTrial {
                 live.onVisualTargetChanged(true); clear.reset()
                 ear.began = 0; ear.ended = 0
                 val start = SystemClock.elapsedRealtime()
-                var used = 0; var frame = 0L
+                var used = 0; var frame = 0L; var said = ""; var last = ""
                 while (SystemClock.elapsedRealtime() - start < 45_000 && !(ear.ended > 0 && SystemClock.elapsedRealtime() - ear.ended > 1_500)) {
                     val view = label(lines, size, number * 1000 + frame++)
                     val at = SystemClock.elapsedRealtime()
@@ -131,9 +133,11 @@ class LivePhoneTrial {
                             view.recycle(); better?.recycle()
                         }
                     }
+                    val text = runtime.state.value.lastResult?.text.orEmpty().replace('\n', ' ')
+                    if (text != last) { last = text; note("  +${SystemClock.elapsedRealtime() - start} text ${text.takeLast(40)}") }
+                    if (text.length > said.length) said = text
                     Thread.sleep(60)
                 }
-                val said = runtime.state.value.lastResult?.text.orEmpty().replace('\n', ' ')
                 val right = wanted.count { said.contains(it, ignoreCase = true) }
                 if (ear.began > 0) heard++
                 note("scene $number firstSound=${if (ear.began > 0) ear.began - start else -1}ms wholeHeard=${ear.whole} right=$right/${wanted.size} clearUsed=$used said=$said")
@@ -168,6 +172,7 @@ class LivePhoneTrial {
                 }
             }, locateText = { reader.locateText(it) }, voice = { "Kore" }, speechRate = { 1.1f }, announce = { note("notice $it") })
         var answered = 0
+        runBlocking { reader.ensureLoaded() }
         try {
             session.start()
             val begun = SystemClock.elapsedRealtime(); var frame = 0L

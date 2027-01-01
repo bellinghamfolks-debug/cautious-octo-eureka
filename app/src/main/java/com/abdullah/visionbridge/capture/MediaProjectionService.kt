@@ -568,6 +568,8 @@ class MediaProjectionService : Service() {
 
     private fun startCompanionSession() {
         container.runtime.started(true)
+        // The companion is sent the print enlarged with the first question, so what finds it has to be ready.
+        serviceScope.launch { container.localOcrEngine.ensureLoaded() }
         var lastAudibleNotice = -30_000L
         lateinit var session: SightCompanion
         session = SightCompanion(this, container.apiKeyStore, status = { message ->

@@ -270,11 +270,21 @@ class PaddleOcrEngine(
      */
     /**
      * Where the print is, without reading it: one detector pass, about a fifth of a second. Null when
-     * the models are not loaded or another reading holds them, which says nothing about the picture.
+     * the models are not loaded or another reading goes on holding them, which says nothing about the
+     * picture. A moment is given for that other reading to let go: it is usually the check of the last
+     * page's numbers, just cancelled because the view changed.
      */
     suspend fun locateText(bitmap: Bitmap): List<TextBox>? {
         val active = sessions ?: return null
-        if (!inferenceMutex.tryLock()) return null
+        if (!inferenceMutex.tryLock()) {
+            val until = SystemClock.elapsedRealtime() + LOCATE_WAIT_MS
+            var held = false
+            while (!held && SystemClock.elapsedRealtime() < until) {
+                kotlinx.coroutines.delay(15)
+                held = inferenceMutex.tryLock()
+            }
+            if (!held) return null
+        }
         return try {
             withContext(Dispatchers.Default) { terminable { detect(active, bitmap, LIVE_FULL_EDGE).boxes } }
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
@@ -1074,6 +1084,8 @@ class PaddleOcrEngine(
         val detectorDimensions = mapOf("DynamicDimension.0" to 1L, "DynamicDimension.1" to inputs.side.toLong(), "DynamicDimension.2" to inputs.side.toLong())
         val recognizerDimensions = mapOf("DynamicDimension.0" to inputs.lines.toLong(), "line_height" to RECOGNITION_HEIGHT.toLong(),
             "DynamicDimension.1" to inputs.lineWidth.toLong())
+        private const val LOCATE_WAIT_MS = 300L
+
         /** Fastest of [BENCHMARK_RUNS] after a warm-up, and the output it produced. */
         fun time(name: String, candidate: OrtRuntimeProfile, input: FloatArray, shape: LongArray, dimensions: Map<String, Long>): Pair<Double, FloatArray> =
             sessionOptions(candidate, if (candidate.accelerator == OrtRuntimeProfile.Accelerator.NNAPI) dimensions else emptyMap()).use { options ->
