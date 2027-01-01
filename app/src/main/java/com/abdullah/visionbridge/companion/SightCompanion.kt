@@ -12,6 +12,8 @@ import com.abdullah.visionbridge.capture.BitmapFrames
 import com.abdullah.visionbridge.capture.VisualTargetTracker
 import com.abdullah.visionbridge.data.diagnostics.LiveProtocolAudit
 import com.abdullah.visionbridge.data.gemini.LatestModelHealth
+import com.abdullah.visionbridge.data.network.LiveConnector
+import com.abdullah.visionbridge.data.network.UplinkMeter
 import com.abdullah.visionbridge.data.gemini.LiveFrameEncoder
 import com.abdullah.visionbridge.data.gemini.LiveRefusal
 import com.abdullah.visionbridge.data.gemini.LiveSetupCorrections
@@ -21,7 +23,6 @@ import kotlinx.coroutines.*
 import okhttp3.*
 import okio.ByteString
 import org.json.JSONObject
-import java.util.concurrent.TimeUnit
 
 /** One microphone, one current view and one bidirectional model session. No frame or transcript goes to diagnostics. */
 internal class SightCompanion(
@@ -45,8 +46,7 @@ internal class SightCompanion(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
-    private val client = OkHttpClient.Builder().connectTimeout(10, TimeUnit.SECONDS)
-        .pingInterval(15, TimeUnit.SECONDS).build()
+    private val client = LiveConnector.client()
     private val prefs = CompanionPreferences(context.getSharedPreferences("sight_companion_preferences", Context.MODE_PRIVATE))
     private val memory = CompanionContext()
     /** Sightings between sessions, sealed under a Keystore key, only when the user asked for it. */
@@ -94,6 +94,17 @@ internal class SightCompanion(
     private val inputText = StringBuilder()
     private val outputText = StringBuilder()
     private val pendingSpeech = UtteranceBuffer()
+    /** The newest model is sent speech, not silence; see [VoiceGate]. */
+    private val gate = VoiceGate()
+    private val question = SpokenQuestion()
+    private val uplink = UplinkMeter()
+    /** Speech from before this connection waits for its first picture, at most until then. */
+    private var replayBy: Long? = null
+    private var voiceBeganAt = 0L
+    private var pictureInVoice = false
+    /** Whether this connection has shown that it hears the user. */
+    private var heardHere = false
+    private var unheardRetryAt = -60_000L
     private var handoverSpeech = false
     private var socket: WebSocket? = null
     private var reconnect: Job? = null
@@ -215,8 +226,39 @@ internal class SightCompanion(
         }
     }
 
+    /**
+     * The new connection hears what the user said to the old one, once it has a picture to answer
+     * from. Words the service had already written down are asked again as text instead.
+     */
+    private fun replayQuestion(open: WebSocket) {
+        if (replayBy == null) return
+        replayBy = null
+        if (microphoneMuted) return
+        val parts = if (autonomous && autopilot.hasLostQuestion(now())) emptyList() else question.unanswered(now())
+        if (parts.isEmpty()) return
+        parts.forEach { send(open, it) }
+        DiagnosticHub.record("COMPANION_SPEECH_REPLAYED", mapOf("ms" to parts.count { it.sound != null } * 40,
+            "finished" to (parts.last().sound == null)))
+    }
+
+    private fun send(open: WebSocket, part: VoiceGate.Out): Boolean = open.send(
+        part.sound?.let { CompanionProtocol.media("audio", "audio/pcm;rate=16000", base64(it)) } ?: CompanionProtocol.audioEnd())
+
     /** What the newest model leaves to the phone, whether or not self-management is on. */
     private fun finishOwnTurns(open: WebSocket, at: Long) {
+        if (model == CompanionProtocol.MODEL) {
+            uplink.sample(at, open.queueSize())
+            if (replayBy?.let { at >= it } == true) replayQuestion(open)
+            // A finished question, all of it sent, on a connection that has never shown it hears.
+            val endedAt = question.endedAt
+            if (!heardHere && endedAt != null && open.queueSize() == 0L && at - endedAt in UNHEARD_MS..25_000L &&
+                at - unheardRetryAt >= 60_000L) {
+                unheardRetryAt = at
+                DiagnosticHub.record("COMPANION_QUESTION_UNHEARD", mapOf("sinceSpeechMs" to at - endedAt))
+                networkLost(open, 0, "question_unheard")
+                return
+            }
+        }
         if (utteranceEndedAt?.let { at - it >= LiveTurnEnd.QUIET_AFTER_UTTERANCE_MS } == true) {
             DiagnosticHub.record("COMPANION_TURN_CLOSED_BY_QUIET", mapOf("model" to model))
             endTurn(interrupted = false)
@@ -295,11 +337,15 @@ internal class SightCompanion(
             // fifteen times in sixty seconds of walking, and was silent in between.
             val open = socket ?: return
             if (!ready || decision.reason == "awaiting_target_consensus") return
-            if (open.queueSize() > 64_000L) { autopilot.uplinkCongested(now()); return }
+            val latest = model == CompanionProtocol.MODEL
+            // On the newest model a picture goes only when no speech is waiting to leave.
+            if (open.queueSize() > if (latest) 12_000L else 64_000L) { autopilot.uplinkCongested(now()); return }
+            val level = if (latest) uplink.level(now()) else UplinkMeter.Level.GOOD
+            if (level != UplinkMeter.Level.GOOD && gate.open && pictureInVoice) return
             val guided = guiding != null
             val asking = now() - voiceAt < 6000
-            val plan = if (autonomous) autopilot.framePlan(now(), guided, asking)
-                else CompanionAutopilot.FramePlan(1_000, 3_000, if (guided || asking) 1200 else 760, if (guided || asking) 84 else 74)
+            val plan = autopilot.forUplink(if (autonomous) autopilot.framePlan(now(), guided, asking)
+                else CompanionAutopilot.FramePlan(1_000, 3_000, if (guided || asking) 1200 else 760, if (guided || asking) 84 else 74), level, guided || asking)
             val admitted = frames.admit(luma, captured, now(), guided || now()-voiceAt < 3000, changed, plan.fastMs, plan.restMs)
             if (frames.significant) autopilot.sceneMoved()
             if (!admitted) return
@@ -322,13 +368,15 @@ internal class SightCompanion(
                 observe -> CompanionProtocol.observation(jpeg)
                 else -> CompanionProtocol.media("video", "image/jpeg", jpeg)
             }
-            if (open.queueSize() > 64_000L) return
+            if (open.queueSize() > if (model == CompanionProtocol.MODEL) 12_000L else 64_000L) return
             if (!open.send(packet)) { networkLost(open, cause = "video_send_failed"); return }
             DiagnosticHub.sentImage(encoded.bytes, "COMPANION", mapOf("model" to model, "observe" to observe,
                 "width" to encoded.width, "height" to encoded.height))
             if (focusUpdate) focusSentAt = now()
             if (observe) lastProbe = now()
             sentFrame = captured
+            if (gate.open) pictureInVoice = true
+            replayQuestion(open)
             if (readText != null) {
                 runCatching { bitmap.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()?.let { copy ->
                     readableFrame?.recycle()
@@ -384,7 +432,8 @@ internal class SightCompanion(
         DiagnosticHub.record("COMPANION_VIEW_RETIRED", mapOf("focusPending" to (focusToken != null)))
         // A missing view, expired history, or provider without an acknowledged focus update
         // needs a fresh socket. Late callbacks from its predecessor are rejected by identity.
-        handoverSpeech = now() - voiceAt < prefs.pauseMs() && pendingSpeech.active(now())
+        // The newest model's sessions all hear unanswered speech again; see [replayQuestion].
+        handoverSpeech = model != CompanionProtocol.MODEL && now() - voiceAt < prefs.pauseMs() && pendingSpeech.active(now())
         // Speech handed over as sound is not also asked again as text.
         autopilot.connectionLost(now())
         if (handoverSpeech) autopilot.takeLostQuestion(now())
@@ -399,6 +448,7 @@ internal class SightCompanion(
         DiagnosticHub.audio(DiagnosticHub.MICROPHONE_CHANNEL, bytes, 16_000)
         val at = now()
         if (pendingSpeech.append(bytes, at, prefs.pauseMs())) voiceAt = at
+        if (model == CompanionProtocol.MODEL) { speak(bytes, at); return }
         val open = socket ?: return
         if (!ready) return
         if (open.queueSize() > 192_000L) {
@@ -415,6 +465,34 @@ internal class SightCompanion(
         }
     }
 
+    /** Sends the newest model the user's speech as it is spoken, and says when it is over. */
+    private fun speak(chunk: ByteArray, at: Long) {
+        val wasOpen = gate.open
+        val parts = gate.offer(chunk, at, prefs.pauseMs())
+        if (gate.open && gate.voiced) voiceAt = at
+        if (gate.open && !wasOpen) { voiceBeganAt = at; pictureInVoice = false }
+        question.heard(parts, at)
+        val open = socket
+        if (open != null && ready) {
+            uplink.sample(at, open.queueSize())
+            if (uplink.stalledMs(at) >= STALLED_MS || open.queueSize() > MAX_QUEUED) {
+                networkLost(open, cause = "uplink_stalled")
+                return
+            }
+        }
+        if (parts.isEmpty()) return
+        if (gate.open != wasOpen) DiagnosticHub.record("COMPANION_USER_VOICE", mapOf("began" to gate.open,
+            "ms" to if (gate.open) null else at - voiceBeganAt, "connected" to (open != null && ready),
+            "uplink" to uplink.level(at).name, "uplinkBytesPerSecond" to uplink.bytesPerSecond, "queueBytes" to open?.queueSize()))
+        // Before the connection is ready, or while older speech waits to go first, it is kept in [question].
+        if (open == null || !ready || replayBy != null) return
+        for (part in parts) if (!send(open, part)) { networkLost(open, cause = "microphone_send_failed"); return }
+        if (!microphoneReported) {
+            microphoneReported = true
+            DiagnosticHub.record("COMPANION_MICROPHONE_SENT", mapOf("packetBytes" to chunk.size, "sampleRateHz" to 16000, "speechOnly" to true))
+        }
+    }
+
     private fun schedule(delayMs: Long) {
         if (closed) return
         reconnect?.cancel()
@@ -425,11 +503,11 @@ internal class SightCompanion(
                 if (closed || socket != null || !isActive) return@launch
                 if (key.isNullOrBlank()) { fail("أضف مفتاح Gemini من الإعدادات لتشغيل الرفيق المبصر."); return@launch }
                 val request = Request.Builder().url(CompanionProtocol.ENDPOINT).header("x-goog-api-key", key).build()
-                val open = (socketFactory ?: internetClient()).newWebSocket(request, listener)
+                val open = (socketFactory ?: LiveConnector.hedged(internetClient())).newWebSocket(request, listener)
                 socket = open
                 socketNetwork = boundNetwork ?: connectivity?.activeNetwork
                 handshake = scope.launch {
-                    delay(14000)
+                    delay(if (model == CompanionProtocol.MODEL) 12_000L else 14_000L)
                     synchronized(this@SightCompanion) { if (socket === open && !ready) networkLost(open, cause = "setup_timeout") }
                 }
             }
@@ -455,10 +533,9 @@ internal class SightCompanion(
                 caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
         } ?: return client
         boundNetwork = cellular
-        return client.newBuilder().socketFactory(cellular.socketFactory)
-            .dns(object : Dns {
-                override fun lookup(hostname: String) = cellular.getAllByName(hostname).toList()
-            }).build()
+        return LiveConnector.client(cellular.socketFactory, object : Dns {
+            override fun lookup(hostname: String) = cellular.getAllByName(hostname).toList()
+        })
     }
 
     private val listener = object : WebSocketListener() {
@@ -499,6 +576,9 @@ internal class SightCompanion(
             ready = true
             healthySince = now()
             handshake?.cancel()
+            heardHere = false
+            uplink.newConnection()
+            if (model == CompanionProtocol.MODEL) replayBy = now() + REPLAY_WAIT_MS
             if (model == CompanionProtocol.MODEL) corrections.accepted()
             DiagnosticHub.record("COMPANION_SETUP_COMPLETE", mapOf("model" to model, "resumed" to (resume != null)))
             haptics.signal(CompanionHaptics.Signal.LISTENING)
@@ -586,7 +666,7 @@ internal class SightCompanion(
                 if (recalled != null) owed.resultSent(now())
                 if (forgetting) {
                     autopilot.forget()
-                    memory.clear(); inputText.clear(); outputText.clear(); pendingSpeech.clear()
+                    memory.clear(); inputText.clear(); outputText.clear(); pendingSpeech.clear(); question.answered(); gate.end()
                     handoverSpeech = false; resume = null; disconnect(); schedule(0); return
                 }
                 // The pause length and the voice are fixed when a session is set up.
@@ -609,12 +689,15 @@ internal class SightCompanion(
         }
         server.optJSONObject("inputTranscription")?.optString("text")?.let { words ->
             append(inputText, words)
-            if (words.isNotBlank()) { wordsHeardAt = now(); owed.userSpoke() }
+            if (words.isNotBlank()) { wordsHeardAt = now(); owed.userSpoke(); heardHere = true }
             autopilot.userWords(words, voiceAt, now())
         }
         if (server.has("modelTurn") || server.has("outputTranscription")) {
             health.answered()
             owed.settle()
+            heardHere = true
+            // The user may already be saying the next thing; only what was finished has been answered.
+            if (!gate.open) question.answered()
             utteranceEndedAt = null
             if (!answering) {
                 answering = true
@@ -659,6 +742,7 @@ internal class SightCompanion(
             owed.endedEmpty(inputText.toString(), now())
         }
         toolsThisTurn = false
+        audio.answerArrived()
         if (!interrupted) autopilot.turnEnded(now(), interrupted = false, complete = true)
         rememberTurn(); discardAudio = false; withheld = false
         answering = false; utteranceEndedAt = null
@@ -769,6 +853,7 @@ internal class SightCompanion(
             audio.interrupt()
             outputText.clear()
             pendingSpeech.clear()
+            gate.end(); question.answered()
             stopGuidance("microphone_muted")
         }
         DiagnosticHub.record("COMPANION_MICROPHONE_TOGGLED", mapOf("muted" to microphoneMuted))
@@ -907,8 +992,12 @@ internal class SightCompanion(
     private fun networkLost(open: WebSocket, wait: Long = (650L shl attempt.coerceAtMost(5)),
                             cause: String = "socket_closed") {
         if (socket !== open || closed) return
+        val latest = model == CompanionProtocol.MODEL
+        // A long wait between attempts was for a server that refuses; here it is the link that fails.
+        val pause = if (latest) wait.coerceAtMost(3_000L) else wait
         DiagnosticHub.record("COMPANION_RECONNECT", mapOf("cause" to cause, "model" to model,
-            "retryDelayMs" to wait, "queueBytes" to open.queueSize(), "hadVideo" to (sentFrame != null)))
+            "uplink" to uplink.level(now()).name, "uplinkBytesPerSecond" to uplink.bytesPerSecond,
+            "retryDelayMs" to pause, "queueBytes" to open.queueSize(), "hadVideo" to (sentFrame != null)))
         rememberTurn()
         if (focusToken != null || !inlineFocusSupported || model == CompanionProtocol.FALLBACK) resume = null
         handoverSpeech = false
@@ -920,7 +1009,7 @@ internal class SightCompanion(
         attempt++
         inform("انقطع اتصال الرفيق المبصر. جارٍ إعادة الاتصال")
         haptics.signal(CompanionHaptics.Signal.CONNECTION_LOST)
-        schedule(wait)
+        schedule(pause)
     }
 
     private fun disconnect(keepSpeech: Boolean = false) {
@@ -940,6 +1029,7 @@ internal class SightCompanion(
         old?.cancel()
         handshake?.cancel()
         sentFrame = null; visionState = null; discardAudio = false
+        replayBy = null; heardHere = false; pictureInVoice = false
         focusToken = null; focusSentAt = null
         frames.reset()
         if (!keepSpeech) audio.interrupt()
@@ -968,7 +1058,7 @@ internal class SightCompanion(
         scope.cancel()
         disconnect()
         audio.close()
-        resume = null; memory.clear(); pendingSpeech.clear()
+        resume = null; memory.clear(); pendingSpeech.clear(); question.answered(); gate.end()
         readableFrame?.recycle(); readableFrame = null
         runCatching { tone?.release() }
         inputText.clear(); outputText.clear()
@@ -980,6 +1070,14 @@ internal class SightCompanion(
     private fun base64(bytes: ByteArray) = Base64.encodeToString(bytes, Base64.NO_WRAP)
 
     private companion object {
+        /** Speech said before the connection waits this long for a picture to go with it. */
+        const val REPLAY_WAIT_MS = 1_500L
+        /** Nothing has left the phone for this long while something was waiting. */
+        const val STALLED_MS = 3_000L
+        /** Nine seconds of speech: the link is open but far too slow. */
+        const val MAX_QUEUED = 400_000L
+        /** A finished question that was sent and not even transcribed. */
+        const val UNHEARD_MS = 8_000L
         /** A guidance task ends by itself after this long. */
         const val GUIDANCE_MAX_MS = 120_000L
         /** As base64 this stays under the queue size at which microphone sound would be skipped. */

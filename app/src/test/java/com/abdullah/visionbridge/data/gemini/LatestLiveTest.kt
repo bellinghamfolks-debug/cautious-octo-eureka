@@ -108,7 +108,8 @@ class LatestLiveTest {
         assertFalse(kept.toString().contains("blood pressure"))
         assertFalse(kept.toString().contains("keys"))
         assertFalse(kept.toString().contains("handle"))
-        assertEquals(true, kept["resuming"])
+        assertEquals("the newest model is never asked to resume", false, kept["resuming"] ?: false)
+        assertEquals(true, LiveProtocolAudit.setup(setup(CompanionProtocol.PREVIOUS))["resuming"])
         assertTrue((kept["tools"] as String).contains("read_text_exactly"))
         assertTrue((kept["config"] as String).contains("proactivity"))
     }

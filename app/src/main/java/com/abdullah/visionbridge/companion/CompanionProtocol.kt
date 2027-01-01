@@ -131,8 +131,11 @@ Never mention activities, records, connections or tools to the user.
             .put("inputAudioTranscription", JSONObject()).put("outputAudioTranscription", JSONObject())
             .put("contextWindowCompression", JSONObject().put("triggerTokens", 12000)
                 .put("slidingWindow", JSONObject().put("targetTokens", 6000)))
-            .put("sessionResumption", JSONObject().apply { if (handle != null) put("handle", handle) })
             .put("tools", JSONArray().put(JSONObject().put("functionDeclarations", declarations(autopilot))))
+        // The newest model is not asked to resume. After a connection was lost the server still counted the
+        // old one as present and refused the handle, three times out of three in the build-98 field test;
+        // what was said before goes into the instruction instead, and a new session starts at once.
+        if (model != MODEL) config.put("sessionResumption", JSONObject().apply { if (handle != null) put("handle", handle) })
         // The newest model always decides for itself whether to speak; it wants that said beside
         // the request to react to the camera, and rejects it being turned off.
         if (model == MODEL) config.put("proactivity", JSONObject().put("proactiveAudio", true).put("proactiveVideo", true))
@@ -169,6 +172,9 @@ Never mention activities, records, connections or tools to the user.
 
     fun media(type: String, mime: String, data: String): String = JSONObject().put("realtimeInput",
         JSONObject().put(type, JSONObject().put("mimeType", mime).put("data", data))).toString()
+
+    /** The user has finished speaking, as the phone hears it; the service need not wait out the silence. */
+    fun audioEnd(): String = JSONObject().put("realtimeInput", JSONObject().put("audioStreamEnd", true)).toString()
 
     /** Asks again for what a lost connection left unanswered; the answer starts at once. */
     fun unanswered(question: String): String = context("The connection was replaced before you answered. The user had said: " +

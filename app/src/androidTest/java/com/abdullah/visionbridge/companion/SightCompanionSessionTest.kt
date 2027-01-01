@@ -61,6 +61,51 @@ class SightCompanionSessionTest {
         override suspend fun save(apiKey: String) = Unit
     }
 
+    /** 120 ms of something loud enough to be a voice. */
+    private fun talk(input: (ByteArray) -> Unit) = repeat(3) { input(loud()) }
+    private fun loud() = ByteArray(1280) { i -> if (i % 2 == 1) (if (i % 4 == 1) 12 else -12).toByte() else 0 }
+
+    @Test fun onlySpeechIsSentAndAQuestionCutByALostConnectionIsHeardByTheNextOne() {
+        CompanionAutopilot.shared.clear()
+        val wires = LinkedBlockingQueue<Wire>()
+        lateinit var input: (ByteArray) -> Unit
+        val session = SightCompanion(context, keys, {}, { error(it) },
+            socketFactory = WebSocket.Factory { r, l -> Wire(r, l).also(wires::add) },
+            audioFactory = { _, send, _ -> input = send; Mic() })
+        val frame = Bitmap.createBitmap(220, 120, Bitmap.Config.ARGB_8888).apply { eraseColor(android.graphics.Color.BLUE) }
+        fun Wire.sounds() = sent.toList().count { it.optJSONObject("realtimeInput")?.has("audio") == true }
+        fun Wire.ends() = sent.toList().count { it.optJSONObject("realtimeInput")?.optBoolean("audioStreamEnd") == true }
+        try {
+            session.start()
+            val first = requireNotNull(wires.poll(5, TimeUnit.SECONDS)).also { it.start() }
+            assertFalse(first.sent.first().getJSONObject("setup").has("sessionResumption"))
+            session.frame(frame, SystemClock.elapsedRealtime())
+            repeat(20) { input(ByteArray(1280)) }
+            assertEquals("silence stays on the phone", 0, first.sounds())
+            talk(input)
+            assertTrue("the moment before the voice goes too", first.sounds() > 3)
+            val spoken = first.sounds()
+            val until = SystemClock.elapsedRealtime() + 6_000
+            while (first.ends() == 0 && SystemClock.elapsedRealtime() < until) { input(ByteArray(1280)); SystemClock.sleep(40) }
+            assertEquals("the end of the question is told", 1, first.ends())
+            assertTrue("and its silence is not", first.sounds() - spoken < 25)
+
+            first.listener.onFailure(first, java.io.IOException("gone"), null)
+            val second = requireNotNull(wires.poll(5, TimeUnit.SECONDS)).also { it.start() }
+            assertEquals("not before there is a picture to answer from", 0, second.sounds())
+            session.frame(frame, SystemClock.elapsedRealtime())
+            assertTrue(second.sounds() >= spoken)
+            assertEquals(1, second.ends())
+            // Answered: a third connection is not asked the same thing again.
+            second.message("""{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAAAAA=="}}]}}}""")
+            second.message("""{"serverContent":{"turnComplete":true}}""")
+            second.listener.onFailure(second, java.io.IOException("gone"), null)
+            val third = requireNotNull(wires.poll(6, TimeUnit.SECONDS)).also { it.start() }
+            session.frame(frame, SystemClock.elapsedRealtime())
+            assertEquals(0, third.sounds())
+        } finally { session.close(); frame.recycle(); CompanionAutopilot.shared.clear() }
+    }
+
     @Test fun fullDuplexHandoverMemoryInterruptionAndStop() {
         val wires = LinkedBlockingQueue<Wire>()
         val mic = Mic()
@@ -68,7 +113,7 @@ class SightCompanionSessionTest {
         fun wire() = requireNotNull(wires.poll(5, TimeUnit.SECONDS))
         val session = SightCompanion(context, keys, {}, { error(it) },
             socketFactory = WebSocket.Factory { r,l -> Wire(r,l).also(wires::add) },
-            audioFactory = { _, send, _ -> input = send; mic })
+            audioFactory = { _, send, _ -> input = send; mic }, previousModels = { true })
         val frame = Bitmap.createBitmap(220, 120, Bitmap.Config.ARGB_8888).apply { eraseColor(0xffbd8032.toInt()) }
         val audio = """{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAAAAA=="}}]}}}"""
         try {
@@ -174,13 +219,13 @@ class SightCompanionSessionTest {
             val interruptions = mic.interruptions
             session.frame(dark, SystemClock.elapsedRealtime())
             wire.queuedBytes = 200_000
-            input(ByteArray(1280))
+            talk(input)
             session.frame(bright, SystemClock.elapsedRealtime())
             assertFalse(wire.cancelled)
             assertEquals(interruptions, mic.interruptions)
             assertTrue(wires.isEmpty())
             wire.queuedBytes = 0
-            input(ByteArray(1280))
+            talk(input)
             assertTrue(wire.sent.last().getJSONObject("realtimeInput").has("audio"))
         } finally { session.close(); bright.recycle(); dark.recycle() }
     }
@@ -283,7 +328,7 @@ class SightCompanionSessionTest {
             assertEquals(2, mic.packets)
             // The new view simply streams on the same connection.
             assertTrue(wire.sent.any { it.optJSONObject("realtimeInput")?.has("video") == true })
-            input(ByteArray(1280))
+            talk(input)
             assertTrue(wire.sent.last().getJSONObject("realtimeInput").has("audio"))
             assertFalse(wire.cancelled)
             assertTrue(wires.isEmpty())

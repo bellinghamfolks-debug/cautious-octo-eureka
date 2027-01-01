@@ -1,5 +1,7 @@
 package com.abdullah.visionbridge.companion
 
+import com.abdullah.visionbridge.data.network.UplinkMeter
+
 /**
  * The companion's self-management: the decisions the user should never have to make.
  *
@@ -132,6 +134,21 @@ internal class CompanionAutopilot(private val continuity: Continuity = Continuit
         val rest = if (now - since >= STILL_MS) maxOf(activity.restMs, 6_000L) else activity.restMs
         return if (strained && !guided) FramePlan(2_000, rest * 2, edge, quality) else FramePlan(1_000, rest, edge, quality)
     }
+
+    /**
+     * The same plan for a link that carries less. The user's voice goes first, so what is given up is
+     * the pictures between questions; the one that belongs to a question keeps the most detail it can.
+     */
+    fun forUplink(plan: FramePlan, level: UplinkMeter.Level, asking: Boolean): FramePlan = when (level) {
+        UplinkMeter.Level.GOOD -> plan
+        UplinkMeter.Level.WEAK -> plan.copy(fastMs = maxOf(plan.fastMs, 1_500L), restMs = maxOf(plan.restMs, 6_000L),
+            edge = minOf(plan.edge, if (asking) 1_200 else 760), quality = minOf(plan.quality, if (asking) 74 else 68))
+        UplinkMeter.Level.POOR -> plan.copy(fastMs = maxOf(plan.fastMs, 3_000L), restMs = maxOf(plan.restMs, 12_000L),
+            edge = minOf(plan.edge, if (asking) 960 else 560), quality = minOf(plan.quality, if (asking) 68 else 60))
+    }
+
+    /** A question of which the words are known is waiting to be asked again. */
+    fun hasLostQuestion(now: Long): Boolean = lost?.let { now - it.second <= QUESTION_MS } == true
 
     // ---- Answers that are due --------------------------------------------------------------
 

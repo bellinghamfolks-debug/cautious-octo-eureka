@@ -137,7 +137,7 @@ class LiveVoiceSessionTest {
         val notice = CompletableDeferred<String>()
         val s = session(audio) { notice.complete(it) }
         val settings = AppSettings(mode = AnalysisMode.TEXT_READING, describeAlongsideText = false,
-            liveVoice = "Kore", speechRate = 1.4f)
+            liveVoice = "Kore", speechRate = 1.4f, previousModels = true)
         val frame = Bitmap.createBitmap(320, 260, Bitmap.Config.ARGB_8888).apply { eraseColor(0xff768584.toInt()) }
         val crop = checkNotNull(SharedCameraViewport().select(frame, settings)).crop(frame)
         try {
@@ -300,5 +300,60 @@ class LiveVoiceSessionTest {
             retry.ready(); again.join()
             assertEquals("models/gemini-live-1", retry.sent.first().getJSONObject("setup").getString("model"))
         } finally { s.live.stop() }
+    }
+
+    /** Build 98 in the field: whole pages reported in writing, and a user who heard nothing. */
+    @Test fun anAnswerWithoutSoundIsAskedForAgainInTheSameVoice() = runBlocking {
+        val audio = Output()
+        val said = CopyOnWriteArrayList<String>()
+        val s = session(audio) { said.add(it) }
+        val settings = AppSettings(mode = AnalysisMode.TEXT_READING, describeAlongsideText = false)
+        val frame = Bitmap.createBitmap(320, 260, Bitmap.Config.ARGB_8888)
+        try {
+            val wire = s.connect(settings)
+            val setup = wire.sent.first().getJSONObject("setup")
+            assertFalse("no tool to answer with instead of speaking", setup.has("tools"))
+            assertFalse(setup.has("sessionResumption"))
+            assertFalse(setup.toString().contains("report_visible_text"))
+            s.submit(frame, settings)
+            wire.message(words("الفصل الأول، مقدمة في علم الكيمياء")); wire.message(done)
+            assertTrue(wire.lastInstruction().contains("No sound reached the user"))
+            assertNull("the view is still being answered", s.live.reserveFrame(settings))
+            wire.message(words("الفصل الأول، مقدمة في علم الكيمياء")); wire.message(pcm)
+            assertEquals(1, audio.accepted)
+            wire.message(done)
+            assertTrue("the phone's voice never reads the page", said.isEmpty())
+
+            // Silent twice: the same view goes to a new session rather than being counted as read.
+            s.retire(interrupt = true)
+            s.submit(frame, settings)
+            wire.message(words("النقي زبدة")); wire.message(done)
+            wire.message(words("النقي زبدة")); wire.message(done)
+            val next = launch(Dispatchers.Default) { s.submit(frame, settings) }
+            val fresh = checkNotNull(s.wires.poll(6, TimeUnit.SECONDS))
+            fresh.ready(); next.join()
+            assertEquals(1, fresh.turns().size)
+        } finally { s.live.stop(); frame.recycle() }
+    }
+
+    @Test fun whatPassedTheCameraDuringAReadingIsReadNext() = runBlocking {
+        val audio = Output()
+        val s = session(audio)
+        val settings = AppSettings(mode = AnalysisMode.TEXT_READING, describeAlongsideText = false)
+        fun page(color: Int) = Bitmap.createBitmap(320, 260, Bitmap.Config.ARGB_8888).apply { eraseColor(color) }
+        val top = page(0xff202020.toInt()); val middle = page(0xff808080.toInt()); val bottom = page(0xffe0e0e0.toInt())
+        try {
+            val wire = s.connect(settings)
+            s.submit(top, settings)
+            wire.message(words("ليتكون غاز الأوزون")); wire.message(pcm)
+            delay(2_600)
+            s.live.followPage(middle, settings)
+            wire.message(done)
+            s.submit(bottom, settings)
+            val turn = wire.turns().last().toString()
+            assertEquals("the part that passed, then the view now", 2, Regex("inlineData").findAll(turn).count())
+            assertTrue(wire.lastInstruction().contains("ليتكون غاز الأوزون"))
+            assertTrue(wire.lastInstruction().contains("read aloud everything printed after them"))
+        } finally { s.live.stop(); top.recycle(); middle.recycle(); bottom.recycle() }
     }
 }
