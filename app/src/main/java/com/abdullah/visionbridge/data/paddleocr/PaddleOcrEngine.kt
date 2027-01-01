@@ -1084,8 +1084,6 @@ class PaddleOcrEngine(
         val detectorDimensions = mapOf("DynamicDimension.0" to 1L, "DynamicDimension.1" to inputs.side.toLong(), "DynamicDimension.2" to inputs.side.toLong())
         val recognizerDimensions = mapOf("DynamicDimension.0" to inputs.lines.toLong(), "line_height" to RECOGNITION_HEIGHT.toLong(),
             "DynamicDimension.1" to inputs.lineWidth.toLong())
-        private const val LOCATE_WAIT_MS = 300L
-
         /** Fastest of [BENCHMARK_RUNS] after a warm-up, and the output it produced. */
         fun time(name: String, candidate: OrtRuntimeProfile, input: FloatArray, shape: LongArray, dimensions: Map<String, Long>): Pair<Double, FloatArray> =
             sessionOptions(candidate, if (candidate.accelerator == OrtRuntimeProfile.Accelerator.NNAPI) dimensions else emptyMap()).use { options ->
@@ -1186,6 +1184,7 @@ class PaddleOcrEngine(
         private const val RUNTIME_PROFILE_KEY = "profile"
         private const val BENCHMARK_SIDE = 416
         private const val BENCHMARK_RUNS = 2
+        private const val LOCATE_WAIT_MS = 300L
         private const val BENCHMARK_LINES = NpuModels.BATCH
         /** The recognizers emit one step per this many input columns. */
         private const val RECOGNITION_STRIDE = 8
