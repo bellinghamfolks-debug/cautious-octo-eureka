@@ -1004,7 +1004,7 @@ class GeminiLiveTransport(
                     LiveRefusal.KEY -> trouble(LatestModelHealth.Trouble.KEY, "http_${response.code}")
                     LiveRefusal.QUOTA -> trouble(LatestModelHealth.Trouble.QUOTA, "http_${response.code}")
                     LiveRefusal.MODEL_UNAVAILABLE -> trouble(LatestModelHealth.Trouble.UNAVAILABLE, "http_${response.code}")
-                    else -> Unit
+                    else -> if (LiveRefusal.serverFailed(response.code)) trouble(LatestModelHealth.Trouble.CLOSED, "http_${response.code}")
                 }
             }
             clearSocketIfCurrent(webSocket)
@@ -1160,7 +1160,10 @@ class GeminiLiveTransport(
             LiveRefusal.KEY -> trouble(LatestModelHealth.Trouble.KEY, reason)
             LiveRefusal.QUOTA -> trouble(LatestModelHealth.Trouble.QUOTA, reason)
             LiveRefusal.MODEL_UNAVAILABLE -> trouble(LatestModelHealth.Trouble.UNAVAILABLE, reason)
-            LiveRefusal.TRANSPORT -> attempt.failed(1)
+            LiveRefusal.TRANSPORT -> {
+                attempt.failed(1)
+                if (LiveRefusal.serverFailed(code)) trouble(LatestModelHealth.Trouble.CLOSED, "closed_$code")
+            }
             LiveRefusal.SETUP -> {
                 val left = corrections(model, activeSetupMode(attempt)).refuse(reason, attempt.setup)
                 DiagnosticHub.record("LIVE_SETUP_CORRECTION", mapOf("model" to model, "leftOut" to left,

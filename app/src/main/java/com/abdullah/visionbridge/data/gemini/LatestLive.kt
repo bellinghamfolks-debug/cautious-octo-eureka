@@ -68,6 +68,9 @@ enum class LiveRefusal {
     TRANSPORT;
 
     companion object {
+        /** The service itself failed, as against a connection lost on the way to it. */
+        fun serverFailed(code: Int): Boolean = code == 1011 || code == 1013 || code in 500..599
+
         /** [code] is a WebSocket close code, or the HTTP status of a handshake that never opened. */
         fun of(code: Int, reason: String): LiveRefusal {
             val text = reason.lowercase()
@@ -161,7 +164,7 @@ class LiveSetupCorrections {
  *
  * Silence is the worst answer a blind user can get, and no older model takes over in secret, so
  * trouble is counted until the next answer and then said aloud, at most once in
- * [REPEAT_MS]. A connection lost to the network is not counted: the app already handles that, and
+ * [REPEAT_MS]. Errors of the service count; a connection lost to the network does not: the app already handles that, and
  * an older model would not fix it.
  */
 class LatestModelHealth {

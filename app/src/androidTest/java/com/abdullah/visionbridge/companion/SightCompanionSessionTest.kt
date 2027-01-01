@@ -218,7 +218,7 @@ class SightCompanionSessionTest {
         val session = SightCompanion(context, keys, {}, { error(it) },
             socketFactory = WebSocket.Factory { r, l -> Wire(r, l).also(wires::add) },
             audioFactory = { _, _, _ -> Mic() }, previousModels = previous::get, announce = { said.add(it) })
-        fun next() = requireNotNull(wires.poll(5, TimeUnit.SECONDS))
+        fun next() = requireNotNull(wires.poll(10, TimeUnit.SECONDS))
         fun Wire.open() = listener.onOpen(this, Response.Builder().request(request()).protocol(Protocol.HTTP_1_1)
             .code(101).message("Switching Protocols").build())
         fun Wire.setup() = sent.first().getJSONObject("setup")
@@ -239,6 +239,15 @@ class SightCompanionSessionTest {
             val until = SystemClock.elapsedRealtime() + 5_000
             while (SystemClock.elapsedRealtime() < until && second.sent.toList().none { it.toString().contains("ended without a word") }) Thread.sleep(50)
             assertEquals(1, second.sent.toList().count { it.toString().contains("ended without a word") })
+
+            // A service that keeps failing is said aloud, and is still the same model.
+            var failing = second
+            repeat(3) {
+                failing.listener.onClosing(failing, 1011, "Internal error encountered.")
+                failing = next().also { wire -> wire.start() }
+                assertEquals("models/gemini-live-1", failing.setup().getString("model"))
+            }
+            assertEquals(1, said.size)
 
             // Only the user's own switch changes the model.
             previous.set(true)

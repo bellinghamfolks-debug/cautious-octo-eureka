@@ -881,7 +881,9 @@ internal class SightCompanion(
                 val refusal = LiveRefusal.of(code, reason)
                 when {
                     refusal == LiveRefusal.QUOTA -> trouble(LatestModelHealth.Trouble.QUOTA, reason)
-                    ready -> if (reason.isNotEmpty() && inputText.isNotEmpty()) trouble(LatestModelHealth.Trouble.CLOSED, "closed_$code")
+                    // A session that opens and is refused again and again is silence too, asked or not.
+                    ready -> if (refusal == LiveRefusal.SETUP || LiveRefusal.serverFailed(code) ||
+                        reason.isNotEmpty() && inputText.isNotEmpty()) trouble(LatestModelHealth.Trouble.CLOSED, "closed_$code")
                     refusal == LiveRefusal.MODEL_UNAVAILABLE -> trouble(LatestModelHealth.Trouble.UNAVAILABLE, reason)
                     refusal == LiveRefusal.SETUP -> {
                         val left = corrections.refuse(reason, sentSetup)
@@ -889,6 +891,7 @@ internal class SightCompanion(
                         if (left != null) { networkLost(open, 0, "setup_corrected"); return }
                         trouble(LatestModelHealth.Trouble.SETUP_REFUSED, reason)
                     }
+                    LiveRefusal.serverFailed(code) -> trouble(LatestModelHealth.Trouble.CLOSED, "closed_$code")
                 }
                 networkLost(open)
             }
