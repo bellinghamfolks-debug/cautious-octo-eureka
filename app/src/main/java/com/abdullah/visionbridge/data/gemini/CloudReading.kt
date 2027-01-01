@@ -134,6 +134,23 @@ internal object CloudReading {
         return soundMs < 6_000 && said.count { it != ' ' } * 1_000L > soundMs * LETTERS_A_SECOND
     }
 
+    /**
+     * Whether a reply begins by saying again what it was only told had been heard.
+     *
+     * Once in the trial, a page put in front of the camera in the middle of a long ingredients list was
+     * answered with ten seconds of that list. A reading that carries on may overlap by a word or two at
+     * the end of the quotation; four words running from further back are the old text.
+     */
+    fun repeatsWhatWasHeard(transcript: String, quoted: String): Boolean {
+        val said = fold(transcript).split(' ').filter(String::isNotEmpty)
+        val old = fold(quoted).split(' ').filter(String::isNotEmpty)
+        for (i in 0..minOf(said.size - 4, 5)) {
+            val run = said.subList(i, i + 4)
+            for (j in 0..old.size - 11) if (old.subList(j, j + 4) == run) return true
+        }
+        return false
+    }
+
     /** What was printed, without the sentence that only marks the end. */
     fun withoutEnd(transcript: String): String =
         transcript.replace(Regex("""[\s.،]*(هذا(\s+كل(\s+المكتوب)?)?[\s،.]*)?(انت[هـ]+ى(\s*النص)?)?[\s.،]*$"""), "")

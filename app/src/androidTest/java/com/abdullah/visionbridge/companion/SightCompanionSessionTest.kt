@@ -366,7 +366,9 @@ class SightCompanionSessionTest {
             val instruction = second.sent.first().getJSONObject("setup").getJSONObject("systemInstruction").toString()
             assertTrue(instruction.contains("activity=shopping") && instruction.contains("حليب، خبز"))
             session.frame(frame, SystemClock.elapsedRealtime())
-            val again = second.sent.last().getJSONObject("clientContent")
+            val askedBy = SystemClock.elapsedRealtime() + 4_000
+            while (second.sent.toList().none { it.has("clientContent") } && SystemClock.elapsedRealtime() < askedBy) SystemClock.sleep(40)
+            val again = second.sent.toList().last { it.has("clientContent") }.getJSONObject("clientContent")
             assertTrue(again.getBoolean("turnComplete") && again.toString().contains("وين الحليب"))
         } finally { session.close(); frame.recycle(); CompanionAutopilot.shared.clear() }
     }

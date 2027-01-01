@@ -133,6 +133,16 @@ class FieldNinetyEightTest {
         assertFalse(CloudReading.heardAllThePrint(said, .2))
     }
 
+    @Test fun theOldTextSaidAgainOverANewPageIsRecognised() {
+        val quoted = "فينوكسي إيثانول، إي دي تي ايه رباعي الصوديوم، حمض أيدرونتيك، حمض الستياريك، حمض السلفايك، توكوفيرول أسيتات، " +
+            "صوديوم أسكوربيل فوسفات، نياسيناميد، حمض هيدروكسي ستيريك"
+        assertTrue(CloudReading.repeatsWhatWasHeard("ديهيدروكسي أسيتيك، حمض الستياريك، حمض السلفايك،", quoted))
+        assertFalse(CloudReading.repeatsWhatWasHeard("الفصل الأول، مقدمة في Introduction to Chemistry", quoted))
+        assertFalse("a small overlap is carrying on", CloudReading.repeatsWhatWasHeard("نياسيناميد، حمض هيدروكسي ستيريك، بنزوات الصوديوم", quoted))
+        assertFalse(CloudReading.repeatsWhatWasHeard("حمض", quoted))
+        assertFalse(CloudReading.repeatsWhatWasHeard("THAMEEN CARVED OUD انتهى النص", "THAMEEN CARVED OUD"))
+    }
+
     @Test fun anUnchangedSceneIsNotSaidAgain() {
         assertEquals(true, SceneInstruction.unchanged("نفس المشهد.", false))
         assertEquals(true, SceneInstruction.unchanged("لا يوجد أي تغيير.", true))

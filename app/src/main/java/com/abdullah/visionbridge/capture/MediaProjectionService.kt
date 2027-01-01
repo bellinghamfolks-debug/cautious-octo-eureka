@@ -69,6 +69,8 @@ class MediaProjectionService : Service() {
     private val sceneSharpness = SharpFrameGate()
     /** The cloud reader is sent the sharpest frame of a moment too: blur costs it letters. */
     private val readingSharpness = SharpFrameGate()
+    /** What is being looked at, out of several frames, ready before it is asked for. */
+    private val clearView = ClearView()
 
     /**
      * One tracker per mode, because a scene and a page tolerate very different amounts of residual
@@ -332,6 +334,7 @@ class MediaProjectionService : Service() {
     override fun onDestroy() {
         if (mediaProjection != null) releaseProjection(stopProjection = true, reason = "service_destroyed")
         settingsJob?.cancel()
+        clearView.close()
         captureThread?.quitSafely()
         captureThread = null
         captureHandler = null
@@ -582,6 +585,7 @@ class MediaProjectionService : Service() {
             }
         }, readText = { image -> container.exactLines(image) },
             locateText = { image -> container.locateText(image) },
+            clearer = { image, at -> clearView.of(image, at) },
             voice = { com.abdullah.visionbridge.data.gemini.LiveVoices.resolve(activeSettings.liveVoice) },
             speechRate = { activeSettings.speechRate },
             previousModels = { activeSettings.previousModels },
@@ -663,6 +667,7 @@ class MediaProjectionService : Service() {
                         DiagnosticHub.record("COMPANION_CAPTURE_INPUT", mapOf("width" to view.width,
                             "height" to view.height, "ageMs" to ageMs))
                     }
+                    clearView.offer(view, captured)
                     session.frame(view, captured)
                 } finally { view.recycle() }
             }
@@ -756,6 +761,7 @@ class MediaProjectionService : Service() {
 
         // Measure quality and focus on the same pixels that will reach either reader.
         val view = cropToViewport(bitmap, trace) ?: return
+        if (cloudLive && settings.mode == AnalysisMode.TEXT_READING) clearView.offer(view, captured)
         val detectorStarted = SystemClock.elapsedRealtimeNanos()
         // Usability is cheap. QualityRetryPolicy handles stability/retries for both cloud and local
         // text, so an early detector acceptance cannot latch an unreadable stable target.
@@ -977,8 +983,9 @@ class MediaProjectionService : Service() {
             )
             val submittedGeneration = container.runtime.turnGate.generation()
             serviceScope.launch {
+                val clearer = if (scene) null else clearView.of(view, captured)
                 try {
-                    val sent = container.liveTransport.submitFrame(view, trace, settings, ticket, submittedGeneration)
+                    val sent = container.liveTransport.submitFrame(clearer ?: view, trace, settings, ticket, submittedGeneration)
                     if (!sent && !companionCapture && mediaProjection != null &&
                         submittedGeneration == container.runtime.turnGate.generation()) {
                         container.runtime.liveStatus(streaming = false, exactText = false)
@@ -988,7 +995,7 @@ class MediaProjectionService : Service() {
                     throw cancelled
                 } catch (error: Exception) {
                     DiagnosticHub.failure("LIVE_SUBMISSION", error, trace.fields())
-                } finally { view.recycle() }
+                } finally { view.recycle(); clearer?.recycle() }
             }
             return
         }

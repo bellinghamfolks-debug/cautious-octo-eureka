@@ -222,6 +222,8 @@ class GeminiLiveTransport(
         var cutTimes = 0
         var before = ""
         var framesBefore = 0L
+        /** What this turn was told the user had heard; see [CloudReading.repeatsWhatWasHeard]. */
+        var quoted: String? = null
     }
 
     private var reading: CloudTurn? = null
@@ -535,7 +537,7 @@ class GeminiLiveTransport(
                     driftedAtElapsedMs = 0L
                     driftChanges = 0
                     staleTurnCompletePending = false
-                    reading = if (readingMode) CloudTurn(bound) else null
+                    reading = if (readingMode) CloudTurn(bound).also { it.quoted = offered?.heardTail } else null
                     sceneHeld = if (!readingMode && SceneInstruction.asksOnlyForNews(instruction)) mutableListOf() else null
                     sceneUnchanged = false
                     if (sceneHeld == null) { unchangedAnswers = 0; sceneAnsweredAt = 0L }
@@ -1925,6 +1927,14 @@ class GeminiLiveTransport(
         reading?.takeIf { it.turn === turn }?.let { cloud ->
             settleOpening(cloud, final = false)
             if (!cloud.looped && CloudReading.loopStart(fullText) >= 0) stopLoop(cloud)
+            else if (cloud.quoted?.let { CloudReading.repeatsWhatWasHeard(fullText, it) } == true) {
+                DiagnosticHub.record("LIVE_OLD_TEXT_REPEATED", turn.fields() + mapOf("said" to DiagnosticHub.text(fullText)))
+                watchdogJob?.cancel()
+                supersedeReading("old_text_repeated")
+                continuation = null
+                lookAgain()
+                return
+            }
         }
         // A reading's exact characters come from the tool; until they do, the transcript shows
         // the user's helper what is being said.

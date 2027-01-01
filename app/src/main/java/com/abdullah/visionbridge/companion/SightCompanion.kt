@@ -36,6 +36,8 @@ internal class SightCompanion(
     private val readText: (suspend (Bitmap) -> List<String>)? = null,
     /** Where the print is in a picture, so that it can be sent enlarged; null when that is not known. */
     private val locateText: suspend (Bitmap) -> List<com.abdullah.visionbridge.data.paddleocr.TextBox>? = { null },
+    /** The clearer picture of a view, kept ready from the last moment of video; null when there is none. */
+    private val clearer: (Bitmap, Long) -> Bitmap? = { _, _ -> null },
     /** The one voice chosen for every mode, and the speech rate, from the app's settings. */
     private val voice: () -> String? = { null },
     private val speechRate: () -> Float = { 1f },
@@ -385,7 +387,13 @@ internal class SightCompanion(
             val asked = gate.open && !pictureInVoice
             if (gate.open) pictureInVoice = true
             // A picture is seen a moment after it is sent; asked sooner, the model answers as if it had none.
-            if (replayBy != null) replayBy = minOf(requireNotNull(replayBy), now() + PICTURE_SEEN_MS)
+            if (replayBy != null) {
+                if (question.unanswered(now()).isEmpty()) replayBy = null
+                else scope.launch {
+                    delay(PICTURE_SEEN_MS)
+                    synchronized(this@SightCompanion) { if (!closed && socket === open && ready) replayQuestion(open) }
+                }
+            }
             if (readText != null) {
                 runCatching { bitmap.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()?.let { copy ->
                     readableFrame?.recycle()
@@ -397,7 +405,10 @@ internal class SightCompanion(
             // ordinary picture and called a refrigerator's yearly 308 kWh its size in litres.
             if (asked && model == CompanionProtocol.MODEL) {
                 runCatching { bitmap.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()?.let { copy ->
-                    scope.launch { try { sendEnlarged(open, copy, orWhole = false) } finally { copy.recycle() } }
+                    scope.launch {
+                        val clear = clearer(copy, captured)
+                        try { sendEnlarged(open, clear ?: copy, orWhole = false) } finally { copy.recycle(); clear?.recycle() }
+                    }
                 }
             }
             if (first && autonomous && !microphoneMuted) scope.launch {
