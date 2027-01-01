@@ -32,6 +32,8 @@ interface LiveAudioOutput {
      * used to reach only Android's own voice: Gemini's audio played at whatever pace the model chose.
      */
     fun setSpeed(rate: Float) {}
+    /** Nothing more of the answer being played in [epoch] will arrive. */
+    fun answerArrived(epoch: Long) {}
     /** Frames of a reading cue played so far, while the cue is still tracked; null when unknown. */
     fun playedFrames(cueId: String): Int? = null
 }
@@ -73,6 +75,10 @@ class LivePcmAudioPlayer : LiveAudioOutput {
     private val level = SpeechLevel()
     private var queuedMs = 0L
     private var writtenFrames = 0L
+    private val pace = PlaybackPace()
+    private var pacedAt = 0L
+    /** The speed on the track now; eases below [speed] while a long answer arrives no faster than it is spoken. */
+    private var pacedSpeed = 1f
     private val readings = ArrayDeque<ActiveReading>()
     private var watchingReadings = false
 
@@ -118,6 +124,7 @@ class LivePcmAudioPlayer : LiveAudioOutput {
                                     }
                                 }
                                 writtenFrames += it / 2
+                                keepPaceLocked(packet.epoch)
                                 DiagnosticHub.heard("heard-live", packet.bytes, offset, it, packet.sampleRateHz)
                                 gaps.wrote(packet.epoch, it / 2, packet.sampleRateHz, appliedSpeed ?: 1f, SystemClock.elapsedRealtime())
                             }
@@ -186,6 +193,7 @@ class LivePcmAudioPlayer : LiveAudioOutput {
             if (!packets.trySend(Packet(packetEpoch, bytes, sampleRateHz, item)).isSuccess) return@synchronized false
             if (previous == null) readings += item
             item.samples.queued(bytes.size / 2)
+            answerWhole = false
             queuedMs += durationMs(bytes, sampleRateHz)
             if (!watchingReadings) {
                 watchingReadings = true
@@ -288,6 +296,7 @@ class LivePcmAudioPlayer : LiveAudioOutput {
     override fun enqueue(packetEpoch: Long, bytes: ByteArray, sampleRateHz: Int) = synchronized(trackLock) {
         if (bytes.size < 2 || packetEpoch != epoch.get()) return@synchronized
         val rate = sampleRateHz.takeIf { it in 8_000..96_000 } ?: DEFAULT_SAMPLE_RATE_HZ
+        answerWhole = false
         if (packets.trySend(Packet(packetEpoch, bytes, rate)).isSuccess) queuedMs += durationMs(bytes, rate)
     }
 
@@ -347,6 +356,50 @@ class LivePcmAudioPlayer : LiveAudioOutput {
         DiagnosticHub.record("LIVE_AUDIO_SPEED", mapOf("speed" to wanted))
     }
 
+    /**
+     * Sets the speed from the sound in hand; see [PlaybackPace]. Kept under [trackLock]. Called as
+     * sound is written and, from [watchPace], while the track plays out what it has.
+     */
+    private fun keepPaceLocked(packetEpoch: Long) {
+        val now = SystemClock.elapsedRealtime()
+        val fresh = pacedEpoch != packetEpoch
+        if (fresh) { pacedEpoch = packetEpoch; pace.restart(speed); watchPace(packetEpoch) }
+        else if (now - pacedAt < PlaybackPace.EVERY_MS) return
+        pacedAt = now
+        val track = audioTrack ?: return
+        val played = track.playbackHeadPosition.toLong() and 0xffffffffL
+        val inHand = queuedMs + (writtenFrames - played).coerceAtLeast(0) * 1000 / configuredSampleRateHz
+        val whole = answerWhole || (readings.isNotEmpty() && readings.all { it.generationEnded })
+        val next = pace.next(speed, inHand, whole)
+        if (kotlin.math.abs(next - pacedSpeed) < 0.015f) return
+        if (runCatching { track.playbackParams = track.playbackParams.setSpeed(next).setPitch(1f) }.isSuccess) pacedSpeed = next
+    }
+
+    private var pacedEpoch = Long.MIN_VALUE
+    private var answerWhole = false
+
+    /** The whole answer has arrived: what is left is played at the chosen speed. */
+    override fun answerArrived(epoch: Long) = synchronized(trackLock) { if (epoch == this.epoch.get()) answerWhole = true }
+
+    private fun watchPace(packetEpoch: Long) {
+        answerWhole = false
+        scope.launch {
+            while (true) {
+                delay(PlaybackPace.EVERY_MS)
+                synchronized(trackLock) {
+                    if (packetEpoch != epoch.get() || pacedEpoch != packetEpoch) return@launch
+                    val track = audioTrack ?: return@launch
+                    val played = track.playbackHeadPosition.toLong() and 0xffffffffL
+                    if (queuedMs <= 0 && writtenFrames <= played && answerWhole) {
+                        pacedEpoch = Long.MIN_VALUE
+                        return@launch
+                    }
+                    keepPaceLocked(packetEpoch)
+                }
+            }
+        }
+    }
+
     /** The speed the playing track actually runs at, as Android reports it; for tests and diagnostics. */
     internal val appliedSpeed: Float? get() = synchronized(trackLock) {
         audioTrack?.let { runCatching { it.playbackParams.speed }.getOrNull() }
@@ -354,6 +407,7 @@ class LivePcmAudioPlayer : LiveAudioOutput {
 
     private fun applySpeed(track: AudioTrack): Boolean = runCatching {
         track.playbackParams = android.media.PlaybackParams().setSpeed(speed).setPitch(1f)
+        pacedSpeed = speed
         kotlin.math.abs(track.playbackParams.speed - speed) < 0.01f
     }.getOrDefault(false)
 

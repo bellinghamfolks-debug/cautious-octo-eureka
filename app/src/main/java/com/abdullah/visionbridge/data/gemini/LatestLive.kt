@@ -24,7 +24,7 @@ object LatestLive {
             "answer aloud, never stay silent, never wait for the user to speak. Begin with the answer's " +
             "first word: no greeting, no acknowledgement, no «لحظة», no «دعني أنظر», no statement of what " +
             "you are about to do, and nothing after the answer. Give the whole answer in one continuous " +
-            "turn. A new user turn replaces the one before it: stop that answer and give only the new one."
+            "turn. Answer only by speaking. A new user turn replaces the one before it: stop that answer and give only the new one."
 
     /** Added to the companion's instructions, where staying silent is often right but not always. */
     const val COMPANION_RULES = """

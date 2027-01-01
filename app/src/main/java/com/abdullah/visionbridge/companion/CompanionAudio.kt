@@ -1,5 +1,6 @@
 package com.abdullah.visionbridge.companion
 
+import com.abdullah.visionbridge.data.speech.PlaybackPace
 import com.abdullah.visionbridge.data.speech.SpeechLevel
 import com.abdullah.visionbridge.data.diagnostics.DiagnosticHub
 import android.Manifest
@@ -23,6 +24,8 @@ internal interface DuplexAudio {
     fun pendingMs(): Long = 0
     /** The speech-rate setting, applied to the companion's voice without changing its pitch. */
     fun setSpeed(rate: Float) {}
+    /** Nothing more of the current answer will arrive. */
+    fun answerArrived() {}
 }
 
 /** A session owns the communication route, recorder, playback queue and echo canceller together. */
@@ -109,6 +112,28 @@ internal class CompanionAudio(
         DiagnosticHub.record("COMPANION_AUDIO_SPEED", mapOf("requested" to speed, "applied" to applied))
     }
 
+    private val pace = PlaybackPace()
+    private var pacedAt = 0L
+    private var pacedGeneration = -1L
+    private var pacedSpeed = 1f
+    private var writtenFrames = 0L
+    @Volatile private var answerWhole = false
+
+    override fun answerArrived() { answerWhole = true }
+
+    /** See [PlaybackPace]. The voice thread only, under [lock]. */
+    private fun keepPace(track: AudioTrack, epoch: Long) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (pacedGeneration != epoch) { pacedGeneration = epoch; pace.restart(speed); answerWhole = false }
+        else if (now - pacedAt < PlaybackPace.EVERY_MS) return
+        pacedAt = now
+        val played = track.playbackHeadPosition.toLong() and 0xffffffffL
+        val inHand = queued * 1000L / 48_000 + (writtenFrames - played).coerceAtLeast(0) / 24
+        val next = pace.next(speed, inHand, answerWhole)
+        if (kotlin.math.abs(next - pacedSpeed) < 0.015f) return
+        if (runCatching { track.playbackParams = track.playbackParams.setSpeed(next).setPitch(1f) }.isSuccess) pacedSpeed = next
+    }
+
     @Synchronized override fun start() {
         check(ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
         previousMode = manager.mode
@@ -188,7 +213,10 @@ internal class CompanionAudio(
             while (offset < bytes.size && running && sessionId == id) {
                 val n = synchronized(lock) {
                     if (!running || sessionId != id || epoch != generation) return@synchronized null
-                    track.write(bytes, offset, bytes.size - offset, AudioTrack.WRITE_NON_BLOCKING)
+                    track.write(bytes, offset, bytes.size - offset, AudioTrack.WRITE_NON_BLOCKING).also {
+                        if (it > 0) writtenFrames += it / 2
+                        keepPace(track, epoch)
+                    }
                 } ?: break
                 if (n < 0) { reportFailure(id); return }
                 if (n == 0) Thread.sleep(8)
@@ -209,6 +237,7 @@ internal class CompanionAudio(
     override fun offer(bytes: ByteArray): Boolean = synchronized(lock) {
         if (!running || bytes.size + queued > MAX_QUEUED_BYTES) return false
         level.adjust(bytes, 24000)
+        answerWhole = false
         queue.addLast(bytes)
         queued += bytes.size
         lock.notifyAll()
@@ -221,6 +250,7 @@ internal class CompanionAudio(
         if (queued > 0) DiagnosticHub.record("COMPANION_AUDIO_DISCARDED", mapOf("queuedMs" to queued * 1000L / 48_000))
         level.reset()
         generation++
+        writtenFrames = 0
         queue.clear()
         queued = 0
         player?.let { track ->

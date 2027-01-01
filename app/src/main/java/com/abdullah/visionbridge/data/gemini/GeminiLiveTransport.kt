@@ -7,6 +7,10 @@ import com.abdullah.visionbridge.capture.CaptureRuntime
 import com.abdullah.visionbridge.data.diagnostics.DiagnosticHub
 import com.abdullah.visionbridge.data.diagnostics.DiagnosticProfile
 import com.abdullah.visionbridge.data.diagnostics.LiveProtocolAudit
+import com.abdullah.visionbridge.data.network.LiveConnector
+import com.abdullah.visionbridge.data.network.UplinkMeter
+import com.abdullah.visionbridge.capture.BitmapFrames
+import com.abdullah.visionbridge.capture.SpokenNotices
 import com.abdullah.visionbridge.data.diagnostics.WireLedger
 import com.abdullah.visionbridge.data.diagnostics.DiagnosticTrace
 import com.abdullah.visionbridge.data.speech.LiveAudioOutput
@@ -32,7 +36,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
@@ -43,7 +46,6 @@ import org.json.JSONObject
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -73,13 +75,14 @@ class GeminiLiveTransport(
     private val messageLock = Any()
     private val stateLock = Any()
 
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(0, TimeUnit.MILLISECONDS)
-        .writeTimeout(8, TimeUnit.SECONDS)
-        .pingInterval(15, TimeUnit.SECONDS)
-        .retryOnConnectionFailure(true)
-        .build()
+    private val sockets: WebSocket.Factory by lazy { socketFactory ?: LiveConnector.hedged(LiveConnector.client()) }
+    private val uplink = UplinkMeter()
+    private var uploadJob: Job? = null
+    /** When the phone had to give up on sending, and when the user was last told that the network is weak. */
+    private val networkTroubles = ArrayDeque<Long>()
+    private var networkToldAt = -60_000L
+    /** Pictures of the page that passed the camera while it was being read aloud. */
+    private val follower = PageFollower()
 
     // region socket
 
@@ -140,9 +143,10 @@ class GeminiLiveTransport(
     private val health = LatestModelHealth()
     /** The newest model refused an image inside a conversation turn; it goes by the live stream. */
     @Volatile private var streamsImages = false
-    /** The newest model kept giving a superseded answer; a new session replaces it instead. */
-    @Volatile private var reopensToSupersede = false
     private var staleMessages = 0
+    /** The turn whose answer came without sound and was asked for once more. */
+    private var saidAgain: AnalysisTurn? = null
+    private var voicelessAnswers = 0
     private fun onLatest() = !previousModels
     /** What is serving or about to serve, for the diagnostic record. */
     fun servingModel(): String = if (onLatest()) LatestLive.MODEL else socketModel
@@ -340,7 +344,8 @@ class GeminiLiveTransport(
 
             // A page that has been read is not read again while the camera stays on it. Only a
             // view that came back with nothing to read is looked at again, after a moment.
-            if (sameGeneration && settings.mode == AnalysisMode.TEXT_READING && lastSent != null &&
+            // Pictures kept while the page was being read are a continuation, not the same look.
+            if (sameGeneration && settings.mode == AnalysisMode.TEXT_READING && lastSent != null && follower.isEmpty &&
                 !LiveTurnPolicy.resendsSameView(settings.mode, false, lastAnswerHadText, now - lastSent, emptyAnswersOnView)
             ) return null
 
@@ -386,14 +391,8 @@ class GeminiLiveTransport(
             audioPlayer.setSpeed(settings.speechRate)
             sessionVoice = LiveVoices.resolve(settings.liveVoice)
             previousModels = settings.previousModels
-            if (onLatest() && reopensToSupersede) synchronized(messageLock) {
-                if (serverTurnOpen && (!responseInFlight || readingMaySupersede(settings))) {
-                    supersedeReading("drifted_reading_superseded")
-                    invalidateSocket("supersede_by_new_session")
-                }
-            }
             val connection = async(Dispatchers.IO) { ensureConnected(apiKey, settings.mode) }
-            val encodedTask = async(Dispatchers.Default) { encoder.encode(bitmap, settings) }
+            val encodedTask = async(Dispatchers.Default) { encodeForUplink(bitmap, settings) }
             val sceneText = if (settings.mode == AnalysisMode.SCENE_DESCRIPTION) sceneTextFor(bitmap, expectedGeneration) else null
             val connected = connection.await()
             val encoded = encodedTask.await()
@@ -437,9 +436,13 @@ class GeminiLiveTransport(
                 sessionId = transportSessionId,
             )
             // Prepared before any lock: it may wait briefly for the device's read of the print.
+            val offered = continuation?.takeIf { SystemClock.elapsedRealtime() - it.second < CloudReading.CONTINUATION_MAX_AGE_MS }?.first
+            // What passed the camera while the last page was being read goes with this picture.
+            val passed = if (settings.mode == AnalysisMode.TEXT_READING && offered != null) follower.take(
+                if (uplink.level(SystemClock.elapsedRealtime()) == UplinkMeter.Level.GOOD) PageFollower.MAX_SENT else 1) else emptyList()
             val instruction = if (settings.mode == AnalysisMode.SCENE_DESCRIPTION) {
                 sceneInstruction(settings, expectedGeneration, sceneText)
-            } else readingInstruction(settings)
+            } else CloudReading.instruction(offered, settings.describeAlongsideText, passed.size + 1)
             val submittedAt = SystemClock.elapsedRealtimeNanos()
             val bound = capture.copy(submittedAtNanos = submittedAt, imageHash = encoded.imageHash)
 
@@ -502,7 +505,8 @@ class GeminiLiveTransport(
                 if (serverTurnOpen) staleOutputUntilElapsedMs = SystemClock.elapsedRealtime() + STALE_OUTPUT_WINDOW_MS
                 val turnSent = if (streamsImages && model == LatestLive.MODEL)
                     LiveFrameMessages.streamed(instruction, imageBase64).all { currentSocket.send(it) }
-                else currentSocket.send(LiveFrameMessages.turn(instruction, imageBase64))
+                else currentSocket.send(LiveFrameMessages.pages(instruction,
+                    passed.map { Base64.encodeToString(it, Base64.NO_WRAP) } + imageBase64))
                 if (!turnSent) {
                     DiagnosticHub.record(
                         "LIVE_FRAME_RETRY",
@@ -521,6 +525,12 @@ class GeminiLiveTransport(
                 }
 
                 serverTurnOpen = true
+                saidAgain = null
+                if (readingMode && onLatest()) follower.begin(pageSample(bitmap), SystemClock.elapsedRealtime())
+                passed.forEachIndexed { index, jpeg ->
+                    DiagnosticHub.sentImage(jpeg, settings.mode.name, mapOf("turnId" to bound.turnId, "model" to model,
+                        "earlierPageImage" to index + 1, "of" to passed.size))
+                }
                 DiagnosticHub.sentImage(encoded.bytes, settings.mode.name, mapOf("turnId" to bound.turnId,
                     "visualGeneration" to bound.visualGeneration, "model" to model, "width" to encoded.width,
                     "height" to encoded.height, "instruction" to DiagnosticHub.text(instruction)))
@@ -535,6 +545,9 @@ class GeminiLiveTransport(
                         "model" to model,
                         "ticket" to ticket,
                         "encodedBytes" to encoded.bytes.size,
+                        "earlierPageImages" to passed.size,
+                        "uplink" to uplink.level(sentAt).name,
+                        "uplinkBytesPerSecond" to uplink.bytesPerSecond,
                         "outputWidth" to encoded.width,
                         "outputHeight" to encoded.height,
                         "quality" to encoded.quality,
@@ -542,7 +555,7 @@ class GeminiLiveTransport(
                         "base64Ms" to base64Ms,
                         "modelAudioPlayed" to
                             (LiveTurnPolicy.playsModelAudio(settings.mode) && settings.speechEnabled),
-                        "readingTool" to LiveTurnPolicy.declaresReadingTool(settings.mode),
+                        "readingTool" to usesTool(model, settings.mode),
                         "continuation" to (readingMode && instruction.contains("previous")),
                         "supersedingActiveResponse" to superseding,
                         "delivery" to if (streamsImages && model == LatestLive.MODEL) "live_stream" else "conversation_turn",
@@ -555,6 +568,7 @@ class GeminiLiveTransport(
                 )
                 runtime.beginLiveFrame(model)
                 watchFirstAnswer(bound, epoch, model)
+                watchUpload(currentSocket, bound, encoded.bytes.size + passed.sumOf { it.size })
                 reading?.let { cloud ->
                     // The phone reads the captured pixels themselves, not the JPEG made for the wire.
                     // A copy, because the caller recycles the frame when this returns.
@@ -565,10 +579,91 @@ class GeminiLiveTransport(
         }
     }
 
-    /** The reading request for the next image, with where the user left off when there is a place. */
-    private fun readingInstruction(settings: AppSettings): String {
-        val offered = continuation?.takeIf { SystemClock.elapsedRealtime() - it.second < CloudReading.CONTINUATION_MAX_AGE_MS }?.first
-        return CloudReading.instruction(offered, settings.describeAlongsideText)
+    /** Only a link measured as too slow costs the picture quality, and it never costs reading its size. */
+    private fun encodeForUplink(bitmap: Bitmap, settings: AppSettings): LiveFrameEncoder.EncodedFrame {
+        val reading = settings.mode == AnalysisMode.TEXT_READING
+        return when (uplink.level(SystemClock.elapsedRealtime())) {
+            UplinkMeter.Level.GOOD -> encoder.encode(bitmap, settings)
+            UplinkMeter.Level.WEAK -> if (reading) encoder.encode(bitmap, 1_800, 85) else encoder.encode(bitmap, 1_024, 74)
+            UplinkMeter.Level.POOR -> if (reading) encoder.encode(bitmap, 1_800, 78) else encoder.encode(bitmap, 768, 70)
+        }
+    }
+
+    private fun pageSample(bitmap: Bitmap): FloatArray = BitmapFrames.aspectPlane(bitmap, 48).luma
+
+    /**
+     * A frame seen while a page is being read aloud. It is kept when it shows a new part of the
+     * page, and goes with the next request; see [PageFollower]. The caller keeps the bitmap.
+     */
+    fun followPage(bitmap: Bitmap, settings: AppSettings) {
+        if (!onLatest() || settings.mode != AnalysisMode.TEXT_READING) return
+        val now = SystemClock.elapsedRealtime()
+        if (!follower.due(now)) return
+        synchronized(messageLock) { if (reading?.opening != CloudReading.Opening.READING || !responseInFlight) return }
+        if (follower.offer(pageSample(bitmap), now) { encoder.encode(bitmap, 1_800, 85).bytes }) {
+            DiagnosticHub.record("LIVE_PAGE_FOLLOWED", activeTurn?.fields().orEmpty())
+        }
+    }
+
+    /**
+     * Watches a request leave the phone. An upload that stops moving is given up in seconds and the
+     * view sent again on a new connection; it used to be waited on for the whole answer deadline,
+     * and the old connection kept the rest of it in the way of the next.
+     */
+    private fun watchUpload(open: WebSocket, turn: AnalysisTurn, bytes: Int) {
+        uploadJob?.cancel()
+        val started = SystemClock.elapsedRealtime()
+        uplink.newConnection()
+        uploadJob = watchdogScope.launch {
+            while (true) {
+                val now = SystemClock.elapsedRealtime()
+                val queued = open.queueSize()
+                uplink.sample(now, queued)
+                if (queued == 0L) {
+                    synchronized(messageLock) {
+                        // The answer is due from now, and so is the end of the one it replaces.
+                        if (activeTurn === turn) lastProgressAt = maxOf(lastProgressAt, now)
+                        if (staleOutputUntilElapsedMs > 0L) staleOutputUntilElapsedMs = now + STALE_OUTPUT_WINDOW_MS
+                    }
+                    DiagnosticHub.record("LIVE_UPLOADED", turn.fields() + mapOf("bytes" to bytes, "uploadMs" to now - started,
+                        "uplink" to uplink.level(now).name, "uplinkBytesPerSecond" to uplink.bytesPerSecond))
+                    return@launch
+                }
+                if (uplink.stalledMs(now) >= UPLOAD_STALLED_MS || now - started >= UPLOAD_LIMIT_MS) {
+                    synchronized(messageLock) {
+                        if (socket !== open) return@launch
+                        DiagnosticHub.record("LIVE_UPLINK_STALLED", turn.fields() + mapOf("bytes" to bytes,
+                            "waitedMs" to now - started, "stalledMs" to uplink.stalledMs(now), "uplinkBytesPerSecond" to uplink.bytesPerSecond))
+                        networkTrouble("uplink_stalled")
+                        lookAgain()
+                        invalidateSocket("uplink_stalled")
+                    }
+                    return@launch
+                }
+                delay(60)
+            }
+        }
+    }
+
+    /** The view in front of the camera has not been answered; the next frame of it may go at once. */
+    private fun lookAgain() = synchronized(stateLock) {
+        lastAnswerHadText = false
+        emptyAnswersOnView = 0
+        lastReservedAtElapsedMs = 0L
+        lastSentAtElapsedMs = 0L
+    }
+
+    /** Twice in a while is a weak network, and the user is told that rather than left in silence. */
+    private fun networkTrouble(cause: String) {
+        val now = SystemClock.elapsedRealtime()
+        networkTroubles.addLast(now)
+        while (networkTroubles.isNotEmpty() && now - networkTroubles.first() > 45_000L) networkTroubles.removeFirst()
+        val tell = networkTroubles.size >= 2 && now - networkToldAt >= 45_000L
+        DiagnosticHub.record("LIVE_NETWORK_TROUBLE", mapOf("cause" to cause, "recent" to networkTroubles.size, "spoken" to tell))
+        if (!tell) return
+        networkToldAt = now
+        runtime.notice(SpokenNotices.WEAK_NETWORK)
+        speakNotice(SpokenNotices.WEAK_NETWORK)
     }
 
     /**
@@ -681,12 +776,15 @@ class GeminiLiveTransport(
         watchdogJob?.cancel()
         lastProgressAt = SystemClock.elapsedRealtime()
         watchdogJob = watchdogScope.launch {
+            val patience = if (model == LatestLive.MODEL) LATEST_ANSWER_DEADLINE_MS else LiveTurnPolicy.FIRST_ANSWER_DEADLINE_MS
             while (true) {
-                delay(LiveTurnPolicy.FIRST_ANSWER_DEADLINE_MS)
+                delay(if (model == LatestLive.MODEL) 500L else patience)
                 synchronized(messageLock) {
                     if (activeEpoch != epoch || activeTurn !== turn || !responseInFlight || !wireWaiting) return@launch
                     val answered = LiveTurnPolicy.answered(firstAudioSeen, firstTextSeen, toolCallSeen)
-                    val deadline = if (answered) 12_000L else LiveTurnPolicy.FIRST_ANSWER_DEADLINE_MS
+                    // Still on its way out of the phone: that wait is watchUpload's.
+                    if (model == LatestLive.MODEL && (socket?.queueSize() ?: 0L) > 0L) return@synchronized
+                    val deadline = if (answered) 12_000L else patience
                     if (SystemClock.elapsedRealtime() - lastProgressAt >= deadline) {
                         DiagnosticHub.record(if (answered) "LIVE_TURN_BOUNDARY_TIMEOUT" else "LIVE_TURN_SILENT",
                             turn.fields() + mapOf("model" to model, "deadlineMs" to deadline, "ruledOut" to false))
@@ -695,6 +793,7 @@ class GeminiLiveTransport(
                             trouble(LatestModelHealth.Trouble.SILENT, "silent_turn")
                         }
                         dropResumption()
+                        if (model == LatestLive.MODEL && !answered) lookAgain()
                         invalidateSocket("incomplete_live_turn")
                         return@launch
                     }
@@ -707,6 +806,7 @@ class GeminiLiveTransport(
     private fun markAnswered(channel: String) {
         val model = socketModel
         health.answered()
+        if (channel == "audio") { voicelessAnswers = 0; networkTroubles.clear() }
         if (answeringModels.add(model)) {
             DiagnosticHub.record("LIVE_MODEL_ANSWERED", mapOf("model" to model, "channel" to channel))
         }
@@ -728,6 +828,7 @@ class GeminiLiveTransport(
                 return@synchronized
             }
             watchdogJob?.cancel()
+            follower.clear()
             DiagnosticHub.record("LIVE_VISUAL_TURN_RETIRED", cloud.turn.fields() + mapOf(
                 "packets" to cloud.packets, "spoken" to transcript.toString().trim()))
             supersedeReading("visual_target_changed")
@@ -742,7 +843,7 @@ class GeminiLiveTransport(
         watchdogJob?.cancel()
         opticalJob?.cancel()
         activeTurn?.let { DiagnosticHub.record("LIVE_VISUAL_TURN_RETIRED", it.fields()) }
-        if (!interruptSpeech) finishReadbackAudio(generatedFully = false)
+        if (interruptSpeech) follower.clear() else finishReadbackAudio(generatedFully = false)
         synchronized(stateLock) {
             activeTurn = null
             responseInFlight = false
@@ -775,6 +876,7 @@ class GeminiLiveTransport(
         }
         watchdogJob?.cancel()
         opticalJob?.cancel()
+        follower.clear()
         audioPlayer.interrupt("user_silenced")
         synchronized(stateLock) {
             activeEpoch = audioPlayer.currentEpoch()
@@ -793,6 +895,9 @@ class GeminiLiveTransport(
         latestTicket.incrementAndGet()
         watchdogJob?.cancel()
         watchdogJob = null
+        uploadJob?.cancel()
+        follower.clear()
+        voicelessAnswers = 0
         synchronized(stateLock) {
             lastReservedAtElapsedMs = 0L
             activeTurn = null
@@ -902,9 +1007,9 @@ class GeminiLiveTransport(
                 socketModel = model
                 keyFingerprint = fingerprint
                 transportSessionId = UUID.randomUUID().toString()
-                val attempt = Attempt()
+                val attempt = Attempt(mode)
                 val request = Request.Builder().url(LIVE_ENDPOINT).header("x-goog-api-key", apiKey).build()
-                socket = (socketFactory ?: client).newWebSocket(request, listener(fingerprint, model, mode, deferred, attempt))
+                socket = sockets.newWebSocket(request, listener(fingerprint, model, mode, deferred, attempt))
                 DiagnosticHub.record(
                     "LIVE_SOCKET_CONNECTING",
                     mapOf(
@@ -917,12 +1022,12 @@ class GeminiLiveTransport(
                 currentAttempt = attempt
             }
         }
-        val connected = withTimeoutOrNull(LIVE_SETUP_TIMEOUT_MS) { ready.await() } == true
+        val patience = if (model == LatestLive.MODEL) LATEST_SETUP_TIMEOUT_MS else LIVE_SETUP_TIMEOUT_MS
+        val connected = withTimeoutOrNull(patience) { ready.await() } == true
         if (!connected) {
             if (!ready.isCompleted) {
                 ready.complete(false)
-                // The socket opened and the setup went out, and the server never said a word.
-                if (currentAttempt?.setup != null) trouble(LatestModelHealth.Trouble.CLOSED, "setup_timeout")
+                if (model == LatestLive.MODEL) synchronized(messageLock) { networkTrouble("setup_timeout") }
             }
             synchronized(socketLock) { lastSetupFailureAtElapsedMs = SystemClock.elapsedRealtime() }
             refuseReadingModel(model, "setup_failed")
@@ -932,7 +1037,7 @@ class GeminiLiveTransport(
                 "LIVE_SETUP_FAILED",
                 mapOf(
                     "model" to model,
-                    "timeoutMs" to LIVE_SETUP_TIMEOUT_MS,
+                    "timeoutMs" to patience,
                     "transportSessionId" to transportSessionId,
                     "connectFailures" to connectFailures.get(),
                 ),
@@ -942,7 +1047,7 @@ class GeminiLiveTransport(
     }
 
     /** One connection attempt, judged at most once whichever of its failure signals comes first. */
-    private inner class Attempt {
+    private inner class Attempt(val mode: AnalysisMode) {
         private val judged = AtomicBoolean(false)
         /** The server accepted the setup; a later close is about the conversation, not the setup. */
         @Volatile var established = false
@@ -1174,9 +1279,10 @@ class GeminiLiveTransport(
         }
     }
 
-    private fun activeSetupMode(attempt: Attempt): AnalysisMode =
-        if (attempt.setup?.optJSONObject("setup")?.has("tools") == true) AnalysisMode.TEXT_READING
-        else AnalysisMode.SCENE_DESCRIPTION
+    private fun activeSetupMode(attempt: Attempt): AnalysisMode = attempt.mode
+
+    private fun usesTool(model: String, mode: AnalysisMode) =
+        model != LatestLive.MODEL && LiveTurnPolicy.declaresReadingTool(mode)
 
     /** Only the newest model's setup is corrected; the previous models keep their own rules. */
     private fun corrections(model: String, mode: AnalysisMode): LiveSetupCorrections =
@@ -1323,18 +1429,21 @@ class GeminiLiveTransport(
             return "superseded_turn_closed"
         }
         if (staleOutputUntilElapsedMs > 0L) {
-            val expired = SystemClock.elapsedRealtime() > staleOutputUntilElapsedMs
+            val expired = SystemClock.elapsedRealtime() > staleOutputUntilElapsedMs && (socket?.queueSize() ?: 0L) == 0L
             if (boundary || expired) {
                 staleOutputUntilElapsedMs = 0L
                 // The old turn's turnComplete follows its interruption; it is not this turn's end.
                 if (wasInterrupted && !turnClosed) staleTurnCompletePending = true
-                if (!boundary && staleMessages > 0 && socketModel == LatestLive.MODEL && !reopensToSupersede) {
-                    reopensToSupersede = true
-                    DiagnosticHub.record("LIVE_SUPERSEDE_NEEDS_NEW_SESSION", mapOf("model" to socketModel, "staleMessages" to staleMessages))
-                }
                 DiagnosticHub.record("LIVE_SUPERSEDED_BOUNDARY", mapOf("seen" to boundary, "expired" to expired,
                     "interrupted" to wasInterrupted, "turnComplete" to turnClosed))
                 if (boundary) return "superseded_boundary"
+                if (socketModel == LatestLive.MODEL && staleMessages > 0) {
+                    // It is still giving the old answer, so the new request never reached it. In the
+                    // build-98 field test the rest of the old page was then played as the new one.
+                    lookAgain()
+                    invalidateSocket("superseded_answer_went_on")
+                    return "dropped_as_superseded"
+                }
             } else {
                 // The superseded page's last packets; the new turn's answer comes after the boundary.
                 staleMessages++
@@ -1778,11 +1887,13 @@ class GeminiLiveTransport(
         serverTurnOpen = false
         val cloud = reading
         val unanswered = !LiveTurnPolicy.answered(firstAudioSeen, firstTextSeen, toolCallSeen)
+        audioPlayer.answerArrived(activeEpoch)
         if (!answerable(turn)) {
             cloud?.let { endReadingInput(it, generatedFully = false) }
             finishReading(false)
             return
         }
+        if (askForTheVoice(turn, cloud, unanswered)) return
         if (cloud == null) {
             if (activeMode == AnalysisMode.SCENE_DESCRIPTION) rememberScene(turn, transcript.toString())
             responseInFlight = false
@@ -1799,6 +1910,16 @@ class GeminiLiveTransport(
         } else {
             val said = transcript.toString()
             settleOpening(cloud, final = true)
+            if (socketModel == LatestLive.MODEL) {
+                // No tool on this model: what it said is what is checked against the phone's reading.
+                cloud.reported = said.lines().map(String::trim).filter(String::isNotEmpty)
+                // A status that came without sound is heard all the same, in the same voice.
+                if (speechEnabled && !cloud.suppressed && cloud.packets == 0) when (cloud.opening) {
+                    CloudReading.Opening.NO_TEXT -> speakNotice(SpokenNotices.NO_TEXT)
+                    CloudReading.Opening.COME_CLOSER -> speakNotice(SpokenNotices.COME_CLOSER)
+                    else -> Unit
+                }
+            }
             cloud.transcript = said.trim()
             cloud.foundText = CloudReading.foundText(said, cloud.reported)
             endReadingInput(cloud, generatedFully = true)
@@ -1827,6 +1948,41 @@ class GeminiLiveTransport(
         DiagnosticHub.record("LIVE_TURN_COMPLETE", turn.fields() + mapOf("mode" to activeMode.name,
             "model" to socketModel, "withoutOutput" to unanswered,
             "spoken" to DiagnosticHub.text(transcript.toString().trim())))
+    }
+
+    /**
+     * The newest model sometimes answers in writing only. What it wrote is not what the user hears,
+     * so it is asked, on the same session, to say it; if that fails too, the view is looked at again
+     * on a new one. Returns true while the turn goes on. Status phrases have kept clips of their own.
+     */
+    private fun askForTheVoice(turn: AnalysisTurn, cloud: CloudTurn?, unanswered: Boolean): Boolean {
+        if (socketModel != LatestLive.MODEL || !speechEnabled || firstAudioSeen) return false
+        val written = transcript.toString()
+        if (cloud != null) {
+            if (cloud.suppressed || cloud.looped) return false
+            val kind = CloudReading.opening(written, final = true)
+            if (!unanswered && kind != CloudReading.Opening.READING) return false
+        } else if (!unanswered && written.isBlank()) return false
+        // Just after sending, an empty end belongs to the answer this turn replaced.
+        if (unanswered && turn.submittedAtNanos?.let { SystemClock.elapsedRealtimeNanos() - it < STALE_BOUNDARY_NANOS } == true) return false
+        val again = saidAgain !== turn
+        DiagnosticHub.record("LIVE_ANSWER_WITHOUT_SOUND", turn.fields() + mapOf("model" to socketModel,
+            "askedAgain" to again, "written" to DiagnosticHub.text(written.trim())))
+        if (again && socket?.send(LiveFrameMessages.turn(if (cloud != null) CloudReading.SAY_IT_ALOUD else
+                "No sound reached the user. Say the description of the last image aloud now, in Arabic.")) == true) {
+            saidAgain = turn
+            synchronized(stateLock) { resetTurnOutputLocked() }
+            cloud?.let { it.opening = CloudReading.Opening.UNDECIDED; it.transcript = "" }
+            wireWaiting = true
+            serverTurnOpen = true
+            watchFirstAnswer(turn, activeEpoch, socketModel)
+            return true
+        }
+        if (++voicelessAnswers > 2) return false
+        trouble(LatestModelHealth.Trouble.EMPTY, "answer_without_sound")
+        lookAgain()
+        invalidateSocket("answer_without_sound")
+        return true
     }
 
     private fun finishReading(delivered: Boolean) {
@@ -1892,7 +2048,8 @@ class GeminiLiveTransport(
             speech.put("voiceConfig", JSONObject().put("prebuiltVoiceConfig", JSONObject().put("voiceName", voice)))
         }
         if (speech.length() > 0) generationConfig.put("speechConfig", speech)
-        val reading = LiveTurnPolicy.declaresReadingTool(mode)
+        val tool = usesTool(model, mode)
+        val latest = model == LatestLive.MODEL
         val setup = JSONObject()
             .put("model", "models/$model")
             .put("generationConfig", generationConfig)
@@ -1903,8 +2060,11 @@ class GeminiLiveTransport(
                     JSONArray().put(
                         JSONObject().put(
                             "text",
-                            (if (reading) CloudReading.SYSTEM_INSTRUCTION else SYSTEM_INSTRUCTION) +
-                                if (model == LatestLive.MODEL) LatestLive.CLOUD_RULES else "",
+                            when {
+                                mode != AnalysisMode.TEXT_READING -> SYSTEM_INSTRUCTION
+                                latest -> CloudReading.VOICE_ONLY_INSTRUCTION
+                                else -> CloudReading.SYSTEM_INSTRUCTION
+                            } + if (latest) LatestLive.CLOUD_RULES else "",
                         ),
                     ),
                 ),
@@ -1917,11 +2077,13 @@ class GeminiLiveTransport(
                     .put("triggerTokens", LiveTurnPolicy.compressionTriggerTokens(mode))
                     .put("slidingWindow", JSONObject().put("targetTokens", LiveTurnPolicy.compressionTargetTokens(mode))),
             )
-            // Must be present or the server never sends a resumption update at all.
-            .put("sessionResumption", resumption)
             // The description's text, and the words of a reading, which say where a moved camera resumes.
             .put("outputAudioTranscription", JSONObject())
-        if (reading) setup.put("tools", LiveReadingTool.declaration())
+        // Must be present or the server never sends a resumption update at all. The newest model is not
+        // asked to resume: neither mode reads from a session's memory, and after a connection was lost
+        // the server still counted the old one as present and refused the handle with the session.
+        if (!latest) setup.put("sessionResumption", resumption)
+        if (tool) setup.put("tools", LiveReadingTool.declaration())
         return corrections(model, mode).apply(JSONObject().put("setup", setup))
     }
 
@@ -1949,7 +2111,9 @@ class GeminiLiveTransport(
     private fun closeSocketLocked(reason: String) {
         socket?.let { open ->
             closedByApp.add(open)
-            open.close(NORMAL_CLOSE_CODE, reason)
+            // A polite close waits for everything queued to leave first: a stalled upload would go on
+            // filling the link in front of the connection that replaces it.
+            if (open.queueSize() > 0L) open.cancel() else open.close(NORMAL_CLOSE_CODE, reason)
         }
         socket = null
         setupReady = null
@@ -2057,6 +2221,16 @@ class GeminiLiveTransport(
 
         /** A first handshake can be slow; four seconds abandoned a model mid-handshake on 2026-09-25. */
         private const val LIVE_SETUP_TIMEOUT_MS = 8_000L
+
+        /** Room for the later of the racing connections; see LiveConnector. */
+        private const val LATEST_SETUP_TIMEOUT_MS = 12_000L
+
+        /** Counted from when the request has left the phone. The slowest good answer in the build-98 field test took 5 s. */
+        private const val LATEST_ANSWER_DEADLINE_MS = 7_000L
+
+        /** An upload that has not moved for this long is given up. */
+        private const val UPLOAD_STALLED_MS = 3_000L
+        private const val UPLOAD_LIMIT_MS = 15_000L
         private const val LIVE_VIDEO_INTERVAL_MS = 1_000L
         private const val NORMAL_CLOSE_CODE = 1000
         private val SAMPLE_RATE_REGEX = Regex("rate=(\\d+)", RegexOption.IGNORE_CASE)

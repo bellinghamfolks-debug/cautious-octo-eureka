@@ -67,9 +67,39 @@ internal object CloudReading {
             "After you have finished speaking, call report_visible_text once with the exact lines " +
             "you read, character for character; it is used only to check numbers."
 
-    /** The text that goes with one image. */
-    fun instruction(continuation: Continuation?, describe: Boolean): String {
+    /**
+     * What the newest model is told. It is given no tool: with one, it took "read this" for done
+     * once it had reported the text, and never spoke. In the build-98 field test four whole pages
+     * ended that way, in front of a user who heard nothing for up to half a minute.
+     */
+    val VOICE_ONLY_INSTRUCTION: String = SYSTEM_INSTRUCTION
+        .replace(" Never put «لا يوجد نص» or «النص صغير» in report_visible_text.", "")
+        .replace(" After you have finished speaking, call report_visible_text once with the exact lines " +
+            "you read, character for character; it is used only to check numbers.", "") +
+        " EXACTNESS. Your voice is the only way the user learns what is printed, so say only what you can see. " +
+        "Where a line or sentence is cut by the edge of the image, stop at the last word that is fully visible: " +
+        "never finish it from knowledge, and never add a closing sentence of your own. " +
+        "Print you cannot make out letter by letter is skipped or called «غير واضح»; never guess it from the " +
+        "product or the logo, and never say it in another language than the print. " +
+        "Say «النص صغير، قرّب قليلًا» only when you can see that there is print; an object without print is «لا يوجد نص». " +
+        "On an energy or rating label, after the title say the class the arrow points to, such as «الفئة د», then each " +
+        "value with its heading and unit, one column after another; where such a label prints the same heading or unit " +
+        "in two languages, say it once, in Arabic."
+
+    /** Sent when an answer came as text without a sound. */
+    const val SAY_IT_ALOUD = "No sound reached the user. Read the text of the last image aloud now, from its beginning, " +
+        "under the same rules. Speak; do not answer in writing and do not mention this message."
+
+    /** The text that goes with one image, or with [pages] images of one page the camera moved along. */
+    fun instruction(continuation: Continuation?, describe: Boolean, pages: Int = 1): String {
         val place = when {
+            continuation != null && pages > 1 ->
+                "These $pages images show one page in the order the camera moved along it; the last is the view now. " +
+                    "The user has heard the page up to these words: " + quote(continuation.heardTail) +
+                    ". Find them, and read aloud everything printed after them, through all the images in page order, " +
+                    "each line once: lines that two images share are not repeated, and nothing already heard is. " +
+                    "If those words are in none of the images, read only the last image from its beginning. " +
+                    "If nothing follows them, say only «نفس النص». Never continue from memory."
             continuation == null -> "Read the text in this image from the beginning."
             continuation.finished ->
                 "The previous image's text was read to its end and the user heard all of it; it " +

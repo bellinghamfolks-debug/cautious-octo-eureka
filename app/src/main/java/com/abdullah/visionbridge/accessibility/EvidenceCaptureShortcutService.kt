@@ -111,7 +111,7 @@ class EvidenceCaptureShortcutService : AccessibilityService() {
         val moved = ModeControl.advance()
         DiagnosticHub.record("MODE_SHORTCUT_PRESSED", mapOf("source" to source, "applied" to moved))
         if (!moved) {
-            container?.tts?.speakUrgentNotice(ModeControl.NOT_SHARING)
+            container?.notices?.say(ModeControl.NOT_SHARING)
             container?.runtime?.notice(ModeControl.NOT_SHARING)
         }
     }

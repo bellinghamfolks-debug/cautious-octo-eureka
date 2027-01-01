@@ -55,13 +55,35 @@ class AppContainer(context: Context) {
     /** Plays a short sample of a Gemini voice for the settings screen. */
     val voicePreview by lazy { com.abdullah.visionbridge.data.gemini.VoicePreview(apiKeyStore) }
 
+    @Volatile private var noticeChoice = com.abdullah.visionbridge.data.gemini.NoticeVoice.Choice(null, 1f, false)
+
+    /** The app's own sentences in the chosen Gemini voice; the phone's voice only until they are kept. */
+    val notices by lazy {
+        com.abdullah.visionbridge.data.gemini.NoticeVoice(
+            keys = apiKeyStore,
+            folder = java.io.File(appContext.noBackupFilesDir, "notice-voice"),
+            sentences = com.abdullah.visionbridge.capture.SpokenNotices.ALL,
+            choice = { noticeChoice },
+            phoneVoice = { text -> tts.speakUrgentNotice(text) },
+        )
+    }
+
+    /** Follows the voice, speed and model chosen in settings; a new voice fetches its own sentences. */
+    suspend fun followNoticeVoice() = settingsRepository.settings.collect { settings ->
+        val next = com.abdullah.visionbridge.data.gemini.NoticeVoice.Choice(settings.liveVoice, settings.speechRate, settings.previousModels)
+        val otherVoice = next.copy(speed = noticeChoice.speed) != noticeChoice
+        noticeChoice = next
+        if (otherVoice) notices.prepare(afterMs = 4_000)
+    }
+
     val liveTransport by lazy {
         GeminiLiveTransport(
             runtime, apiKeyStore, liveAudio,
             opticalEvidence = { image, onLine -> readOptical(image, onLine) },
-            speakNotice = { warning -> tts.speakUrgentNotice(warning) },
+            speakNotice = { notice -> notices.say(notice) },
         )
     }
     val coordinator = FrameBoundCoordinator(FrameTurnTransport(CellularNetworkManager(appContext)),
-        localOcrEngine,apiKeyStore,tts,runtime,PaddleOcrEngine(appContext,advisoryProfile=true))
+        localOcrEngine,apiKeyStore,tts,runtime,PaddleOcrEngine(appContext,advisoryProfile=true),
+        announce = { notice -> notices.say(notice) })
 }

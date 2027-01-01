@@ -37,6 +37,7 @@ class EsightShareLayout private constructor(
                 val controls = listOf(1164 to 168, 1259 to 326, 1166 to 541, 1120 to 278, 1120 to 406)
                 if (controls.count { (x,y) -> yellow(x,y) } < 3) continue
                 if (listOf(662 to 28, 674 to 577, 1060 to 332).count { (x,y) -> plane.luma[index(x,y)] < 38 } < 2) continue
+                if (height > width && !letterboxed(plane, bounds)) continue
                 fun green(x: Int, y: Int): Boolean {
                     val i = index(x,y)
                     return plane.chromaRed[i] < 108 && plane.chromaBlue[i] < 111 && plane.luma[i] > 55
@@ -46,6 +47,22 @@ class EsightShareLayout private constructor(
                     green(54,130) || green(74,163) || green(55,192))
             }
             return null
+        }
+
+        /**
+         * A landscape app shown in an upright frame has nothing but black above and below it. The
+         * eSight app's own home screen does not: its large yellow cards fell on three of the five
+         * control positions, and the menu was sent to the cloud as the glasses' view.
+         */
+        private fun letterboxed(plane: ImagePlane, bounds: Viewport.Rect): Boolean {
+            var lit = 0
+            var all = 0
+            for (y in 0 until plane.height) {
+                val row = (y + .5f) / plane.height
+                if (row > bounds.top - .02f && row < bounds.bottom + .02f) continue
+                for (x in 0 until plane.width) { all++; if (plane.luma(x, y) > 40) lit++ }
+            }
+            return all == 0 || lit <= all * .03
         }
     }
 }

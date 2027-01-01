@@ -177,11 +177,11 @@ class MediaProjectionService : Service() {
             // to learn that the app had stopped working. It is spoken on the engine's own scope,
             // which outlives this service.
             val message = when {
-                companionStopped -> "أوقف Android مشاركة الشاشة. لعودة الرفيق المبصر افتح التطبيق وابدأ من جديد."
+                companionStopped -> COMPANION_STOPPED_MESSAGE
                 screenWentOff -> SCREEN_LOCK_STOPPED_MESSAGE
                 else -> PROJECTION_STOPPED_MESSAGE
             }
-            container.tts.speakUrgentNotice(message)
+            container.notices.say(message)
             container.runtime.stopped(message)
             stopSelf()
         }
@@ -220,6 +220,7 @@ class MediaProjectionService : Service() {
                 captureHandler?.post { applyCaptureSettings(newSettings) }
             }
         }
+        container.notices.prepare()
         DiagnosticHub.record("CAPTURE_SERVICE_CREATED")
     }
 
@@ -407,7 +408,7 @@ class MediaProjectionService : Service() {
                 prewarmReadingVerification(activeSettings)
             }
             ModeControl.attach(modeSwitcher, currentMode())
-            FloatingModeButton.show(this) { message -> container.tts.speakUrgentNotice(message) }
+            FloatingModeButton.show(this) { message -> container.notices.say(message) }
             DiagnosticHub.record(
                 "PROJECTION_STARTED",
                 settingsMap(activeSettings) + mapOf(
@@ -484,7 +485,7 @@ class MediaProjectionService : Service() {
         } catch (_: SecurityException) {
             companionCapture = false
             container.runtime.notice(COMPANION_MICROPHONE_REFUSED)
-            container.tts.speakUrgentNotice(COMPANION_MICROPHONE_REFUSED)
+            container.notices.say(COMPANION_MICROPHONE_REFUSED)
             false
         }
     }
@@ -543,22 +544,22 @@ class MediaProjectionService : Service() {
                 }
             }
             container.runtime.notice(mode.announcement)
-            container.tts.speakUrgentNotice(mode.announcement)
+            container.notices.say(mode.announcement)
         }
 
         override fun hush() {
             val companion = companionSession
             val message = if (companionCapture && companion != null) {
-                if (companion.toggleMicrophone()) "الميكروفون مغلق. اضغط مطوّلًا لفتحه." else "الميكروفون مفتوح."
+                if (companion.toggleMicrophone()) SpokenNotices.MICROPHONE_CLOSED else SpokenNotices.MICROPHONE_OPEN
             } else {
                 // Stops what is being said and does not read the same view again.
                 container.coordinator.stopSpeech()
                 container.liveTransport.silence()
-                "تم الإسكات."
+                SpokenNotices.SILENCED
             }
             DiagnosticHub.record("MODE_BUTTON_HUSH", mapOf("companion" to companionCapture))
             container.runtime.notice(message)
-            container.tts.speakUrgentNotice(message)
+            container.notices.say(message)
         }
     }
 
@@ -575,7 +576,7 @@ class MediaProjectionService : Service() {
                     if (companionSession === session && container.runtime.state.value.status == message &&
                         now - lastAudibleNotice >= 30_000) {
                         lastAudibleNotice = now
-                        container.tts.speakUrgentNotice(message)
+                        container.notices.say(message)
                     }
                 }
             }
@@ -585,7 +586,7 @@ class MediaProjectionService : Service() {
             previousModels = { activeSettings.previousModels },
             announce = { message ->
                 container.runtime.notice(message)
-                container.tts.speakUrgentNotice(message)
+                container.notices.say(message)
             },
             chooseVoice = { chosen -> serviceScope.launch { container.settingsRepository.setLiveVoice(chosen) } },
             terminal = { reason ->
@@ -593,7 +594,7 @@ class MediaProjectionService : Service() {
                 if (companionSession === session) {
                     releaseProjection(true, "companion_unavailable")
                     container.runtime.stopped(reason)
-                    container.tts.speakUrgentNotice(reason)
+                    container.notices.say(reason)
                     stopSelf()
                 }
             }
@@ -645,6 +646,11 @@ class MediaProjectionService : Service() {
                 // user switched on for a field test: then its screen timeline is kept like the others.
                 if (com.abdullah.visionbridge.data.diagnostics.DiagnosticProfile.comprehensive) {
                     DiagnosticHub.timelineFrame(source, frameId, mapOf("mode" to "COMPANION"))
+                }
+                if (repairIfDisplaced(source)) {
+                    source.recycle()
+                    session.obscuredView()
+                    return
                 }
                 val view = cropToViewport(source, trace, privateSession = true)
                 if (view == null) {
@@ -744,6 +750,8 @@ class MediaProjectionService : Service() {
             bitmap.recycle()
             return
         }
+
+        if (repairIfDisplaced(bitmap)) { bitmap.recycle(); return }
 
         // Measure quality and focus on the same pixels that will reach either reader.
         val view = cropToViewport(bitmap, trace) ?: return
@@ -922,6 +930,8 @@ class MediaProjectionService : Service() {
             )
             val ticket = container.liveTransport.reserveFrame(settings)
             if (ticket == null) {
+                // A page being read is followed: what passes the camera meanwhile is read next.
+                if (!scene) container.liveTransport.followPage(view, settings)
                 DiagnosticHub.record(
                     "FRAME_SKIPPED",
                     trace.fields(
@@ -1262,6 +1272,11 @@ class MediaProjectionService : Service() {
             )
             return
         }
+        applyCaptureSize(display, width, height)
+        DiagnosticHub.record("CAPTURE_RESIZE_APPLIED", mapOf("width" to width, "height" to height))
+    }
+
+    private fun applyCaptureSize(display: VirtualDisplay, width: Int, height: Int) {
         frameClock.reset()
         val newReader = createImageReader(width, height)
         // Attach before publishing, so a failure here leaves the working reader in place.
@@ -1275,7 +1290,81 @@ class MediaProjectionService : Service() {
         appliedCaptureHeight = height
         lastResizeAtElapsedMs = SystemClock.elapsedRealtime()
         resetFrameState()
-        DiagnosticHub.record("CAPTURE_RESIZE_APPLIED", mapOf("width" to width, "height" to height))
+    }
+
+    private var displacementCheckedAt = 0L
+    private var displacedSince: Long? = null
+    private var displacementRepairs = 0
+    private var displacementRepairAt = 0L
+
+    /**
+     * Looks for a picture the system still draws for the orientation before the last rotation, and
+     * makes it lay the mirror out again; see [DisplacedCapture]. True while the picture is displaced:
+     * such a frame shows a strip of the glasses' view and must not be taken for a missing one.
+     *
+     * Runs on the capture thread. The one virtual display is kept throughout.
+     */
+    private fun repairIfDisplaced(frame: Bitmap): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        if (now - displacementCheckedAt < DISPLACEMENT_CHECK_MS) return displacedSince != null
+        displacementCheckedAt = now
+        val displaced = com.abdullah.visionbridge.capture.vision.DisplacedCapture.detect(
+            BitmapFrames.aspectPlane(frame), frame.width, frame.height)
+        if (!displaced) {
+            displacedSince?.let { since ->
+                DiagnosticHub.record("CAPTURE_DISPLACEMENT_REPAIRED", mapOf("repairs" to displacementRepairs,
+                    "displacedMs" to now - since))
+            }
+            displacedSince = null
+            displacementRepairs = 0
+            return false
+        }
+        if (displacedSince == null) {
+            displacedSince = now
+            DiagnosticHub.record("CAPTURE_DISPLACED", mapOf("width" to frame.width, "height" to frame.height,
+                "sinceLastResizeMs" to now - lastResizeAtElapsedMs))
+        }
+        val wait = if (displacementRepairs < 6) 600L else 5_000L
+        if (now - displacementRepairAt >= wait) {
+            displacementRepairAt = now
+            captureHandler?.post { repairDisplacement() }
+        }
+        return true
+    }
+
+    /** Three ways to make the system compute the mirror's layout again, from the lightest to the heaviest. */
+    private fun repairDisplacement() {
+        val display = virtualDisplay ?: return
+        val width = appliedCaptureWidth
+        val height = appliedCaptureHeight
+        if (width <= 0 || height <= 0) return
+        val step = displacementRepairs++ % 3
+        val density = resources.displayMetrics.densityDpi
+        val done = runCatching {
+            when (step) {
+                // The same size is not a change to the system; another density is.
+                0 -> {
+                    display.resize(width, height, density - 1)
+                    display.resize(width, height, density)
+                }
+                1 -> {
+                    display.setSurface(null)
+                    applyCaptureSize(display, width, height)
+                }
+                else -> {
+                    display.resize(height, width, density)
+                    captureHandler?.postDelayed({
+                        if (virtualDisplay === display && appliedCaptureWidth == width) {
+                            runCatching { applyCaptureSize(display, width, height) }
+                                .onFailure { DiagnosticHub.failure("CAPTURE_DISPLACEMENT_REPAIR", it) }
+                        }
+                    }, 120)
+                }
+            }
+        }
+        done.exceptionOrNull()?.let { DiagnosticHub.failure("CAPTURE_DISPLACEMENT_REPAIR", it) }
+        DiagnosticHub.record("CAPTURE_DISPLACEMENT_REPAIR", mapOf("step" to step, "accepted" to done.isSuccess,
+            "width" to width, "height" to height))
     }
 
     /**
@@ -1437,7 +1526,7 @@ class MediaProjectionService : Service() {
                 val today = System.currentTimeMillis() / 86_400_000L
                 if (prefs.getLong(ADVICE_SPOKEN_DAY, -1L) != today) {
                     prefs.edit().putLong(ADVICE_SPOKEN_DAY, today).apply()
-                    container.tts.speakUrgentNotice(SCREEN_KEEPER_ADVICE)
+                    container.notices.say(SCREEN_KEEPER_ADVICE)
                 }
             }
         }
@@ -1667,7 +1756,7 @@ class MediaProjectionService : Service() {
                 "framesHeld" to container.diagnostics.evidenceStore.frameCount(),
             ),
         )
-        container.tts.speakUrgentNotice(action.announcement)
+        container.notices.say(action.announcement)
         container.runtime.notice(action.announcement)
         // Applied to the in-memory copy at once so the notification's label follows the press
         // rather than the DataStore write, and so a second press a moment later reads the state the
@@ -1787,6 +1876,13 @@ class MediaProjectionService : Service() {
         private const val VISUAL_FEED_RECOVERING_MESSAGE =
             "الصورة الواردة سوداء. يعيد VisionBridge تهيئة مشاركة الشاشة الآن. إن استمرت المشكلة، أوقف Share Your View ثم فعّله من جديد."
 
+        private const val COMPANION_STOPPED_MESSAGE =
+            "أوقف Android مشاركة الشاشة. لعودة الرفيق المبصر افتح التطبيق وابدأ من جديد."
+
+        /** What this service can say aloud, fetched once in the user's Gemini voice. */
+        internal val SPOKEN: List<String> get() = listOf(COMPANION_STOPPED_MESSAGE, PROJECTION_STOPPED_MESSAGE,
+            SCREEN_LOCK_STOPPED_MESSAGE, COMPANION_MICROPHONE_REFUSED, SCREEN_KEEPER_ADVICE)
+
         private const val PROJECTION_STOPPED_MESSAGE =
             "أوقف Android مشاركة الشاشة، لذلك توقفت القراءة. افتح VisionBridge واضغط ابدأ الالتقاط للسماح بها من جديد."
 
@@ -1796,6 +1892,7 @@ class MediaProjectionService : Service() {
         /** Upper bound on the screen hold, so a lost release can never pin the screen on for good. */
         private const val SCREEN_HOLD_LIMIT_MS = 4 * 60 * 60 * 1000L
         private const val RESUME_NOTIFICATION_ID = 4107
+        private const val DISPLACEMENT_CHECK_MS = 250L
         const val COMPANION_MICROPHONE_REFUSED = "تعذر فتح الميكروفون للرفيق من هنا. افتح VisionBridge واختر الرفيق من شاشته."
         /** Shown once per process and spoken once a day when nothing can keep the display on. */
         const val SCREEN_KEEPER_ADVICE = "حتى لا تنطفئ الشاشة وتتوقف القراءة، فعّل اختصار VisionBridge في إعدادات تسهيل الاستخدام، أو اسمح له بالظهور فوق التطبيقات."

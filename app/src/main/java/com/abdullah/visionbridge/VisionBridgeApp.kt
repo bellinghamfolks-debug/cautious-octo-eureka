@@ -31,6 +31,8 @@ class VisionBridgeApp : Application() {
                 .collect { enabled -> DiagnosticHub.setEvidenceCapture(enabled) }
         }
 
+        scope.launch { container.followNoticeVoice() }
+
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
             DiagnosticHub.recordFatalBlocking(error)

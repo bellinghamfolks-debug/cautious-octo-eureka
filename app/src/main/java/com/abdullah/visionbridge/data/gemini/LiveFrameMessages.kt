@@ -5,9 +5,12 @@ import org.json.JSONObject
 
 /** A single ordered Content binds the JPEG and the visual request on the wire. */
 internal object LiveFrameMessages {
-    fun turn(instruction: String, jpeg: String? = null): String {
+    fun turn(instruction: String, jpeg: String? = null): String = pages(instruction, listOfNotNull(jpeg))
+
+    /** Several pictures of one page, in the order the camera passed over it. */
+    fun pages(instruction: String, jpegs: List<String>): String {
         val parts = JSONArray()
-        if (jpeg != null) parts.put(JSONObject().put("inlineData",
+        for (jpeg in jpegs) parts.put(JSONObject().put("inlineData",
             JSONObject().put("mimeType", "image/jpeg").put("data", jpeg)))
         parts.put(JSONObject().put("text", instruction))
         val content = JSONObject().put("role", "user").put("parts", parts)

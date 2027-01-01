@@ -29,7 +29,8 @@ import kotlin.math.sqrt
 /** A single analysis lane; speech never owns its capacity. The service owns one pending candidate. */
 class FrameBoundCoordinator(private val transport: FrameTurnTransport, private val local: PaddleOcrEngine,
                             private val keys: ApiKeyStore, private val tts: BilingualTtsEngine,
-                            private val runtime: CaptureRuntime, private val advisoryLocal: PaddleOcrEngine) {
+                            private val runtime: CaptureRuntime, private val advisoryLocal: PaddleOcrEngine,
+                            private val announce: (String) -> Unit = tts::speakUrgentNotice) {
     data class Candidate(val turn: AnalysisTurn,val trace: DiagnosticTrace,val settings: AppSettings,
                          val quality: QualityRetryPolicy.Quality,val blackRatio: Double,val change: Double,
                          val compensatedDifference:Double?,val chromaDifference:Double?)
@@ -317,10 +318,10 @@ class FrameBoundCoordinator(private val transport: FrameTurnTransport, private v
     }
     suspend fun speakNotice(message:String)=tts.speakFeedback(message)
     fun imageAvailable() = availability.available()
-    fun imageUnavailable(message:String="الصورة غير متاحة") {
+    fun imageUnavailable(message:String=SpokenNotices.IMAGE_UNAVAILABLE) {
         if(!availability.missing())return
         onVisualTargetChanged(true)
-        runtime.notice(message);tts.speakUrgentNotice(message)
+        runtime.notice(message);announce(message)
         DiagnosticHub.record("IMAGE_UNAVAILABLE_ANNOUNCED",mapOf("visualGeneration" to gate.generation()))
     }
     fun stopSpeech()=onVisualTargetChanged(true)
