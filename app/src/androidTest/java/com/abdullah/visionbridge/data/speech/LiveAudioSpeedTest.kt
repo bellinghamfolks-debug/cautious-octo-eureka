@@ -14,7 +14,8 @@ class LiveAudioSpeedTest {
         try {
             player.setSpeed(1.5f)
             val epoch = player.currentEpoch()
-            player.enqueue(epoch, ByteArray(24_000), 24_000)
+            // Four seconds in hand: with less than it needs, the player eases below the chosen speed.
+            player.enqueue(epoch, ByteArray(192_000), 24_000)
             var applied: Float? = null
             repeat(40) { if (applied == null) { Thread.sleep(50); applied = player.appliedSpeed } }
             assertNotNull("a track was created for the audio", applied)

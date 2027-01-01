@@ -101,6 +101,7 @@ internal class CompanionAudio(
 
     override fun setSpeed(rate: Float) {
         speed = rate.coerceIn(0.5f, 2f)
+        pacedGeneration = -1L
         player?.let(::applySpeed)
     }
 
@@ -114,7 +115,7 @@ internal class CompanionAudio(
 
     private val pace = PlaybackPace()
     private var pacedAt = 0L
-    private var pacedGeneration = -1L
+    @Volatile private var pacedGeneration = -1L
     private var pacedSpeed = 1f
     private var writtenFrames = 0L
     @Volatile private var answerWhole = false

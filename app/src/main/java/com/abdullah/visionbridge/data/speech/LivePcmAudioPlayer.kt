@@ -349,6 +349,8 @@ class LivePcmAudioPlayer : LiveAudioOutput {
         if (kotlin.math.abs(wanted - speed) < 0.01f) return
         speed = wanted
         synchronized(trackLock) {
+            // A new choice is heard at once, not approached in steps from the old one.
+            pace.restart(wanted)
             val track = audioTrack ?: return
             // A low-latency track may refuse a time-stretch; it is then rebuilt for the next packet.
             if (!applySpeed(track)) releaseTrackLocked("speed_changed")
