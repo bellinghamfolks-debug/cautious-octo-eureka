@@ -78,4 +78,21 @@ class DiagnosticExportPartsTest {
         assertTrue(DiagnosticExportParts.priority("e/s/reading-abc.wav") < DiagnosticExportParts.priority("e/s/inputs-0001.mp4"))
         assertTrue(DiagnosticExportParts.priority("e/s/timeline-0001.mp4") < DiagnosticExportParts.priority("e/s/audio-companion-mic-0001.wav"))
     }
+
+    /** Mixing compression levels in one archive damages it on some Android versions: media is stored as it is. */
+    @Test fun mediaIsStoredUntouchedAndEveryEntryOpens() {
+        val full = bundle()
+        val files = DiagnosticExportParts.split(full, dir, 2_000_000L) + DiagnosticExportParts.compact(full, File(dir, "c"), 3_000_000L)
+        ZipFile(full).use { original ->
+            files.forEach { file -> ZipFile(file).use { zip ->
+                zip.entries().toList().filter { it.name != "PART_INFO.txt" }.forEach { entry ->
+                    assertEquals(entry.name, if (EvidenceExportSelection.isMedia(entry.name)) ZipEntry.STORED else ZipEntry.DEFLATED, entry.method)
+                    assertTrue(entry.name, zip.getInputStream(entry).readBytes()
+                        .contentEquals(original.getInputStream(original.getEntry(entry.name)).readBytes()))
+                }
+            } }
+        }
+        val image = File(dir, "x.jpg").apply { writeBytes(ByteArray(70_000) { it.toByte() }) }
+        assertEquals(70_000L, StoredZipEntry.of("x.jpg", image).size)
+    }
 }

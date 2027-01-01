@@ -263,12 +263,12 @@ class DiagnosticRecorder(context: Context) {
                 // Evidence, when the user switched capture on. Video and JPEG are already
                 // compressed; deflating them again costs time and saves nothing.
                 selection.included.forEach { item ->
-                    zip.setLevel(if (EvidenceExportSelection.isMedia(item.path)) Deflater.NO_COMPRESSION else Deflater.BEST_COMPRESSION)
-                    zip.putNextEntry(ZipEntry("evidence/${item.path}"))
-                    File(evidenceStore.directory, item.path).inputStream().use { it.copyTo(zip) }
+                    val source = File(evidenceStore.directory, item.path)
+                    zip.putNextEntry(if (EvidenceExportSelection.isMedia(item.path)) StoredZipEntry.of("evidence/${item.path}", source)
+                        else ZipEntry("evidence/${item.path}"))
+                    source.inputStream().use { it.copyTo(zip) }
                     zip.closeEntry()
                 }
-                zip.setLevel(Deflater.BEST_COMPRESSION)
                 writeZipText(zip, "00_VERDICT_AR.txt", (if(!evidenceAudit.valid)
                     "فشل التحقق من اكتمال الصور: راجع EVIDENCE_INTEGRITY.json؛ لا تعتمد على اكتمال هذه الحزمة.\n" else "")+renderVerdictText(verdict))
                 writeZipText(zip,"EVIDENCE_INTEGRITY.json",JSONObject(mapOf(

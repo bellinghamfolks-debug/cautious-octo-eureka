@@ -100,16 +100,29 @@ class ComprehensiveBundleTest {
             val exportStarted = SystemClock.elapsedRealtime()
             val bundle = DiagnosticHub.export()
             val exportMs = SystemClock.elapsedRealtime() - exportStarted
+            openEverything(bundle)
             ZipFile(bundle).use { zip -> verify(zip) }
             assertTrue("export took $exportMs ms", exportMs < 60_000)
             val compact = DiagnosticExportParts.compact(bundle, checkNotNull(bundle.parentFile))
             assertTrue(compact.length() < 30_000_000L)
+            openEverything(compact)
+            DiagnosticExportParts.split(bundle, File(bundle.parentFile, "parts"), limit = bundle.length() / 2).forEach(::openEverything)
         } finally {
             live.stop()
             player.close()
             frame.recycle()
             DiagnosticHub.setComprehensive(false, microphone = false)
             DiagnosticHub.clearHistory()
+        }
+    }
+
+    /** Reads every entry to its end; a damaged one throws or fails its checksum. */
+    private fun openEverything(file: File) = ZipFile(file).use { zip ->
+        zip.entries().toList().forEach { entry ->
+            val crc = java.util.zip.CRC32()
+            try { zip.getInputStream(entry).use { crc.update(it.readBytes()) } }
+            catch (damaged: java.io.IOException) { throw AssertionError("${file.name}: ${entry.name} cannot be opened", damaged) }
+            assertEquals("${file.name}: ${entry.name}", entry.crc, crc.value)
         }
     }
 

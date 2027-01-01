@@ -96,8 +96,8 @@ object DiagnosticExportParts {
             target.write(note.toByteArray(Charsets.UTF_8))
             target.closeEntry()
             for (entry in entries) {
-                target.setLevel(if (EvidenceExportSelection.isMedia(entry.name)) Deflater.NO_COMPRESSION else Deflater.BEST_COMPRESSION)
-                target.putNextEntry(ZipEntry(entry.name))
+                target.putNextEntry(if (EvidenceExportSelection.isMedia(entry.name)) StoredZipEntry.of(entry.name, entry.size, entry.crc)
+                    else ZipEntry(entry.name))
                 zip.getInputStream(entry).use { it.copyTo(target) }
                 target.closeEntry()
             }
