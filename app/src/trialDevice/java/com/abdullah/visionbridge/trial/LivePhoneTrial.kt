@@ -170,7 +170,8 @@ class LivePhoneTrial {
                 ear.began = 0; ear.ended = 0
                 val start = SystemClock.elapsedRealtime()
                 var used = 0; var frame = 0L; var said = ""; var last = ""
-                while (SystemClock.elapsedRealtime() - start < 45_000 && !(ear.began > 0 && ear.ended > ear.began && SystemClock.elapsedRealtime() - ear.ended > 1_500)) {
+                while (SystemClock.elapsedRealtime() - start < 45_000 && !(ear.began > 0 && ear.ended > ear.began && SystemClock.elapsedRealtime() - ear.ended > 1_500 &&
+                        (number < 3 || wanted.all { said.contains(it) }))) {
                     val since = (SystemClock.elapsedRealtime() - start) / 1000f
                     val soft = if (number < 3) 0f else (4.2f - maxOf(since - .6f, 0f) * 5f).coerceAtLeast(0f)
                     val view = label(lines, size, number * 1000 + frame++, soft)
@@ -188,7 +189,7 @@ class LivePhoneTrial {
                     }
                     val text = runtime.state.value.lastResult?.text.orEmpty().replace('\n', ' ')
                     if (text != last) { last = text; note("  +${SystemClock.elapsedRealtime() - start} text ${text.takeLast(40)}") }
-                    if (text.length > said.length) said = text
+                    if (text.length > said.length) { said = text; if (number == 3) note("blurred scene after ${SystemClock.elapsedRealtime() - start} ms: ${text.take(160)}") }
                     Thread.sleep(60)
                 }
                 val right = wanted.count { said.contains(it, ignoreCase = true) }

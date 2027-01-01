@@ -548,7 +548,7 @@ class GeminiLiveTransport(
                 return@coroutineScope true
             }
 
-            if (SystemClock.elapsedRealtimeNanos() - trace.capturedAtElapsedNanos > 2_000_000_000L) {
+            if (SystemClock.elapsedRealtimeNanos() - maxOf(trace.capturedAtElapsedNanos, (look?.seenAt ?: 0L) * 1_000_000L) > 3_000_000_000L) {
                 DiagnosticHub.record("LIVE_FRAME_DROPPED", trace.fields(mapOf("reason" to "expired_before_send")))
                 return@coroutineScope true
             }

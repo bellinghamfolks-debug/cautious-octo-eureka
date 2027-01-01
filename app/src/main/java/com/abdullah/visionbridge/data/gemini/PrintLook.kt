@@ -27,8 +27,9 @@ internal class PrintLook(
     class Look(val picture: Bitmap, val spots: List<TextBox>, val certainty: Float?, val seenAt: Long)
 
     suspend fun at(frame: Bitmap, seenAt: Long, spots: List<TextBox>, views: ClearView?, waitMs: Long, wanted: () -> Boolean = { true }): Look {
-        val started = clock()
         val first = legibility(frame, spots)
+        // From here: what the reader took is not waiting, and on a phone it is as long as the pause allowed below.
+        val started = clock()
         var best = Look(frame, spots, first, seenAt)
         val whole = TextZoom.whole(spots, frame.width, frame.height)
         if (views == null || whole == null || (first ?: 0f) >= CLEAR) return best
@@ -56,8 +57,11 @@ internal class PrintLook(
                 }
             }
             val now = clock()
-            // A picture that has stopped getting sharper is as good as it will be.
-            if ((best.certainty ?: 1f) >= CLEAR || now - started >= waitMs || now - improvedAt >= STILL_MS || !wanted()) break
+            val sure = best.certainty ?: 1f
+            // A picture that has stopped getting sharper is as good as it will be. More patience for one of which
+            // hardly a word can be read: sent as it is, the answer would only be that it is unclear.
+            val lost = sure < UNCLEAR
+            if (sure >= CLEAR || now - started >= (if (lost) waitMs * 3 / 2 else waitMs) || now - improvedAt >= (if (lost) STILL_MS * 3 / 2 else STILL_MS) || !wanted()) break
             delay(25)
         }
         DiagnosticHub.record("PRINT_LOOK", mapOf("certaintyInHand" to first, "certaintySent" to best.certainty, "sharper" to tried,

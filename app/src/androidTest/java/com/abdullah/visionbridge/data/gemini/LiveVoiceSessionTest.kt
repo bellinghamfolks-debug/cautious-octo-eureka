@@ -488,6 +488,22 @@ class LiveVoiceSessionTest {
         } finally { s.live.stop(); views.close(); page.recycle(); blurred.recycle() }
     }
 
+    @Test fun aSharpFrameThatComesWhileTheReaderIsStillLookingIsWaitedFor() = runBlocking {
+        val audio = Output(); val s = session(audio, spots = { twoLines }, sure = { Thread.sleep(320); sharpness(it) })
+        val settings = AppSettings(mode = AnalysisMode.TEXT_READING, describeAlongsideText = false)
+        val page = printed(8); val blurred = soft(page); val views = com.abdullah.visionbridge.capture.ClearView()
+        try {
+            val wire = s.connect(settings)
+            views.offer(blurred, SystemClock.elapsedRealtime())
+            val focusing = launch(Dispatchers.Default) { delay(520); views.offer(page, SystemClock.elapsedRealtime()) }
+            s.submit(blurred, settings, views); focusing.join()
+            val parts = wire.turns().last().getJSONObject("clientContent").getJSONArray("turns").getJSONObject(0).getJSONArray("parts")
+            val jpeg = Base64.decode(parts.getJSONObject(0).getJSONObject("inlineData").getString("data"), Base64.DEFAULT)
+            val sent = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
+            assertEquals(.95f, sharpness(sent)); sent.recycle()
+        } finally { s.live.stop(); views.close(); page.recycle(); blurred.recycle() }
+    }
+
     @Test fun aPageReadWhileBlurredIsReadOnceMoreWhenItBecomesClear() = runBlocking {
         val audio = Output(); val s = session(audio, spots = { twoLines }, sure = ::sharpness)
         val settings = AppSettings(mode = AnalysisMode.TEXT_READING, describeAlongsideText = false)
