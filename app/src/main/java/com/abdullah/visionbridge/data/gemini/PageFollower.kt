@@ -23,6 +23,9 @@ internal class PageFollower {
 
     fun due(now: Long): Boolean = synchronized(this) { first != null && now - lastAt >= EVERY_MS }
 
+    /** Looked at and found to show nothing new; not looked at again for a moment. */
+    @Synchronized fun looked(now: Long) { lastAt = now - EVERY_MS + 700 }
+
     /** Keeps the picture when it shows something the ones before it did not. */
     @Synchronized fun offer(sample: FloatArray, now: Long, jpeg: () -> ByteArray): Boolean {
         if (!due(now)) return false
@@ -38,13 +41,18 @@ internal class PageFollower {
         return true
     }
 
-    /** At most [count] pictures in the order they were seen, spread over the whole way; then empty. */
-    @Synchronized fun take(count: Int): List<ByteArray> {
+    /**
+     * At most [count] pictures in the order they were seen, spread over the whole way; then empty. No more
+     * than [mostBytes] of them, the newest kept, but always one.
+     */
+    @Synchronized fun take(count: Int, mostBytes: Long = Long.MAX_VALUE): List<ByteArray> {
         val all = kept.map { it.jpeg }
         clear()
         if (count <= 0 || all.isEmpty()) return emptyList()
-        if (all.size <= count) return all
-        return List(count) { all[((it + 1) * all.size / count) - 1] }
+        val chosen = if (all.size <= count) all else List(count) { all[((it + 1) * all.size / count) - 1] }
+        var fits = chosen
+        while (fits.size > 1 && fits.sumOf { it.size.toLong() } > mostBytes) fits = fits.drop(1)
+        return fits
     }
 
     @Synchronized fun clear() { kept.clear(); first = null }

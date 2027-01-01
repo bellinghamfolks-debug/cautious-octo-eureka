@@ -539,7 +539,8 @@ class GeminiLiveTransport(
             if (remembered != null && offered == null) follower.clear()
             // What passed the camera while the last page was being read goes with this picture.
             val passed = if (settings.mode == AnalysisMode.TEXT_READING && offered != null) follower.take(
-                if (uplink.level(SystemClock.elapsedRealtime()) == UplinkMeter.Level.GOOD) PageFollower.MAX_SENT else 1) else emptyList()
+                if (uplink.level(SystemClock.elapsedRealtime()) == UplinkMeter.Level.GOOD) PageFollower.MAX_SENT else 1,
+                mostBytes = uplink.bytesPerSecond?.let { it * 2L } ?: 600_000L) else emptyList()
             val instruction = if (settings.mode == AnalysisMode.SCENE_DESCRIPTION) {
                 sceneInstruction(settings, expectedGeneration, sceneText)
             } else CloudReading.instruction(offered, settings.describeAlongsideText, passed.size + 1, pictures.enlarged.size,
@@ -740,8 +741,10 @@ class GeminiLiveTransport(
         val now = SystemClock.elapsedRealtime()
         if (!follower.due(now)) return
         synchronized(messageLock) { if (reading?.opening != CloudReading.Opening.READING || !responseInFlight) return }
+        val view = pointsOf(bitmap)
+        if (!samePage.showsNewPart(view)) { follower.looked(now); return }
         if (follower.offer(pageSample(bitmap), now) { encoder.encode(bitmap, 1_800, 85).bytes }) {
-            samePage.moved(pointsOf(bitmap))
+            samePage.moved(view)
             DiagnosticHub.record("LIVE_PAGE_FOLLOWED", activeTurn?.fields().orEmpty())
         }
     }
@@ -764,7 +767,10 @@ class GeminiLiveTransport(
                     synchronized(messageLock) {
                         // The answer is due from now, and so is the end of the one it replaces.
                         if (activeTurn === turn) lastProgressAt = maxOf(lastProgressAt, now)
-                        if (staleOutputUntilElapsedMs > 0L) staleOutputUntilElapsedMs = now + STALE_OUTPUT_WINDOW_MS
+                        if (staleOutputUntilElapsedMs > 0L) {
+                            staleOutputUntilElapsedMs = now + if (mayBeOurs) UNBEGUN_BOUNDARY_MS else STALE_OUTPUT_WINDOW_MS
+                            boundaryAwaitedSince = now
+                        }
                     }
                     DiagnosticHub.record("LIVE_UPLOADED", turn.fields() + mapOf("bytes" to bytes, "uploadMs" to now - started,
                         "uplink" to uplink.level(now).name, "uplinkBytesPerSecond" to uplink.bytesPerSecond))

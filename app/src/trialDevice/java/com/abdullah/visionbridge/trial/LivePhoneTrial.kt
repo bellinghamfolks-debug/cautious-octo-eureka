@@ -18,6 +18,7 @@ import com.abdullah.visionbridge.data.diagnostics.DiagnosticTrace
 import com.abdullah.visionbridge.data.gemini.GeminiLiveTransport
 import com.abdullah.visionbridge.data.gemini.LatestLive
 import com.abdullah.visionbridge.data.gemini.LiveSentences
+import com.abdullah.visionbridge.data.network.LiveConnector
 import com.abdullah.visionbridge.data.vision.TextGroundingGate
 import com.abdullah.visionbridge.data.paddleocr.PaddleOcrEngine
 import com.abdullah.visionbridge.domain.repository.ApiKeyStore
@@ -32,6 +33,12 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString
+import org.json.JSONObject
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -78,6 +85,39 @@ class LivePhoneTrial {
         return Bitmap.createScaledBitmap(small, 1930, 916, true).also { small.recycle() }
     }
 
+    /** Notes what goes over the line and when. */
+    private inner class Tapped(private val real: WebSocket.Factory) : WebSocket.Factory {
+        override fun newWebSocket(request: Request, listener: WebSocketListener): WebSocket {
+            note("wire connecting")
+            fun saw(text: String) {
+                val s = JSONObject(text).optJSONObject("serverContent") ?: return
+                val words = s.optJSONObject("outputTranscription")?.optString("text").orEmpty()
+                val sound = s.optJSONObject("modelTurn") != null
+                val flags = listOf("interrupted", "generationComplete", "turnComplete").filter { s.optBoolean(it) }
+                if (words.isNotEmpty() || flags.isNotEmpty()) note("wire < ${words.take(30).replace('\n', ' ')} $flags sound=$sound")
+            }
+            // The app knows its connection by the object it was given, so that is what its listener hears from.
+            val given = object : WebSocket {
+                lateinit var line: WebSocket
+                override fun request() = request
+                override fun queueSize() = line.queueSize()
+                override fun send(text: String): Boolean { if (text.contains("clientContent")) note("wire > ask ${text.length}"); return line.send(text) }
+                override fun send(bytes: ByteString) = line.send(bytes)
+                override fun close(code: Int, reason: String?) = line.close(code, reason)
+                override fun cancel() = line.cancel()
+            }
+            given.line = real.newWebSocket(request, object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) = listener.onOpen(given, response)
+                override fun onMessage(webSocket: WebSocket, text: String) { saw(text); listener.onMessage(given, text) }
+                override fun onMessage(webSocket: WebSocket, bytes: ByteString) { saw(bytes.utf8()); listener.onMessage(given, bytes) }
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { note("wire closing $code $reason"); listener.onClosing(given, code, reason) }
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = listener.onClosed(given, code, reason)
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) { note("wire failed $t"); listener.onFailure(given, t, response) }
+            })
+            return given
+        }
+    }
+
     /** The real player, with the times at which its sound began and ended. */
     private class Heard(private val real: LivePcmAudioPlayer) : LiveAudioOutput by real {
         @Volatile var began = 0L
@@ -96,7 +136,7 @@ class LivePhoneTrial {
         val ear = Heard(LivePcmAudioPlayer())
         var locating = 0L
         val live = GeminiLiveTransport(runtime, keys, ear, opticalEvidence = { _, _ -> TextGroundingGate.Evidence("", 0f, 0, emptyList()) },
-            speakNotice = { note("notice $it") },
+            speakNotice = { note("notice $it") }, socketFactory = Tapped(LiveConnector.hedged(LiveConnector.client())),
             locateText = { image -> val t = SystemClock.elapsedRealtime(); reader.locateText(image).also { locating = SystemClock.elapsedRealtime() - t; note("located ${it?.size} in $locating ms") } })
         val clear = ClearView()
         val settings = AppSettings(mode = AnalysisMode.TEXT_READING, liveVoice = "Kore", speechRate = 1.1f, describeAlongsideText = false)

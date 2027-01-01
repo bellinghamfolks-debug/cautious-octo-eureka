@@ -33,8 +33,23 @@ class SamePage {
         return if (plain) Answer.TOO_PLAIN else Answer.OTHER
     }
 
+    /**
+     * Whether [view] shows a part of the page that the last one kept did not. A hand that trembles moves
+     * the picture too; taken for a move along the page, it cost a label's reading a second request of more
+     * than a megabyte, in the way of whatever was looked at next.
+     */
+    fun showsNewPart(view: List<Feature>): Boolean {
+        val known = views.lastOrNull() ?: return true
+        val found = if (known.size < PLAIN || view.size < PLAIN) null else Homography.estimate(Features.match(known, view))
+        if (found == null || found.inliers < AGREEING || found.inlierRatio < RATIO || !found.warp.isPlausible()) return true
+        val x = WIDTH / 2.0; val y = WIDTH / 4.0
+        val now = found.warp.apply(x, y) ?: return true
+        return kotlin.math.hypot(now[0] - x, now[1] - y) > WIDTH * NEW_PART
+    }
+
     companion object {
         const val WIDTH = 900
+        private const val NEW_PART = .09
         private const val FEATURES = 700
         private const val AGREEING = 14
         private const val RATIO = .18
