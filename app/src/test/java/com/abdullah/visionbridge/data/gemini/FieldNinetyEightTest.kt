@@ -4,6 +4,7 @@ import com.abdullah.visionbridge.capture.SpokenNotices
 import com.abdullah.visionbridge.capture.vision.DisplacedCapture
 import com.abdullah.visionbridge.capture.vision.EsightShareLayout
 import com.abdullah.visionbridge.capture.vision.ImagePlane
+import com.abdullah.visionbridge.data.paddleocr.TextBox
 import com.abdullah.visionbridge.data.speech.PlaybackPace
 import org.junit.Assert.*
 import org.junit.Test
@@ -107,5 +108,50 @@ class FieldNinetyEightTest {
         assertFalse("the same specks, called nothing, wait", views.ask(9_100, 13_000, true))
         assertTrue("a label does not", views.ask(60_000, 13_100, true))
         assertTrue(views.ask(60_000, 13_600, false))
+    }
+
+    /** Transcripts and sound lengths of the first live trial, 1 Jan 2027. */
+    @Test fun aReadingWhoseSoundStoppedEarlyIsKnown() {
+        assertTrue(CloudReading.wasCut("THAMEEN\nCARVED", 950))
+        assertTrue(CloudReading.wasCut("THAMEEN CARVED OUD انتهى", 1_950))
+        assertTrue(CloudReading.wasCut("JAMAL'S PALACE EAU DE PARFUM MEMO PARIS. انتهى النص.", 2_730))
+        assertFalse(CloudReading.wasCut("THAMEEN CARVED OUD انتهى النص.", 4_000))
+        assertFalse(CloudReading.wasCut("JAMAL'S PALACE EAU DE PARFUM MEMO PARIS انتهىالنص.", 7_800))
+        assertFalse(CloudReading.wasCut("THAMEEN CARVED OUD انتـهى النص.", 5_640))
+        assertTrue(CloudReading.sayAgain(2_000).contains("whole text"))
+        assertTrue(CloudReading.sayAgain(40_000).contains("last printed line"))
+    }
+
+    @Test fun theEndMarkIsNotWhatTheNextPictureContinuesFrom() {
+        assertEquals("THAMEEN CARVED OUD", CloudReading.withoutEnd("THAMEEN CARVED OUD انتهى النص."))
+        assertEquals("308 كيلوواط ساعة", CloudReading.withoutEnd("308 كيلوواط ساعة. انتهى"))
+        assertEquals("الفصل الأول", CloudReading.withoutEnd("الفصل الأول"))
+        assertEquals("MEMO PARIS", CloudReading.withoutEnd("MEMO PARIS\nهذا كل المكتوب، انتهى النص."))
+        assertEquals("MEMO PARIS", CloudReading.withoutEnd("MEMO PARIS هذا كل"))
+        val said = "THAMEEN CARVED OUD هذا كل المكتوب، انتهى النص."
+        assertTrue(CloudReading.heardAllThePrint(said, .6))
+        assertFalse(CloudReading.heardAllThePrint(said, .2))
+    }
+
+    @Test fun anUnchangedSceneIsNotSaidAgain() {
+        assertEquals(true, SceneInstruction.unchanged("نفس المشهد.", false))
+        assertEquals(true, SceneInstruction.unchanged("لا يوجد أي تغيير.", true))
+        assertEquals(null, SceneInstruction.unchanged("نفس", false))
+        assertEquals(false, SceneInstruction.unchanged("نفس المشهد، لكن شخصًا دخل من الباب على يسارك الآن", true))
+        assertEquals(false, SceneInstruction.unchanged("دخل", false))
+        assertTrue(SceneInstruction.restMs(3) > SceneInstruction.restMs(0))
+        assertTrue(SceneInstruction.asksOnlyForNews(SceneInstruction.build(com.abdullah.visionbridge.domain.model.SceneDescriptionStyle.BRIEF, "سرير", emptyList())))
+    }
+
+    /** The detector found the table of the energy label and not the arrow above it. */
+    @Test fun theRestOfALabelIsEnlargedWithItsPrint() {
+        val table = listOf(TextBox(609, 703, 675, 726, .9f), TextBox(318, 714, 377, 730, .9f), TextBox(988, 745, 1060, 785, .9f), TextBox(425, 823, 482, 846, .9f))
+        val parts = TextZoom.partsWithSurroundings(table, 1800, 854)
+        assertEquals(2, parts.size)
+        assertEquals(0, parts[0].top)
+        assertTrue(parts[0].bottom >= 600 && parts[0].left < 300)
+        // Nothing is added when the print fills the view.
+        assertEquals(TextZoom.parts(listOf(TextBox(100, 40, 800, 70, .9f), TextBox(100, 800, 800, 830, .9f)), 1800, 854),
+            TextZoom.partsWithSurroundings(listOf(TextBox(100, 40, 800, 70, .9f), TextBox(100, 800, 800, 830, .9f)), 1800, 854))
     }
 }

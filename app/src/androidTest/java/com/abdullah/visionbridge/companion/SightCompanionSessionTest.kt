@@ -94,6 +94,9 @@ class SightCompanionSessionTest {
             val second = requireNotNull(wires.poll(5, TimeUnit.SECONDS)).also { it.start() }
             assertEquals("not before there is a picture to answer from", 0, second.sounds())
             session.frame(frame, SystemClock.elapsedRealtime())
+            assertEquals("a picture is seen a moment after it is sent", 0, second.sounds())
+            val heardBy = SystemClock.elapsedRealtime() + 4_000
+            while (second.ends() == 0 && SystemClock.elapsedRealtime() < heardBy) SystemClock.sleep(40)
             assertTrue(second.sounds() >= spoken)
             assertEquals(1, second.ends())
             // Answered: a third connection is not asked the same thing again.
@@ -433,13 +436,14 @@ class SightCompanionSessionTest {
         } finally { out.recycle(); source.recycle() }
     }
 
-    /** The companion asks the device for the print and quotes exactly what the device read. */
+    /** The companion asks for the print: it comes enlarged, before the answer, with the device's own lines beside it. */
     @Test fun readTextExactlyAnswersWithTheDeviceReadersLines() {
         val wires = LinkedBlockingQueue<Wire>()
         val session = SightCompanion(context, keys, {}, { error(it) },
             socketFactory = WebSocket.Factory { r, l -> Wire(r, l).also(wires::add) },
             audioFactory = { _, _, _ -> Mic() },
-            readText = { image -> assertTrue(image.width > 0); listOf("NIVEA", "Creme 150 ml") })
+            readText = { image -> assertTrue(image.width > 0); listOf("NIVEA", "Creme 150 ml") },
+            locateText = { listOf(com.abdullah.visionbridge.data.paddleocr.TextBox(80, 40, 140, 60, .9f)) })
         val frame = Bitmap.createBitmap(220, 120, Bitmap.Config.ARGB_8888).apply { eraseColor(android.graphics.Color.BLUE) }
         try {
             session.start()
@@ -447,6 +451,8 @@ class SightCompanionSessionTest {
             val setup = wire.sent.first().getJSONObject("setup").toString()
             assertTrue(setup.contains("read_text_exactly"))
             session.frame(frame, SystemClock.elapsedRealtime())
+            val pictures = { wire.sent.toList().count { it.optJSONObject("realtimeInput")?.has("video") == true } }
+            val before = pictures()
             wire.message("""{"toolCall":{"functionCalls":[{"id":"t1","name":"read_text_exactly","args":{}}]}}""")
             val deadline = SystemClock.elapsedRealtime() + 5_000
             var response: JSONObject? = null
@@ -457,9 +463,10 @@ class SightCompanionSessionTest {
             }
             val answer = requireNotNull(response).getJSONObject("response")
             assertEquals("read_text_exactly", response.getString("name"))
-            assertEquals("NIVEA", answer.getJSONArray("lines").getString(0))
-            assertEquals("Creme 150 ml", answer.getJSONArray("lines").getString(1))
-            assertTrue(answer.getBoolean("exact"))
+            assertEquals("NIVEA", answer.getJSONArray("linesReadByThePhone").getString(0))
+            assertEquals("Creme 150 ml", answer.getJSONArray("linesReadByThePhone").getString(1))
+            assertEquals("the print is sent before the model is told to read it", before + 1, pictures())
+            assertTrue(answer.getString("howToUse").contains("enlarged"))
         } finally { session.close(); frame.recycle() }
     }
 }

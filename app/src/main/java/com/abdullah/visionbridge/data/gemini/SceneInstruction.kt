@@ -17,6 +17,9 @@ import com.abdullah.visionbridge.domain.model.SceneDescriptionStyle
 internal object SceneInstruction {
     const val MAX_PREVIOUS_CHARACTERS = 400
     const val MAX_GROUNDED_LINES = 12
+    private const val ONLY_NEWS = "Same view as before."
+
+    fun asksOnlyForNews(instruction: String): Boolean = instruction.startsWith(ONLY_NEWS)
 
     /** A JSON string literal: the quoted text is data and cannot close the instruction around it. */
     internal fun quote(text: String): String = buildString {
@@ -32,6 +35,22 @@ internal object SceneInstruction {
         append('"')
     }
 
+    private val UNCHANGED = listOf("نفس المشهد", "لا يوجد تغيير", "لا يوجد اي تغيير", "لا تغيير", "لا جديد", "لا يوجد جديد", "لم يتغير")
+
+    /**
+     * Whether a reply to "what is new" says that nothing is: true is not worth hearing, null is not
+     * known yet. «نفس المشهد» was said aloud every three seconds to someone standing still.
+     */
+    fun unchanged(transcript: String, final: Boolean): Boolean? {
+        val said = CloudReading.fold(transcript)
+        if (said.isEmpty()) return if (final) false else null
+        for (phrase in UNCHANGED) if (said.startsWith(phrase)) return said.length < phrase.length + 25
+        return if (!final && UNCHANGED.any { it.startsWith(said) }) null else false
+    }
+
+    /** How long a view already described rests before it is looked at again, after [answers] with nothing new. */
+    fun restMs(answers: Int): Long = (4_000L shl answers.coerceIn(0, 3)).coerceAtMost(25_000L)
+
     fun build(style: SceneDescriptionStyle, previous: String?, groundedLines: List<String>): String {
         val text = groundedLines.map(String::trim).filter(String::isNotEmpty).distinct().take(MAX_GROUNDED_LINES)
         val grounding = if (text.isEmpty()) "" else " Printed text that the device read exactly in this image: " +
@@ -39,7 +58,7 @@ internal object SceneInstruction {
             "in their own language; say a sign is unreadable rather than guessing other text."
         val earlier = previous?.trim()?.takeIf { it.isNotEmpty() }?.take(MAX_PREVIOUS_CHARACTERS)
         if (earlier != null) {
-            return "Same view as before. You already said: " + quote(earlier) +
+            return ONLY_NEWS + " You already said: " + quote(earlier) +
                 ". In Arabic, say only what is new or different in this image, most important first, in at most " +
                 "two short sentences. Do not repeat what you already said. If nothing that matters has changed, " +
                 "say only: نفس المشهد. Do not guess.$grounding"

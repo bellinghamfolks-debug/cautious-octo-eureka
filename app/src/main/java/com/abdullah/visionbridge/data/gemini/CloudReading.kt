@@ -78,6 +78,13 @@ internal object CloudReading {
             "«النص صغير، قرّب قليلًا». ", "Small print is there to be read: read every line you can make out, and for a word " +
             "or part you cannot, say «غير واضح» and carry on. Say only «النص صغير، قرّب قليلًا» when not even one line can " +
             "be made out. ")
+        .replace("Pronounce a word written in capital letters as a word (THAMEEN is said as one word); spell out only a true " +
+            "abbreviation such as KSA or SASO.", "Brand names are often printed in capitals with wide gaps between the letters: " +
+            "C H A N E L is the one word Chanel and G U C C I is Gucci. Join such letters and say the word at normal speed; never " +
+            "say them letter by letter. Spell out only a true abbreviation such as KSA or SASO.")
+        .replace("When a page of several lines ends, say «انتهى النص». ", "Whatever its length, every reading ends with the " +
+            "separate sentence «$CLOSING», said after a short pause once the last printed word has been spoken in full; never " +
+            "stop before it. It is not said after «لا يوجد نص», «نفس النص» or «النص صغير». ")
         .replace(" After you have finished speaking, call report_visible_text once with the exact lines " +
             "you read, character for character; it is used only to check numbers.", "") +
         " EXACTNESS. Your voice is the only way the user learns what is printed, so say only what you can see. " +
@@ -86,19 +93,75 @@ internal object CloudReading {
         "Print you cannot make out letter by letter is skipped or called «غير واضح»; never guess it from the " +
         "product or the logo, and never say it in another language than the print. " +
         "Say «النص صغير، قرّب قليلًا» only when you can see that there is print; an object without print is «لا يوجد نص». " +
-        "On an energy or rating label, after the title say the class the arrow points to, such as «الفئة د», then each " +
+        "A scale or a row of choices, such as an energy label's letters, a spice level or a size, is a drawing: say which one is " +
+        "marked (by an arrow standing apart, a frame, a tick, or its colour) and never read the others out. On an energy label one " +
+        "arrow stands alone on the other side of the coloured scale: the class is the letter inside it, which is also the letter " +
+        "of the row at the same height and colour, such as «الفئة د». If you cannot tell which is marked, say so. " +
+        "A digit you cannot make out is never filled in: say «رقم غير واضح» in place of that number. " +
+        "On a label of values, say each " +
         "value with its heading and unit, one column after another; where such a label prints the same heading or unit " +
         "in two languages, say it once, in Arabic."
 
-    /** Sent when an answer came as text without a sound. */
-    const val SAY_IT_ALOUD = "No sound reached the user. Read the text of the last image aloud now, from its beginning, " +
-        "under the same rules. Speak; do not answer in writing and do not mention this message."
+    /**
+     * Sent when an answer came as text without a sound, with the text itself. Asked only to read the
+     * picture again, the model once answered «لا يوجد نص» about a display it had just written out whole,
+     * and the user heard neither.
+     */
+    fun sayItAloud(written: String): String = "No sound reached the user. " +
+        (if (written.isBlank()) "Read the text of the last image aloud now, from its beginning, under the same rules."
+        else "You read this in the last image: " + quote(written.trim()) + ". Say exactly that text aloud now, all of it, each part in its own language.") +
+        " Speak; do not answer in writing and do not mention this message."
+
+    /**
+     * The last words of every reading on the newest model, and how the app knows one was cut.
+     *
+     * That model often stops the voice of a short answer at a whole second and then says it has
+     * finished: "THAMEEN CARVED OUD" ended after "THAMEEN" in three readings of four when it was
+     * tried on the field pictures, while the written words went on. With a sentence of its own after
+     * the print it is that sentence which is lost, and when it is missing the app asks again. Its length
+     * matters: «انتهى النص.» alone was cut in six readings of fourteen, this one in none of fourteen.
+     */
+    const val END = "انتهى النص"
+    private const val CLOSING = "هذا كل المكتوب، انتهى النص."
+
+    /** Speech faster than this was not heard whole, whatever was written. */
+    private const val LETTERS_A_SECOND = 14
+
+    fun wasCut(transcript: String, soundMs: Long): Boolean {
+        val said = fold(transcript)
+        if (said.isEmpty() || soundMs <= 0) return false
+        if (!said.takeLast(fold(END).length + 12).replace(" ", "").contains(fold(END).replace(" ", ""))) return true
+        return soundMs < 6_000 && said.count { it != ' ' } * 1_000L > soundMs * LETTERS_A_SECOND
+    }
+
+    /** What was printed, without the sentence that only marks the end. */
+    fun withoutEnd(transcript: String): String =
+        transcript.replace(Regex("""[\s.،]*(هذا(\s+كل(\s+المكتوب)?)?[\s،.]*)?(انت[هـ]+ى(\s*النص)?)?[\s.،]*$"""), "")
+
+    /** Whether someone who heard the first [share] of [transcript] has heard all the print in it. */
+    fun heardAllThePrint(transcript: String, share: Double): Boolean =
+        transcript.contains(END) && transcript.trim().length * share >= withoutEnd(transcript.trim()).length
+
+    /** Below this, the whole text is said again; of a longer one only its last line is. */
+    const val SHORT_READING_MS = 9_000L
+
+    fun sayAgain(soundMs: Long, written: String = ""): String = "Your voice was cut off and the user did not hear the end. " +
+        (if (soundMs < SHORT_READING_MS && written.isNotBlank()) "You had begun: " + quote(withoutEnd(written.trim())) + ". " else "") +
+        (if (soundMs < SHORT_READING_MS) "Say the whole text of the last image once more from its beginning, calmly, every word to the last one"
+        else "Say the last printed line of the last image again, whole, then whatever is printed after it") +
+        ", and then the separate sentence «$CLOSING» Say nothing else."
+
+    /** Said beside the picture, where the newest model heeds it; in the long instruction it often did not. */
+    private const val BESIDE_THE_PICTURE = " A name in spaced-out capitals is one word: join its letters and say the word, do not " +
+        "spell it. Of a scale or row of choices with one marked, say only the marked one; on an energy label that is the letter " +
+        "in the arrow standing alone. End a reading with «$CLOSING»"
 
     /**
      * The text that goes with one image, or with [pages] images of one page the camera moved along;
      * the last [enlarged] images are parts of the current view, sent larger.
      */
-    fun instruction(continuation: Continuation?, describe: Boolean, pages: Int = 1, enlarged: Int = 0): String {
+    fun instruction(continuation: Continuation?, describe: Boolean, pages: Int = 1, enlarged: Int = 0,
+                    newest: Boolean = false): String {
         val closer = when (enlarged) {
             0 -> ""
             1 -> " The last image is the printed part of the current view, enlarged: read from it. The image before it is the " +
@@ -126,13 +189,14 @@ internal object CloudReading {
                     quote(continuation.heardTail) + ". Only if those words are visible in this " +
                     "image, continue with the first word after them without repeating anything " +
                     "already heard. Otherwise ignore them and read this image's text from its " +
-                    "beginning. Never continue from memory."
+                    "beginning. Never continue from memory." + if (newest) " If nothing is printed after them, say only " +
+                    "«نفس النص». No introduction." else ""
         }
         val scene = if (describe) {
             " After the text, say «الوصف» and describe in two or three Arabic sentences what the " +
                 "object or document is, its colours and layout, and where the text sits on it."
         } else ""
-        return "$place$closer$scene"
+        return "$place$closer${if (newest) BESIDE_THE_PICTURE else ""}$scene"
     }
 
     /**

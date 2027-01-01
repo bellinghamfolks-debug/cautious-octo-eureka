@@ -148,7 +148,6 @@ class GeminiLiveTransport(
     @Volatile private var previousModels = false
     private val health = LatestModelHealth()
     /** The newest model refused an image inside a conversation turn; it goes by the live stream. */
-    @Volatile private var streamsImages = false
     private var staleMessages = 0
     /** The turn whose answer came without sound and was asked for once more. */
     private var saidAgain: AnalysisTurn? = null
@@ -219,6 +218,10 @@ class GeminiLiveTransport(
         var suppressed = false
         /** The reply fell into repeating itself and stopped being played. */
         var looped = false
+        /** How often this reading was asked for again because its end was not heard, and what was said before that. */
+        var cutTimes = 0
+        var before = ""
+        var framesBefore = 0L
     }
 
     private var reading: CloudTurn? = null
@@ -273,6 +276,12 @@ class GeminiLiveTransport(
     /** The last description of the current view, so the next one says only what is new. */
     private data class SceneMemory(val generation: Long, val text: String, val atMs: Long)
     @Volatile private var lastScene: SceneMemory? = null
+    /** The sound of a reply to "what is new", kept until its first words say that something is; null when nothing is held. */
+    private var sceneHeld: MutableList<Pair<ByteArray, Int>>? = null
+    private var sceneUnchanged = false
+    /** Replies in a row that had nothing new to say about this view, and when the last one ended. */
+    @Volatile private var unchangedAnswers = 0
+    @Volatile private var sceneAnsweredAt = 0L
     /** Print the on-device reader found in the current view, for describing it exactly. */
     @Volatile private var sceneLines: Pair<Long, List<String>>? = null
     private var sceneTextJob: Deferred<List<String>>? = null
@@ -357,6 +366,10 @@ class GeminiLiveTransport(
             if (sameGeneration && settings.mode == AnalysisMode.TEXT_READING && lastSent != null && follower.isEmpty && !looked &&
                 !LiveTurnPolicy.resendsSameView(settings.mode, false, lastAnswerHadText, now - lastSent, emptyAnswersOnView)
             ) return null
+
+            // A view that has been described rests, longer each time it had nothing new to show.
+            if (sameGeneration && settings.mode == AnalysisMode.SCENE_DESCRIPTION && sceneAnsweredAt > 0L &&
+                now - sceneAnsweredAt < SceneInstruction.restMs(unchangedAnswers)) return null
 
             if (lastReservedAtElapsedMs > 0L && now - lastReservedAtElapsedMs < if (lookingFirst) LOOK_INTERVAL_MS else LIVE_VIDEO_INTERVAL_MS) {
                 return null
@@ -470,7 +483,8 @@ class GeminiLiveTransport(
                 if (uplink.level(SystemClock.elapsedRealtime()) == UplinkMeter.Level.GOOD) PageFollower.MAX_SENT else 1) else emptyList()
             val instruction = if (settings.mode == AnalysisMode.SCENE_DESCRIPTION) {
                 sceneInstruction(settings, expectedGeneration, sceneText)
-            } else CloudReading.instruction(offered, settings.describeAlongsideText, passed.size + 1, pictures.enlarged.size)
+            } else CloudReading.instruction(offered, settings.describeAlongsideText, passed.size + 1, pictures.enlarged.size,
+                newest = model == LatestLive.MODEL)
             val submittedAt = SystemClock.elapsedRealtimeNanos()
             val bound = capture.copy(submittedAtNanos = submittedAt, imageHash = encoded.imageHash)
 
@@ -522,6 +536,9 @@ class GeminiLiveTransport(
                     driftChanges = 0
                     staleTurnCompletePending = false
                     reading = if (readingMode) CloudTurn(bound) else null
+                    sceneHeld = if (!readingMode && SceneInstruction.asksOnlyForNews(instruction)) mutableListOf() else null
+                    sceneUnchanged = false
+                    if (sceneHeld == null) { unchangedAnswers = 0; sceneAnsweredAt = 0L }
                 }
 
                 val base64Started = SystemClock.elapsedRealtimeNanos()
@@ -532,9 +549,7 @@ class GeminiLiveTransport(
                 // packets, until the server marks the boundary, are not this turn's.
                 staleMessages = 0
                 if (serverTurnOpen) staleOutputUntilElapsedMs = SystemClock.elapsedRealtime() + STALE_OUTPUT_WINDOW_MS
-                val turnSent = if (streamsImages && model == LatestLive.MODEL)
-                    LiveFrameMessages.streamed(instruction, imageBase64).all { currentSocket.send(it) }
-                else currentSocket.send(LiveFrameMessages.pages(instruction,
+                val turnSent = currentSocket.send(LiveFrameMessages.pages(instruction,
                     passed.map { Base64.encodeToString(it, Base64.NO_WRAP) } + imageBase64 +
                         pictures.enlarged.map { Base64.encodeToString(it.bytes, Base64.NO_WRAP) }))
                 if (!turnSent) {
@@ -595,7 +610,7 @@ class GeminiLiveTransport(
                         "readingTool" to usesTool(model, settings.mode),
                         "continuation" to (readingMode && instruction.contains("previous")),
                         "supersedingActiveResponse" to superseding,
-                        "delivery" to if (streamsImages && model == LatestLive.MODEL) "live_stream" else "conversation_turn",
+                        "delivery" to "conversation_turn",
                         "firstFrameOfSession" to firstOfSession,
                         "sinceLastSentMs" to previousSentAt.takeIf { it > 0L }?.let { sentAt - it },
                         "sinceSessionStartMs" to
@@ -620,8 +635,8 @@ class GeminiLiveTransport(
     private fun encodeForUplink(bitmap: Bitmap, settings: AppSettings, spots: List<TextBox>): Pictures {
         val reading = settings.mode == AnalysisMode.TEXT_READING
         val level = uplink.level(SystemClock.elapsedRealtime())
-        val parts = TextZoom.parts(spots, bitmap.width, bitmap.height)
-            .take(if (level == UplinkMeter.Level.POOR) 1 else TextZoom.MAX_PARTS)
+        val parts = if (level == UplinkMeter.Level.GOOD) TextZoom.partsWithSurroundings(spots, bitmap.width, bitmap.height)
+            else TextZoom.parts(spots, bitmap.width, bitmap.height).take(if (level == UplinkMeter.Level.POOR) 1 else TextZoom.MAX_PARTS)
         if (parts.isNotEmpty()) {
             // The print goes at its own size; the whole view only has to show what is around it.
             val quality = when (level) { UplinkMeter.Level.GOOD -> 90; UplinkMeter.Level.WEAK -> 84; UplinkMeter.Level.POOR -> 78 }
@@ -784,7 +799,7 @@ class GeminiLiveTransport(
         val current = lastScene?.takeIf { it.generation == turn.visualGeneration }
         val merged = when {
             current == null -> text
-            text.contains("نفس المشهد") && text.length < 30 -> current.text
+            SceneInstruction.unchanged(text, final = true) == true -> current.text
             else -> "${current.text} $text".takeLast(SceneInstruction.MAX_PREVIOUS_CHARACTERS)
         }
         lastScene = SceneMemory(turn.visualGeneration, merged, SystemClock.elapsedRealtime())
@@ -1291,11 +1306,6 @@ class GeminiLiveTransport(
                     LiveRefusal.QUOTA -> trouble(LatestModelHealth.Trouble.QUOTA, reason)
                     LiveRefusal.KEY -> trouble(LatestModelHealth.Trouble.KEY, reason)
                     else -> {
-                        if (LiveRefusal.of(code, reason) == LiveRefusal.SETUP && model !in answeringModels && !streamsImages) {
-                            streamsImages = true
-                            DiagnosticHub.record("LIVE_DELIVERY_CHANGED", mapOf("model" to model, "to" to "live_stream",
-                                "code" to code, "reason" to reason))
-                        }
                         trouble(LatestModelHealth.Trouble.CLOSED, "closed_$code")
                     }
                 }
@@ -1621,9 +1631,27 @@ class GeminiLiveTransport(
             }
             if (!speechEnabled) { audioDisposition = "dropped_speech_off"; continue }
             val rate = sampleRateFromMime(mime)
-            if (cloud == null) audioPlayer.enqueue(epoch, bytes, rate)
-            else routeReadingAudio(turn, cloud, epoch, bytes, rate)
+            if (cloud == null) {
+                val held = sceneHeld
+                if (sceneUnchanged) audioDisposition = "dropped_same_scene"
+                else if (held == null) audioPlayer.enqueue(epoch, bytes, rate)
+                else {
+                    held += bytes to rate
+                    audioDisposition = "held_for_opening"
+                    settleScene(final = held.sumOf { it.first.size } / 2 >= rate * OPENING_HOLD_MAX_MS / 1000)
+                }
+            } else routeReadingAudio(turn, cloud, epoch, bytes, rate)
         }
+    }
+
+    /** Lets a description be heard once its first words show that it has something new to say. */
+    private fun settleScene(final: Boolean) {
+        val held = sceneHeld ?: return
+        val unchanged = SceneInstruction.unchanged(transcript.toString(), final) ?: return
+        sceneHeld = null
+        sceneUnchanged = unchanged
+        if (unchanged) DiagnosticHub.record("LIVE_SAME_SCENE_NOT_SPOKEN", activeTurn?.fields().orEmpty())
+        else held.forEach { (bytes, rate) -> audioPlayer.enqueue(activeEpoch, bytes, rate) }
     }
 
     /** Holds a reply's audio until its opening words say whether it is a reading or a status. */
@@ -1756,13 +1784,14 @@ class GeminiLiveTransport(
         val said = transcriptOf(cloud)
         if (said.isBlank() || !(cloud.foundText || CloudReading.foundText(said, cloud.reported))) return null
         val fraction = if (finished) 1.0 else playedFraction(cloud)
-        val tail = CloudReading.heardTail(CloudReading.withoutLoop(said), fraction)
+        val tail = CloudReading.withoutEnd(CloudReading.heardTail(CloudReading.withoutLoop(said), fraction))
         if (tail.isBlank()) return null
-        return CloudReading.Continuation(tail, finished && fraction >= 1.0)
+        return CloudReading.Continuation(tail, finished && fraction >= 1.0 || CloudReading.heardAllThePrint(said, fraction))
     }
 
     private fun transcriptOf(cloud: CloudTurn): String =
-        if (activeTurn === cloud.turn) transcript.toString() else cloud.transcript
+        listOf(cloud.before, if (activeTurn === cloud.turn) transcript.toString() else cloud.transcript)
+            .filter(String::isNotBlank).joinToString("\n")
 
     private fun rememberContinuation(cloud: CloudTurn, finished: Boolean, reason: String) {
         val next = continuationOf(cloud, finished) ?: return
@@ -1892,6 +1921,7 @@ class GeminiLiveTransport(
             markAnswered("transcript")
             recordFirstText(turn, "transcript")
         }
+        if (reading == null) settleScene(final = false)
         reading?.takeIf { it.turn === turn }?.let { cloud ->
             settleOpening(cloud, final = false)
             if (!cloud.looped && CloudReading.loopStart(fullText) >= 0) stopLoop(cloud)
@@ -1946,8 +1976,14 @@ class GeminiLiveTransport(
             return
         }
         if (askForTheVoice(turn, cloud, unanswered)) return
+        if (cloud != null && askForTheEnd(turn, cloud)) return
         if (cloud == null) {
-            if (activeMode == AnalysisMode.SCENE_DESCRIPTION) rememberScene(turn, transcript.toString())
+            if (activeMode == AnalysisMode.SCENE_DESCRIPTION) {
+                settleScene(final = true)
+                unchangedAnswers = if (SceneInstruction.unchanged(transcript.toString(), final = true) == true) unchangedAnswers + 1 else 0
+                sceneAnsweredAt = SystemClock.elapsedRealtime()
+                rememberScene(turn, transcript.toString())
+            }
             responseInFlight = false
         } else if (cloud.packets == 0 && cloud.held.isEmpty() && !firstTextSeen && !toolCallSeen &&
             turn.submittedAtNanos?.let { SystemClock.elapsedRealtimeNanos() - it < STALE_BOUNDARY_NANOS } == true
@@ -1960,7 +1996,7 @@ class GeminiLiveTransport(
             DiagnosticHub.record("LIVE_LATE_BOUNDARY_IGNORED", turn.fields())
             return
         } else {
-            val said = transcript.toString()
+            val said = listOf(cloud.before, transcript.toString()).filter(String::isNotBlank).joinToString("\n")
             settleOpening(cloud, final = true)
             if (socketModel == LatestLive.MODEL) {
                 // No tool on this model: what it said is what is checked against the phone's reading.
@@ -1972,6 +2008,7 @@ class GeminiLiveTransport(
                     else -> Unit
                 }
             }
+            cloud.before = ""
             cloud.transcript = said.trim()
             cloud.foundText = CloudReading.foundText(said, cloud.reported)
             endReadingInput(cloud, generatedFully = true)
@@ -2014,13 +2051,13 @@ class GeminiLiveTransport(
             if (cloud.suppressed || cloud.looped) return false
             val kind = CloudReading.opening(written, final = true)
             if (!unanswered && kind != CloudReading.Opening.READING) return false
-        } else if (!unanswered && written.isBlank()) return false
+        } else if (!unanswered && (written.isBlank() || SceneInstruction.unchanged(written, final = true) == true)) return false
         // Just after sending, an empty end belongs to the answer this turn replaced.
         if (unanswered && turn.submittedAtNanos?.let { SystemClock.elapsedRealtimeNanos() - it < STALE_BOUNDARY_NANOS } == true) return false
         val again = saidAgain !== turn
         DiagnosticHub.record("LIVE_ANSWER_WITHOUT_SOUND", turn.fields() + mapOf("model" to socketModel,
             "askedAgain" to again, "written" to DiagnosticHub.text(written.trim())))
-        if (again && socket?.send(LiveFrameMessages.turn(if (cloud != null) CloudReading.SAY_IT_ALOUD else
+        if (again && socket?.send(LiveFrameMessages.turn(if (cloud != null) CloudReading.sayItAloud(written) else
                 "No sound reached the user. Say the description of the last image aloud now, in Arabic.")) == true) {
             saidAgain = turn
             synchronized(stateLock) { resetTurnOutputLocked() }
@@ -2034,6 +2071,33 @@ class GeminiLiveTransport(
         trouble(LatestModelHealth.Trouble.EMPTY, "answer_without_sound")
         lookAgain()
         invalidateSocket("answer_without_sound")
+        return true
+    }
+
+    /**
+     * The newest model can stop the sound of a reading before its end and call it finished; see
+     * [CloudReading.END]. The same session is asked to say the end again, in the same voice, and what
+     * it says joins the reading.
+     */
+    private fun askForTheEnd(turn: AnalysisTurn, cloud: CloudTurn): Boolean {
+        if (socketModel != LatestLive.MODEL || !speechEnabled || cloud.suppressed || cloud.looped || cloud.packets == 0) return false
+        if (cloud.opening != CloudReading.Opening.READING) return false
+        val soundMs = (cloud.queuedFrames - cloud.framesBefore) * 1_000 / LivePcmAudioPlayer.DEFAULT_SAMPLE_RATE_HZ
+        val said = transcript.toString().trim()
+        if (!CloudReading.wasCut(said, soundMs)) return false
+        val short = soundMs < CloudReading.SHORT_READING_MS
+        // A long text goes on for as long as each answer brings more of it.
+        if (cloud.cutTimes >= if (short) 2 else 4) return false
+        DiagnosticHub.record("LIVE_READING_CUT", turn.fields() + mapOf("soundMs" to soundMs, "times" to cloud.cutTimes + 1,
+            "said" to DiagnosticHub.text(said)))
+        if (socket?.send(LiveFrameMessages.turn(CloudReading.sayAgain(soundMs, said))) != true) return false
+        cloud.cutTimes++
+        cloud.framesBefore = cloud.queuedFrames
+        if (!short) cloud.before = listOf(cloud.before, CloudReading.withoutEnd(said)).filter(String::isNotBlank).joinToString("\n")
+        synchronized(stateLock) { resetTurnOutputLocked() }
+        wireWaiting = true
+        serverTurnOpen = true
+        watchFirstAnswer(turn, activeEpoch, socketModel)
         return true
     }
 
@@ -2094,7 +2158,9 @@ class GeminiLiveTransport(
             // frames; without it the frame is tokenised at an undocumented default.
             .put("mediaResolution", MEDIA_RESOLUTION)
             .put("temperature", 0)
-            .put("maxOutputTokens", MAX_OUTPUT_TOKENS)
+        // The newest model's thinking counts against this limit: on a bottle of small print it thought for
+        // 6,800 of the 8,192 tokens and the voice stopped after 36 seconds, a third of the way down.
+        if (model != LatestLive.MODEL) generationConfig.put("maxOutputTokens", MAX_OUTPUT_TOKENS)
         val speech = JSONObject()
         // The newest model picks the spoken language itself; the instruction asks for Arabic.
         if (mode != AnalysisMode.TEXT_READING && model !in languageUnsupported && model != LatestLive.MODEL) speech.put("languageCode", SPOKEN_LANGUAGE)

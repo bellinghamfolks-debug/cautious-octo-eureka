@@ -34,6 +34,8 @@ internal class SightCompanion(
     audioFactory: (Context, (ByteArray) -> Unit, () -> Unit) -> DuplexAudio = ::CompanionAudio,
     /** The device's exact reader, for read_text_exactly. */
     private val readText: (suspend (Bitmap) -> List<String>)? = null,
+    /** Where the print is in a picture, so that it can be sent enlarged; null when that is not known. */
+    private val locateText: suspend (Bitmap) -> List<com.abdullah.visionbridge.data.paddleocr.TextBox>? = { null },
     /** The one voice chosen for every mode, and the speech rate, from the app's settings. */
     private val voice: () -> String? = { null },
     private val speechRate: () -> Float = { 1f },
@@ -100,6 +102,8 @@ internal class SightCompanion(
     private val uplink = UplinkMeter()
     /** Speech from before this connection waits for its first picture, at most until then. */
     private var replayBy: Long? = null
+    /** What the model said while it waited for the print: often the answer itself. */
+    private val saidSinceTool = StringBuilder()
     private var voiceBeganAt = 0L
     private var pictureInVoice = false
     /** Whether this connection has shown that it hears the user. */
@@ -378,8 +382,10 @@ internal class SightCompanion(
             if (focusUpdate) focusSentAt = now()
             if (observe) lastProbe = now()
             sentFrame = captured
+            val asked = gate.open && !pictureInVoice
             if (gate.open) pictureInVoice = true
-            replayQuestion(open)
+            // A picture is seen a moment after it is sent; asked sooner, the model answers as if it had none.
+            if (replayBy != null) replayBy = minOf(requireNotNull(replayBy), now() + PICTURE_SEEN_MS)
             if (readText != null) {
                 runCatching { bitmap.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()?.let { copy ->
                     readableFrame?.recycle()
@@ -387,7 +393,17 @@ internal class SightCompanion(
                     readableFrameAt = captured
                 }
             }
-            if (first && autonomous && !microphoneMuted) askAgain(open)
+            // The print goes enlarged with the question itself. Left to ask for it, the model answered from the
+            // ordinary picture and called a refrigerator's yearly 308 kWh its size in litres.
+            if (asked && model == CompanionProtocol.MODEL) {
+                runCatching { bitmap.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()?.let { copy ->
+                    scope.launch { try { sendEnlarged(open, copy, orWhole = false) } finally { copy.recycle() } }
+                }
+            }
+            if (first && autonomous && !microphoneMuted) scope.launch {
+                delay(PICTURE_SEEN_MS)
+                synchronized(this@SightCompanion) { if (!closed && socket === open && ready && !microphoneMuted) askAgain(open) }
+            }
             if (visionState != true) {
                 visionState = true
                 waitingNotice = false
@@ -716,6 +732,7 @@ internal class SightCompanion(
             withheld = withhold
         }
         if (com.abdullah.visionbridge.data.diagnostics.DiagnosticProfile.comprehensive) tapWire(server)
+        append(saidSinceTool, server.optJSONObject("outputTranscription")?.optString("text"))
         if (!discardAudio && !withheld && focusToken == null) append(outputText, server.optJSONObject("outputTranscription")?.optString("text"))
         server.optJSONObject("modelTurn")?.optJSONArray("parts")?.let { parts ->
             for (i in 0 until parts.length()) {
@@ -877,18 +894,58 @@ internal class SightCompanion(
             owed.resultSent(now())
             return
         }
+        // Often the answer is begun before the print is asked for.
+        saidSinceTool.setLength(0); saidSinceTool.append(outputText)
         scope.launch {
             val started = now()
-            val lines = try { reader(frame) } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { emptyList() }
-                finally { frame.recycle() }
+            val pictures: Int
+            val lines = try {
+                pictures = if (model == CompanionProtocol.MODEL) sendEnlarged(open, frame) else 0
+                try { reader(frame) } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { emptyList() }
+            } finally { frame.recycle() }
+            if (pictures > 0) {
+                // The pictures have to be out of the phone and seen before the model is told to read them.
+                while (open.queueSize() > 0L && now() - started < 4_000L) delay(40)
+                delay(PICTURE_SEEN_MS)
+            }
             synchronized(this@SightCompanion) {
                 if (closed || socket !== open) return@launch
                 DiagnosticHub.record("COMPANION_EXACT_READ", mapOf("available" to true, "lines" to lines.size,
-                    "readMs" to now() - started))
-                open.send(CompanionProtocol.textResult(id, lines, now() - capturedAt))
+                    "enlargedPictures" to pictures, "readMs" to now() - started))
+                open.send(if (pictures > 0) CompanionProtocol.enlargedResult(id, lines, pictures, now() - capturedAt,
+                        answered = CompanionProtocol.isAnAnswer(saidSinceTool.toString()))
+                    else CompanionProtocol.textResult(id, lines, now() - capturedAt))
                 owed.resultSent(now())
             }
         }
+    }
+
+    /**
+     * Sends the print of [frame] enlarged, as camera pictures of their own, and says how many. A whole
+     * view spends most of its detail on what is around a label: in the trial the companion called a
+     * refrigerator's label unreadable that the reading mode, with the print enlarged, read to the digit.
+     */
+    private suspend fun sendEnlarged(open: WebSocket, frame: Bitmap, orWhole: Boolean = true): Int {
+        val level = uplink.level(now())
+        val spots = try { withTimeoutOrNull(1_500) { locateText(frame) } } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { null }
+        val parts = com.abdullah.visionbridge.data.gemini.TextZoom.parts(spots.orEmpty(), frame.width, frame.height)
+            .take(if (level == UplinkMeter.Level.GOOD) 2 else 1)
+            .ifEmpty { if (!orWhole) return 0; listOf(com.abdullah.visionbridge.data.gemini.TextZoom.Part(0, 0, frame.width, frame.height)) }
+        val (edge, quality) = when (level) { UplinkMeter.Level.GOOD -> 1_800 to 88; UplinkMeter.Level.WEAK -> 1_600 to 78; UplinkMeter.Level.POOR -> 1_200 to 70 }
+        var sent = 0
+        for (part in parts) {
+            val cut = Bitmap.createBitmap(frame, part.left, part.top, part.width, part.height)
+            val encoded = try { encoder.encode(cut, edge, quality) } finally { if (cut !== frame) cut.recycle() }
+            val gone = synchronized(this@SightCompanion) {
+                !closed && socket === open && open.send(CompanionProtocol.media("video", "image/jpeg", base64(encoded.bytes)))
+            }
+            if (!gone) break
+            sent++
+            DiagnosticHub.sentImage(encoded.bytes, "COMPANION", mapOf("model" to model, "enlargedPart" to sent, "of" to parts.size,
+                "width" to encoded.width, "height" to encoded.height))
+        }
+        return sent
     }
 
     /** Loads stored sightings when the user keeps them; turning the memory off deletes them. */
@@ -1085,5 +1142,7 @@ internal class SightCompanion(
         const val GUIDANCE_MAX_MS = 120_000L
         /** As base64 this stays under the queue size at which microphone sound would be skipped. */
         const val MAX_JPEG_BYTES = 120_000
+        /** After this a picture that was sent is part of what the model answers from: 0.3 s was enough in 16 tries of 16, at once in none of 4. */
+        const val PICTURE_SEEN_MS = 500L
     }
 }

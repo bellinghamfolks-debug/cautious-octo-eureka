@@ -31,6 +31,10 @@ internal class TrialLog(private val file: File) {
 /** What the run has cost so far at list price, without any discount for cached input; the trial stops at the limit. */
 internal class Purse(val limit: Double) {
     private var spent = 0.0
+    /** What was asked and not billed yet: an answer that is cut never reports its price, so it is assumed, on the high side. */
+    private var open = 0.0
+    private var lost = 0.0
+    @Synchronized fun asked(images: Int) { lost += open; open = .004 + .003 * images }
     @Synchronized fun add(usage: JSONObject): Double {
         fun sum(name: String, price: (String) -> Double): Double {
             val parts = usage.optJSONArray(name) ?: return 0.0
@@ -38,9 +42,10 @@ internal class Purse(val limit: Double) {
         }
         spent += (sum("promptTokensDetails") { if (it == "AUDIO") 3.0 else if (it == "TEXT") .75 else 1.0 } +
             sum("responseTokensDetails") { if (it == "AUDIO") 12.0 else 4.5 } + usage.optInt("thoughtsTokenCount") * 4.5) / 1_000_000
-        return spent
+        open = 0.0
+        return total()
     }
-    @Synchronized fun total() = spent
+    @Synchronized fun total() = spent + lost + open
     fun empty() = total() >= limit
 }
 
@@ -50,6 +55,9 @@ internal class Line(private val real: WebSocket.Factory, private val log: TrialL
     @Volatile var upload: Long? = null
     @Volatile var frozen = false
     val sent = AtomicLong()
+    /** Where the requests are kept word for word, to try other wordings on the same pictures. */
+    private val dump = System.getenv("VB_DUMP")?.let { File(it).apply { mkdirs() } }
+    private val dumped = java.util.concurrent.atomic.AtomicInteger()
     private val open = mutableListOf<Slow>()
 
     fun cut() { synchronized(open) { open.toList() }.forEach { it.break_() } }
@@ -127,10 +135,12 @@ internal class Line(private val real: WebSocket.Factory, private val log: TrialL
         override fun send(text: String): Boolean {
             if (over) return false
             val root = runCatching { JSONObject(text) }.getOrNull()
+            if (dump != null && root != null && (root.has("setup") || root.has("clientContent"))) File(dump, "%03d.json".format(dumped.incrementAndGet())).writeText(text)
             root?.optJSONObject("clientContent")?.let { c ->
                 val parts = c.getJSONArray("turns").getJSONObject(0).getJSONArray("parts")
                 val images = (0 until parts.length()).count { parts.getJSONObject(it).has("inlineData") }
                 val words = (0 until parts.length()).mapNotNull { parts.getJSONObject(it).optString("text").takeIf(String::isNotEmpty) }.joinToString(" ")
+                purse.asked(images)
                 log.add("asked", "images" to images, "bytes" to text.length, "words" to words.take(500))
             }
             root?.optJSONObject("realtimeInput")?.let { r ->

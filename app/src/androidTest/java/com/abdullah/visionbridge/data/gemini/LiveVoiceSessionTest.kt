@@ -88,6 +88,9 @@ class LiveVoiceSessionTest {
     }
     private val sample = ByteArray(96) { it.toByte() }
     private val pcm = """{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"${Base64.encodeToString(sample, Base64.NO_WRAP)}"}}]}}}"""
+    /** One packet of [ms] of sound: a reading heard to its end is as long as its words need. */
+    private fun sound(ms: Int) = pcm.replace(Base64.encodeToString(sample, Base64.NO_WRAP), Base64.encodeToString(ByteArray(ms * 48) { it.toByte() }, Base64.NO_WRAP))
+    private val end = "\nهذا كل المكتوب، انتهى النص."
     private val done = """{"serverContent":{"turnComplete":true}}"""
     private val interrupted = """{"serverContent":{"interrupted":true}}"""
     private fun words(text: String) = """{"serverContent":{"outputTranscription":{"text":${JSONObject.quote(text)}}}}"""
@@ -224,8 +227,8 @@ class LiveVoiceSessionTest {
             wire.message(interrupted)
             // The old turn's own turnComplete follows its interruption, and does not end this one.
             wire.message(done)
-            wire.message(words("Price 15"))
-            wire.message(pcm)
+            wire.message(words("Price 15$end"))
+            wire.message(sound(4_000))
             assertEquals(3, audio.accepted)
             wire.message(done)
             assertTrue(s.wires.isEmpty())
@@ -319,7 +322,8 @@ class LiveVoiceSessionTest {
             wire.message(words("الفصل الأول، مقدمة في علم الكيمياء")); wire.message(done)
             assertTrue(wire.lastInstruction().contains("No sound reached the user"))
             assertNull("the view is still being answered", s.live.reserveFrame(settings))
-            wire.message(words("الفصل الأول، مقدمة في علم الكيمياء")); wire.message(pcm)
+            assertTrue("with the text it had written", wire.lastInstruction().contains("مقدمة في علم الكيمياء"))
+            wire.message(words("الفصل الأول، مقدمة في علم الكيمياء$end")); wire.message(sound(5_000))
             assertEquals(1, audio.accepted)
             wire.message(done)
             assertTrue("the phone's voice never reads the page", said.isEmpty())
@@ -336,6 +340,47 @@ class LiveVoiceSessionTest {
         } finally { s.live.stop(); frame.recycle() }
     }
 
+    /** "THAMEEN CARVED OUD" was heard as "THAMEEN": the sound stopped after two seconds and the turn was called complete. */
+    @Test fun aReadingCutBeforeItsEndIsSaidAgainAndThenLeftAlone() = runBlocking {
+        val audio = Output()
+        val s = session(audio)
+        val settings = AppSettings(mode = AnalysisMode.TEXT_READING, describeAlongsideText = false)
+        val frame = Bitmap.createBitmap(320, 260, Bitmap.Config.ARGB_8888)
+        try {
+            val wire = s.connect(settings)
+            s.submit(frame, settings)
+            assertTrue(wire.lastInstruction().contains("انتهى النص"))
+            wire.message(words("THAMEEN CARVED OUD")); wire.message(sound(1_950)); wire.message(done)
+            assertEquals(2, wire.turns().size)
+            assertTrue(wire.lastInstruction().contains("Your voice was cut off"))
+            assertNull("the view is still being answered", s.live.reserveFrame(settings))
+            wire.message(words("THAMEEN CARVED OUD$end")); wire.message(sound(5_000)); wire.message(done)
+            assertEquals("heard whole: nothing more is asked", 2, wire.turns().size)
+            assertEquals(2, audio.accepted)
+            // The end mark is not part of what the next picture is told was read.
+            s.retire(interrupt = true); s.submit(frame, settings)
+            assertTrue(wire.lastInstruction().contains("THAMEEN CARVED OUD\""))
+        } finally { s.live.stop(); frame.recycle() }
+    }
+
+    @Test fun nothingNewInASceneIsNotSaid() = runBlocking {
+        val audio = Output()
+        val s = session(audio)
+        val settings = AppSettings(mode = AnalysisMode.SCENE_DESCRIPTION)
+        val frame = Bitmap.createBitmap(320, 260, Bitmap.Config.ARGB_8888)
+        try {
+            val wire = s.connect(settings)
+            s.submit(frame, settings)
+            wire.message(words("سرير أمامك.")); wire.message(pcm); wire.message(done)
+            assertEquals(1, audio.accepted)
+            assertNull("a described view rests", s.live.reserveFrame(settings))
+            s.submit(frame, settings)
+            assertTrue(wire.lastInstruction().startsWith("Same view"))
+            wire.message(pcm); wire.message(words("نفس المشهد.")); wire.message(pcm); wire.message(done)
+            assertEquals(1, audio.accepted)
+        } finally { s.live.stop(); frame.recycle() }
+    }
+
     @Test fun whatPassedTheCameraDuringAReadingIsReadNext() = runBlocking {
         val audio = Output()
         val s = session(audio)
@@ -345,10 +390,10 @@ class LiveVoiceSessionTest {
         try {
             val wire = s.connect(settings)
             s.submit(top, settings)
-            wire.message(words("ليتكون غاز الأوزون")); wire.message(pcm)
+            wire.message(words("ليتكون غاز الأوزون")); wire.message(sound(4_000))
             delay(2_600)
             s.live.followPage(middle, settings)
-            wire.message(done)
+            wire.message(words(end)); wire.message(done)
             s.submit(bottom, settings)
             val turn = wire.turns().last().toString()
             assertEquals("the part that passed, then the view now", 2, Regex("inlineData").findAll(turn).count())

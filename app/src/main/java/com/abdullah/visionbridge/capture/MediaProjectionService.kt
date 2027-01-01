@@ -581,6 +581,7 @@ class MediaProjectionService : Service() {
                 }
             }
         }, readText = { image -> container.exactLines(image) },
+            locateText = { image -> container.locateText(image) },
             voice = { com.abdullah.visionbridge.data.gemini.LiveVoices.resolve(activeSettings.liveVoice) },
             speechRate = { activeSettings.speechRate },
             previousModels = { activeSettings.previousModels },

@@ -27,6 +27,27 @@ internal object TextZoom {
     private const val WORTH_IT = 1.2
     const val MAX_PARTS = 3
 
+    /**
+     * [parts] and, when there is room for it, the larger piece of the same thing above or below them.
+     *
+     * The phone misses faint print. On the field picture of a refrigerator's energy label it found
+     * the table and not the letter in the arrow above it; with only the table enlarged Gemini named
+     * the wrong class in four readings of twelve, and with the piece above enlarged as well, in none.
+     */
+    fun partsWithSurroundings(boxes: List<TextBox>, width: Int, height: Int): List<Part> {
+        val parts = parts(boxes, width, height)
+        if (parts.isEmpty() || parts.size >= MAX_PARTS) return parts
+        val left = parts.minOf { it.left }; val right = parts.maxOf { it.right }
+        val top = parts.minOf { it.top }; val bottom = parts.maxOf { it.bottom }
+        val aside = (right - left) / 4
+        val above = top >= height - bottom
+        if ((if (above) top else height - bottom) < height / 4 || right - left < width / 5) return parts
+        val rest = if (above) Part((left - aside).coerceAtLeast(0), 0, (right + aside).coerceAtMost(width), top)
+            else Part((left - aside).coerceAtLeast(0), bottom, (right + aside).coerceAtMost(width), height)
+        if (sqrt(SEEN_PIXELS / rest.area).coerceAtMost(1.0) < sqrt(SEEN_PIXELS / (width.toDouble() * height)).coerceAtMost(1.0) * WORTH_IT) return parts
+        return if (above) listOf(rest) + parts else parts + rest
+    }
+
     fun parts(boxes: List<TextBox>, width: Int, height: Int): List<Part> {
         if (boxes.isEmpty() || width <= 0 || height <= 0) return emptyList()
         val heights = boxes.map { minOf(it.height, it.width) }.sorted()
