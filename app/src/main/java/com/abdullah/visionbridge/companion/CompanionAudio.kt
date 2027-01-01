@@ -169,6 +169,11 @@ internal class CompanionAudio(
         }
     }
 
+    /** Used by the voice thread only. */
+    private val gaps = com.abdullah.visionbridge.data.diagnostics.SpeechGapMeter {
+        DiagnosticHub.record("SPEECH_GAP", it + ("voice" to "companion"))
+    }
+
     private fun play(track: AudioTrack, id: Long) {
         var reportedGeneration = -1L
         while (running && sessionId == id) {
@@ -189,6 +194,7 @@ internal class CompanionAudio(
                 if (n == 0) Thread.sleep(8)
                 else {
                     DiagnosticHub.heard("heard-companion", bytes, offset, n, 24_000)
+                    gaps.wrote(epoch, n / 2, 24_000, speed, android.os.SystemClock.elapsedRealtime())
                     offset += n
                     if (reportedGeneration != epoch) {
                         reportedGeneration = epoch

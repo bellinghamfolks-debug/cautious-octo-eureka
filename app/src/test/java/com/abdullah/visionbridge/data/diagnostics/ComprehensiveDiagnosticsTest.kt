@@ -110,4 +110,21 @@ class ComprehensiveDiagnosticsTest {
         assertEquals("turnComplete", entries[1]["flags"])
         assertEquals(6, entries.sumOf { it["messages"] as Int })
     }
+
+    @Test fun aStutterInsideSpeechIsMeasuredAndAnOrdinaryPauseIsNot() {
+        val gaps = mutableListOf<Map<String, Any?>>()
+        val meter = SpeechGapMeter { gaps += it }
+        meter.wrote(1, 24_000, 24_000, 1f, 1_000) // Plays until 2000.
+        meter.wrote(1, 12_000, 24_000, 1f, 1_500) // In time; until 2500.
+        meter.wrote(1, 12_000, 24_000, 1f, 2_900) // 400 ms of silence; until 3400.
+        assertEquals(400L, gaps.single()["gapMs"])
+        assertEquals(1_500L, gaps.single()["spokenBeforeMs"])
+        meter.wrote(1, 12_000, 24_000, 1f, 9_000) // The next answer, seconds later.
+        meter.wrote(2, 12_000, 24_000, 1f, 9_900) // Speech was replaced.
+        assertEquals(1, gaps.size)
+        // Faster speech runs out sooner.
+        meter.wrote(2, 24_000, 24_000, 2f, 9_950)
+        meter.wrote(2, 24_000, 24_000, 2f, 11_100)
+        assertEquals(200L, gaps.last()["gapMs"])
+    }
 }

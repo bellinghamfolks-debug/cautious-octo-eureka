@@ -119,6 +119,7 @@ class LivePcmAudioPlayer : LiveAudioOutput {
                                 }
                                 writtenFrames += it / 2
                                 DiagnosticHub.heard("heard-live", packet.bytes, offset, it, packet.sampleRateHz)
+                                gaps.wrote(packet.epoch, it / 2, packet.sampleRateHz, appliedSpeed, SystemClock.elapsedRealtime())
                             }
                         }
                 } catch (_: RuntimeException) { AudioTrack.ERROR_INVALID_OPERATION }
@@ -145,6 +146,11 @@ class LivePcmAudioPlayer : LiveAudioOutput {
                 lastProgress = now
             }
         }
+    }
+
+    /** Kept under [trackLock]. */
+    private val gaps = com.abdullah.visionbridge.data.diagnostics.SpeechGapMeter {
+        DiagnosticHub.record("SPEECH_GAP", it + ("voice" to "live"))
     }
 
     private fun observePlayhead(packetEpoch: Long) {

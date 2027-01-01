@@ -115,6 +115,7 @@ assert on-device behaviour from unit tests alone.
   `WireLedger` (`LIVE_WIRE`, `COMPANION_WIRE`) gives every model message its disposition. Any new
   early return in `routeServerContent` must name one. Events are stamped when they happen, not when
   written. Also kept: `DeviceVitals` in heartbeats, earlier process exits, the app's own logcat.
+  `SpeechGapMeter` (`SPEECH_GAP`) reports silences of 60 ms to 4 s inside speech, which joined files hide.
   `ComprehensiveBundleTest` exports a real bundle on a device and opens it; extend it with any new kind
   of evidence. Sound becomes AAC at export.
   `DiagnosticExportParts` splits a bundle over 28 MB into numbered parts that each open alone (part 1
