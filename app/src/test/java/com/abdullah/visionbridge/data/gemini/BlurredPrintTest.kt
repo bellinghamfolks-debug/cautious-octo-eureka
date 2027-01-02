@@ -60,4 +60,16 @@ class BlurredPrintTest {
         assertTrue(asked.contains("«صارت أوضح:»") && asked.contains("from the beginning"))
         assertEquals(CloudReading.Opening.READING, CloudReading.opening("صارت أوضح: JAMAL"))
     }
+
+    @Test fun aMissedPartIsCutWholeAndWithoutWhatWasRead() {
+        fun line(l: Int, t: Int, w: Int) = TextBox(l, t, l + w, t + 20, .9f)
+        val spots = listOf(line(300, 60, 200), line(100, 200, 500), line(100, 260, 300), line(120, 500, 90), line(130, 540, 110))
+        val title = PageWatch.part(spots, listOf(0), 1000, 700); val end = PageWatch.part(spots, listOf(3, 4), 1000, 700)
+        // As wide as the page: a word beside the one that was found is in it too.
+        assertEquals(76, title.left); assertEquals(624, title.right); assertEquals(title.left, end.left); assertEquals(title.right, end.right)
+        assertEquals("room for a fainter line above", 20, title.top); assertTrue(title.bottom in 80..200)
+        assertTrue(end.top in 281..500); assertEquals("and below", 610, end.bottom)
+        // Between two lines that were read nothing of them is taken.
+        val between = PageWatch.part(spots, listOf(2), 1000, 700); assertTrue(between.top >= 220 && between.bottom <= 500)
+    }
 }

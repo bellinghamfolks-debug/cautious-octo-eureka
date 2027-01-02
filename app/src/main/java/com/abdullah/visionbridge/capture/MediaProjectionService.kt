@@ -941,7 +941,7 @@ class MediaProjectionService : Service() {
             val ticket = container.liveTransport.reserveFrame(settings)
             if (ticket == null) {
                 // A page being read is followed: what passes the camera meanwhile is read next.
-                if (!scene) container.liveTransport.followPage(view, settings)
+                if (!scene) container.liveTransport.watchPage(view, captured, settings, clearView)
                 DiagnosticHub.record(
                     "FRAME_SKIPPED",
                     trace.fields(

@@ -178,7 +178,7 @@ class LivePhoneTrial {
                     val at = SystemClock.elapsedRealtime()
                     clear.offer(view, at)
                     val ticket = live.reserveFrame(settings)
-                    if (ticket == null) { live.followPage(view, settings); view.recycle() } else {
+                    if (ticket == null) { live.watchPage(view, at, settings, clear); view.recycle() } else {
                         val generation = runtime.turnGate.generation(); val id = "P$number-$frame"
                         scope.launch {
                             runCatching { live.submitFrame(view, DiagnosticTrace(id, id, System.currentTimeMillis(), at * 1_000_000L), settings, ticket, generation,

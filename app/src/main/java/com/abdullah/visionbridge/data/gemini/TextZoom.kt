@@ -96,6 +96,27 @@ internal object TextZoom {
     }
     private const val SMALL_LINE = .016
 
+    enum class Side { ABOVE, BELOW, LEFT, RIGHT }
+
+    /**
+     * The sides on which print runs up to the edge of the picture, so that more of it may lie outside.
+     *
+     * Only for a page of many lines. Asked about everything, the model also called the whole print of a perfume box
+     * cut, because the box was. On the field pictures this finds seven of the eight pages that were cut, each with
+     * the side, and nothing else.
+     */
+    fun cutSides(boxes: List<TextBox>, width: Int, height: Int): Set<Side> {
+        if (boxes.size < PAGE_LINES) return emptySet()
+        val line = boxes.map { minOf(it.width, it.height) }.sorted()[boxes.size / 2] * 8 / 5
+        return buildSet {
+            if (boxes.minOf { it.top } < line) add(Side.ABOVE)
+            if (boxes.maxOf { it.bottom } > height - line) add(Side.BELOW)
+            if (boxes.minOf { it.left } < line) add(Side.LEFT)
+            if (boxes.maxOf { it.right } > width - line) add(Side.RIGHT)
+        }
+    }
+    private const val PAGE_LINES = 10
+
     /** How much print there is, to tell a label that came into view from the specks seen before it. */
     fun printed(boxes: List<TextBox>): Long = boxes.sumOf { it.width.toLong() * it.height }
 }

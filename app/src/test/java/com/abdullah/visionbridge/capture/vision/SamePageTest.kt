@@ -26,11 +26,6 @@ class SamePageTest {
         // random have no corners distinct enough to stand in for that.
         for (seed in 2L..9L) assertEquals("page $seed", SamePage.Answer.OTHER, same.compare(seen(page(seed), 200.0, 100.0)))
         same.begin(seen(page, 200.0, 100.0))
-        org.junit.Assert.assertFalse("a hand that trembles", same.showsNewPart(seen(page, 212.0, 94.0)))
-        org.junit.Assert.assertTrue("further along the page", same.showsNewPart(seen(page, 260.0, 230.0)))
-        org.junit.Assert.assertTrue(same.showsNewPart(seen(page(3), 200.0, 100.0)))
-        same.moved(seen(page, 420.0, 300.0))
-        assertEquals("the part it had moved to", SamePage.Answer.SAME, same.compare(seen(page, 620.0, 400.0)))
         assertEquals(SamePage.Answer.TOO_PLAIN, same.compare(emptyList()))
         same.forget(); assertEquals(SamePage.Answer.OTHER, same.compare(seen(page, 200.0, 100.0)))
     }

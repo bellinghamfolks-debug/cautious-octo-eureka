@@ -166,4 +166,22 @@ class SessionMemoryTest {
             assertTrue(trigger >= 1_100 + 4_500)
         }
     }
+
+    @Test fun whatTheAppAddsIsNotTakenForPrint() {
+        assertEquals("LITERS 213", CloudReading.withoutNotices("الكتابة ناقصة من الأسفل، ابتعد قليلًا. LITERS 213"))
+        assertEquals("", CloudReading.withoutNotices("الكتابة ناقصة من أكثر من جهة، ابتعد"))
+        assertEquals("MEMO PARIS", CloudReading.withoutNotices("صارت أوضح: MEMO PARIS"))
+        assertEquals("الكتابة جميلة", CloudReading.withoutNotices("الكتابة جميلة"))
+        val asked = CloudReading.instruction(null, describe = false, newest = true, cut = setOf(TextZoom.Side.BELOW))
+        assertTrue(asked.contains("«الكتابة ناقصة من الأسفل، ابتعد قليلًا.»"))
+        assertTrue(CloudReading.cutSentence(setOf(TextZoom.Side.ABOVE, TextZoom.Side.BELOW)).contains("من أكثر من جهة"))
+        fun lines(n: Int, from: Int) = List(n) { com.abdullah.visionbridge.data.paddleocr.TextBox(300, from + it * 45, 900, from + it * 45 + 30, .9f) }
+        assertEquals(setOf(TextZoom.Side.BELOW), TextZoom.cutSides(lines(14, 290), 1600, 916))
+        assertEquals("all in view", emptySet<TextZoom.Side>(), TextZoom.cutSides(lines(12, 200), 1600, 916))
+        assertEquals("a name on a bottle is not a page", emptySet<TextZoom.Side>(), TextZoom.cutSides(lines(3, 5), 1600, 916))
+        // Of anything with print on it: no thing is named to the user.
+        for (thing in listOf("الملصق مقطوع", "البطاقة", "الصفحة أكبر")) assertFalse(asked.contains(thing) || CloudReading.VOICE_ONLY_INSTRUCTION.contains(thing))
+        assertFalse(CloudReading.instruction(null, describe = false, newest = true).contains("الكتابة ناقصة"))
+        assertEquals(CloudReading.Opening.READING, CloudReading.opening("الكتابة ناقصة من الأسفل"))
+    }
 }

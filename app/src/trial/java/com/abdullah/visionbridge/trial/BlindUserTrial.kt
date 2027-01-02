@@ -153,7 +153,7 @@ class BlindUserTrial {
                     }
                     val view = bitmap.copy(Bitmap.Config.ARGB_8888, false)
                     val ticket = live.reserveFrame(settings)
-                    if (ticket == null) { live.followPage(view, settings) }
+                    if (ticket == null) { live.watchPage(view, SystemClock.elapsedRealtime(), settings) }
                     else {
                         val id = "T${++frame}"; val generation = runtime.turnGate.generation()
                         scope.launch {

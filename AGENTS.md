@@ -72,7 +72,12 @@ assert on-device behaviour from unit tests alone.
 - `data/gemini/CloudReading.kt`: the verbatim reading instructions and the continuation rule. Where a
   moved camera resumes is decided by text: the audio playhead says how much of the answer played, and
   the last heard words go to the next turn ("continue after these words if it is the same text").
-  A page that was read to its end is not re-sent while the camera stays on it. A reply's audio waits
+  A page that was read to its end is not re-sent while the camera stays on it; print of it that no picture had shown is
+  (build 102). `data/gemini/PageWatch.kt` looks on while the page is read and afterwards, `capture/vision/PageMemory.kt`
+  knows which part of the page each picture showed, and only the missed lines are cut out and sent, from the top down. "Go on
+  after the last words heard" never finds what is printed above them: a label's title was lost that way. When lines of a page
+  run off the picture (`TextZoom.cutSides`) the reading begins with «الكتابة ناقصة من الأسفل، ابتعد قليلًا.» Say it of print, never of
+  a label or a card: the user reads everything with this. A reply's audio waits
   for its first words: «نفس النص» is never played, «لا يوجد نص» and «قرّب» once until something is
   read again. A slow pan with the page still in frame never cuts a reading, and the model's
   `interrupted > turnComplete` pair after a superseded turn is consumed whole. A reply that loops
@@ -121,6 +126,8 @@ assert on-device behaviour from unit tests alone.
   - Do not average frames, sharpen, deconvolve, pick colour channels or upscale: each was tried on known print and read no
     better or worse. No model that draws missing letters: a made-up digit on a medicine looks as real as a true one.
   - Do not judge readability by a measure of blur: noise deceives them all. Certainty of the reader did it in 98 of 100.
+  - A page is known again from further away only if it was also looked at smaller (`PageMemory.Sight`): its points are
+    not the same at another size.
   - Frames are laid on each other after the light is taken out (`withoutLight`), or they follow a mirrored lamp.
 - `capture/GlassesFrame.kt`: the eSight app stretches the 16:9 picture sideways by 19 %; it is put right here, once, for all modes.
 - `capture/vision/SamePage.kt`: the phone decides whether a view is still the page being read. Never ask the model:

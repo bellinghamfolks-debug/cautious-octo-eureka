@@ -52,24 +52,13 @@ class FieldNinetyEightTest {
         assertEquals(.8f, PlaybackPace().apply { restart(.8f) }.next(.8f, 10, false), .001f)
     }
 
-    @Test fun `pictures of a page are kept in order and spread over the way`() {
-        val f = PageFollower(); fun sample(v: Float) = FloatArray(60) { v }
-        f.begin(sample(0f), 0)
-        assertFalse("too soon", f.offer(sample(99f), 1_000) { byteArrayOf(0) })
-        assertFalse("the same view", f.offer(sample(3f), 3_000) { byteArrayOf(0) })
-        for (i in 1..6) assertTrue(f.offer(sample(i * 30f), i * 3_000L) { byteArrayOf(i.toByte()) })
-        val sent = f.take(3).map { it[0].toInt() }
-        assertEquals(listOf(2, 4, 6), sent)
-        assertTrue(f.isEmpty)
-    }
-
     @Test fun `the newest model is told to speak, to stop at the edge, and has no tool`() {
         val told = CloudReading.VOICE_ONLY_INSTRUCTION
         assertFalse(told.contains("report_visible_text"))
         assertTrue(CloudReading.SYSTEM_INSTRUCTION.contains("report_visible_text"))
         assertTrue(told.contains("never finish it from knowledge") && told.contains("Never translate"))
-        val follow = CloudReading.instruction(CloudReading.Continuation("غاز الأوزون O3", true), false, 3)
-        assertTrue(follow.contains("3 images") && follow.contains("غاز الأوزون O3") && follow.contains("each line once"))
+        assertTrue(CloudReading.missedPrint(1).startsWith("This image is a part"))
+        assertTrue(CloudReading.missedPrint(3).let { it.contains("3 images") && it.contains("each line once") && it.contains("from the top") })
     }
 
     @Test fun `a kept sentence is the sentence`() {
@@ -96,7 +85,7 @@ class FieldNinetyEightTest {
         assertTrue("the parts overlap", halves[1].left < halves[0].right || halves[1].top < halves[0].bottom)
         assertTrue(TextZoom.parts((0 until 5).map { line(40, 20 + it * 170, 1850, 120) }, 1930, 916).isEmpty())
         assertTrue(TextZoom.parts(emptyList(), 1930, 916).isEmpty())
-        assertTrue(CloudReading.instruction(null, false, 1, 2).contains("The last 2 images are parts"))
+        assertTrue(CloudReading.instruction(null, false, 2).contains("The last 2 images are parts"))
     }
 
     @Test fun `a view without print does not occupy the reader, and is not forgotten`() {

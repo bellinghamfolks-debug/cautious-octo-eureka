@@ -90,8 +90,13 @@ class GeminiLiveTransport(
     /** When the phone had to give up on sending, and when the user was last told that the network is weak. */
     private val networkTroubles = ArrayDeque<Long>()
     private var networkToldAt = -60_000L
-    /** Pictures of the page that passed the camera while it was being read aloud. */
-    private val follower = PageFollower()
+    /** What of the page in front of the camera has been read, and print of it that was missed. */
+    private val pageWatch = PageWatch { encoder.encode(it, 1_800, 84) }
+    private var watchJob: Job? = null
+    @Volatile private var watchedAt = 0L
+    @Volatile private var readingEndedAt = 0L
+    /** When the user was last told that print lies outside the picture. */
+    @Volatile private var cutSaidAt = -60_000L
     private val samePage = com.abdullah.visionbridge.capture.vision.SamePage()
     private val blankViews = BlankViews()
     /** The turn in flight asks about a view without print; the first print to appear takes its place. */
@@ -417,10 +422,10 @@ class GeminiLiveTransport(
 
             // A page that has been read is not read again while the camera stays on it. Only a
             // view that came back with nothing to read is looked at again, after a moment.
-            // Pictures kept while the page was being read are a continuation, not the same look.
+            // Print of it that was missed is not the same look.
             // With the phone looking first, only a page that was read is a reason not to look.
             val looked = lookingFirst && !lastAnswerHadText
-            if (sameGeneration && settings.mode == AnalysisMode.TEXT_READING && lastSent != null && follower.isEmpty && !looked &&
+            if (sameGeneration && settings.mode == AnalysisMode.TEXT_READING && lastSent != null && pageWatch.isEmpty && !looked &&
                 !LiveTurnPolicy.resendsSameView(settings.mode, false, lastAnswerHadText, now - lastSent, emptyAnswersOnView)
             ) {
                 val soft = blurred?.takeIf { lookingFirst && it.generation == currentGeneration && it.looks < MOST_SECOND_LOOKS } ?: return null
@@ -507,10 +512,15 @@ class GeminiLiveTransport(
             audioPlayer.setSpeed(settings.speechRate)
             sessionVoice = LiveVoices.resolve(settings.liveVoice)
             previousModels = settings.previousModels
-            val spots = if (onLatest() && settings.mode == AnalysisMode.TEXT_READING) {
+            val again = blurred?.takeIf { lookingAgain == ticket }
+            // Print of the page just read that no picture had shown comes before another look at it.
+            val waiting = if (onLatest() && settings.mode == AnalysisMode.TEXT_READING && again == null && !responseInFlight) pageWatch.take() else emptyList()
+            var waitingSent = waiting.isEmpty()
+            // Not lost when it could not go: it is read with the next request, if the page is still there.
+            coroutineContext[Job]?.invokeOnCompletion { if (!waitingSent && gate.generation() == expectedGeneration) pageWatch.keep(waiting) }
+            val spots = if (waiting.isNotEmpty()) null else if (onLatest() && settings.mode == AnalysisMode.TEXT_READING) {
                 withTimeoutOrNull(LOOK_BUDGET_MS) { locateText(bitmap) }?.let { PrintLook.withoutSigns(bitmap, it) }
             } else null
-            val again = blurred?.takeIf { lookingAgain == ticket }
             if (spots != null && again == null) {
                 val now = SystemClock.elapsedRealtime()
                 val printed = TextZoom.printed(spots)
@@ -528,7 +538,7 @@ class GeminiLiveTransport(
             }
             val connection = async(Dispatchers.IO) { ensureConnected(apiKey, settings.mode) }
             // Made ready while the phone looks whether the print can be read; mostly it can.
-            val ready = if (again == null) async(Dispatchers.Default) { encodeForUplink(bitmap, settings, spots.orEmpty()) } else null
+            val ready = if (again == null && waiting.isEmpty()) async(Dispatchers.Default) { encodeForUplink(bitmap, settings, spots.orEmpty()) } else null
             // Print the phone reads with certainty goes at once. Only for the rest is a moment spent on a clearer picture.
             val look = if (spots.isNullOrEmpty()) null else printLook.at(bitmap, trace.capturedAtElapsedNanos / 1_000_000L, spots, views,
                 if (again == null) CLEAR_WAIT_MS else 0L) { gate.generation() == expectedGeneration && ticket == latestTicket.get() }
@@ -539,8 +549,15 @@ class GeminiLiveTransport(
             val smallPrint = look != null && TextZoom.smallPrint(look.spots, bitmap.width)
             val advice = look?.let { PrintLook.advice(it.picture, it.spots, it.certainty) }
             val points = if (onLatest() && settings.mode == AnalysisMode.TEXT_READING) async(Dispatchers.Default) { pointsOf(bitmap) } else null
+            val remembered = continuation?.takeIf { SystemClock.elapsedRealtime() - it.second < CloudReading.CONTINUATION_MAX_AGE_MS }?.first
+            // The same after a movement so strong that it counted as another view.
+            val missed = waiting.ifEmpty {
+                if (again == null && look != null && remembered?.finished == true && (look.certainty ?: 1f) >= PrintLook.UNCLEAR)
+                    pageWatch.missed(look.picture, look.spots).orEmpty().sortedBy { it.down } else emptyList()
+            }
             val encodedTask = async(Dispatchers.Default) {
-                if (ready != null && (look == null || look.picture === bitmap)) ready.await()
+                if (missed.isNotEmpty()) { ready?.cancel(); Pictures(missed.first().picture, missed.drop(1).map { it.picture }) }
+                else if (ready != null && (look == null || look.picture === bitmap)) ready.await()
                 else { ready?.cancel(); encodeForUplink(look?.picture ?: bitmap, settings, look?.spots.orEmpty()) }
             }
             val sceneText = if (settings.mode == AnalysisMode.SCENE_DESCRIPTION) sceneTextFor(bitmap, expectedGeneration) else null
@@ -590,24 +607,21 @@ class GeminiLiveTransport(
                 sessionId = transportSessionId,
             )
             // Prepared before any lock: it may wait briefly for the device's read of the print.
-            val remembered = continuation?.takeIf { SystemClock.elapsedRealtime() - it.second < CloudReading.CONTINUATION_MAX_AGE_MS }?.first
             val here = points?.await()
             // Whether it is still the same page is for the phone to say; asked, the model went on with the old one.
-            val page = if (remembered == null || here == null) null else samePage.compare(here)
+            val page = if (remembered == null || here == null || missed.isNotEmpty()) null else samePage.compare(here)
             val offered = remembered?.takeIf {
-                again == null && (page == null || page == com.abdullah.visionbridge.capture.vision.SamePage.Answer.SAME ||
-                    (page == com.abdullah.visionbridge.capture.vision.SamePage.Answer.TOO_PLAIN && (it.finished || !follower.isEmpty)))
+                again == null && missed.isEmpty() && (page == null || page == com.abdullah.visionbridge.capture.vision.SamePage.Answer.SAME ||
+                    (page == com.abdullah.visionbridge.capture.vision.SamePage.Answer.TOO_PLAIN && it.finished))
             }
             if (page != null) DiagnosticHub.record("LIVE_SAME_PAGE", trace.fields(mapOf("answer" to page.name, "points" to here?.size, "continued" to (offered != null))))
-            if (remembered != null && offered == null) follower.clear()
-            // What passed the camera while the last page was being read goes with this picture.
-            val passed = if (settings.mode == AnalysisMode.TEXT_READING && offered != null) follower.take(
-                if (uplink.level(SystemClock.elapsedRealtime()) == UplinkMeter.Level.GOOD) PageFollower.MAX_SENT else 1,
-                mostBytes = uplink.bytesPerSecond?.let { it * 2L } ?: 600_000L) else emptyList()
             val instruction = if (settings.mode == AnalysisMode.SCENE_DESCRIPTION) {
                 sceneInstruction(settings, expectedGeneration, sceneText)
-            } else CloudReading.instruction(offered, settings.describeAlongsideText, passed.size + 1, pictures.enlarged.size,
-                newest = model == LatestLive.MODEL, other = again == null && remembered != null && offered == null, clearer = again != null)
+            } else if (missed.isNotEmpty()) CloudReading.missedPrint(missed.size)
+            else CloudReading.instruction(offered, settings.describeAlongsideText, pictures.enlarged.size,
+                newest = model == LatestLive.MODEL, other = again == null && remembered != null && offered == null, clearer = again != null,
+                cut = if (look == null || offered != null || SystemClock.elapsedRealtime() - cutSaidAt < CUT_AGAIN_MS) emptySet()
+                    else TextZoom.cutSides(look.spots, sent.width, sent.height))
             val submittedAt = SystemClock.elapsedRealtimeNanos()
             val bound = capture.copy(submittedAtNanos = submittedAt, imageHash = encoded.imageHash)
 
@@ -617,7 +631,8 @@ class GeminiLiveTransport(
                 return@coroutineScope false
             }
 
-            synchronized(messageLock) {
+            var beginning: Pair<Bitmap, List<TextBox>>? = null
+            val went = synchronized(messageLock) {
                 val readingMode = settings.mode == AnalysisMode.TEXT_READING
                 val supersedesReading = responseInFlight && (readingMaySupersede(settings) ||
                     (askingAboutNothing && spots?.isNotEmpty() == true && reading != null) || (again != null && softAnswerMayGiveWay()))
@@ -660,7 +675,7 @@ class GeminiLiveTransport(
                     staleTurnCompletePending = false
                     reading = if (readingMode) CloudTurn(bound).also {
                         it.quoted = offered?.heardTail
-                        it.printSeen = spots?.isNotEmpty() == true
+                        it.printSeen = spots?.isNotEmpty() == true || missed.isNotEmpty()
                         it.smallPrint = smallPrint
                         it.certainty = look?.certainty
                         if (advice != null) it.advice = advice
@@ -686,8 +701,7 @@ class GeminiLiveTransport(
                 if (serverTurnOpen) staleOutputUntilElapsedMs = SystemClock.elapsedRealtime() +
                     if (mayBeOurs) UNBEGUN_BOUNDARY_MS else STALE_OUTPUT_WINDOW_MS
                 val turnSent = currentSocket.send(LiveFrameMessages.pages(instruction,
-                    passed.map { Base64.encodeToString(it, Base64.NO_WRAP) } + imageBase64 +
-                        pictures.enlarged.map { Base64.encodeToString(it.bytes, Base64.NO_WRAP) }))
+                    listOf(imageBase64) + pictures.enlarged.map { Base64.encodeToString(it.bytes, Base64.NO_WRAP) }))
                 if (!turnSent) {
                     DiagnosticHub.record(
                         "LIVE_FRAME_RETRY",
@@ -706,16 +720,14 @@ class GeminiLiveTransport(
                 }
 
                 serverTurnOpen = true
+                waitingSent = true
                 saidAgain = null
                 askingAboutNothing = spots != null && spots.isEmpty()
                 blurred = look?.certainty?.takeIf { readingMode && again == null && it < PrintLook.CLEAR }?.let { Blurred(it, expectedGeneration) }
-                if (readingMode && onLatest()) {
-                    follower.begin(pageSample(bitmap), SystemClock.elapsedRealtime())
+                if (readingMode && onLatest() && missed.isEmpty()) {
                     here?.let(samePage::begin)
-                }
-                passed.forEachIndexed { index, jpeg ->
-                    DiagnosticHub.sentImage(jpeg, settings.mode.name, mapOf("turnId" to bound.turnId, "model" to model,
-                        "earlierPageImage" to index + 1, "of" to passed.size))
+                    // Of a page already read only its place is kept up to date; see [PageWatch.missed].
+                    if (!(offered?.finished == true && page == com.abdullah.visionbridge.capture.vision.SamePage.Answer.SAME)) beginning = sent to look?.spots.orEmpty()
                 }
                 pictures.enlarged.forEachIndexed { index, part ->
                     DiagnosticHub.sentImage(part.bytes, settings.mode.name, mapOf("turnId" to bound.turnId, "model" to model,
@@ -735,7 +747,7 @@ class GeminiLiveTransport(
                         "model" to model,
                         "ticket" to ticket,
                         "encodedBytes" to encoded.bytes.size,
-                        "earlierPageImages" to passed.size,
+                        "missedParts" to missed.size,
                         "enlargedParts" to pictures.enlarged.size,
                         "textSpots" to spots?.size,
                         "certainty" to look?.certainty,
@@ -763,7 +775,7 @@ class GeminiLiveTransport(
                 )
                 runtime.beginLiveFrame(model)
                 watchFirstAnswer(bound, epoch, model)
-                watchUpload(currentSocket, bound, encoded.bytes.size + passed.sumOf { it.size } + pictures.enlarged.sumOf { it.bytes.size })
+                watchUpload(currentSocket, bound, encoded.bytes.size + pictures.enlarged.sumOf { it.bytes.size })
                 reading?.let { cloud ->
                     // The phone reads the captured pixels themselves, not the JPEG made for the wire.
                     // A copy, because the caller recycles the frame when this returns.
@@ -776,6 +788,18 @@ class GeminiLiveTransport(
                 }
                 true
             }
+            beginning?.let { (picture, print) ->
+                // A reading taken up where it was cut goes on below the last words heard. What this view shows above
+                // the page's beginning is not part of that, and is read afterwards.
+                val above = if (offered?.finished == false && page == com.abdullah.visionbridge.capture.vision.SamePage.Answer.SAME && print.isNotEmpty())
+                    pageWatch.missed(picture, print)?.filter { it.down < 0 } else null
+                when {
+                    above != null -> pageWatch.keep(above)
+                    print.isEmpty() -> pageWatch.forget()
+                    else -> pageWatch.begin(picture, print)
+                }
+            }
+            went
         }
     }
 
@@ -809,19 +833,46 @@ class GeminiLiveTransport(
     private fun pageSample(bitmap: Bitmap): FloatArray = BitmapFrames.aspectPlane(bitmap, 48).luma
 
     /**
-     * A frame seen while a page is being read aloud. It is kept when it shows a new part of the
-     * page, and goes with the next request; see [PageFollower]. The caller keeps the bitmap.
+     * A frame of a page that is being read aloud, or has been. Print on it that no picture sent has shown is
+     * cut out and read next; see [PageWatch]. The caller keeps the bitmap.
      */
-    fun followPage(bitmap: Bitmap, settings: AppSettings) {
-        if (!onLatest() || settings.mode != AnalysisMode.TEXT_READING) return
+    fun watchPage(bitmap: Bitmap, capturedAtMs: Long, settings: AppSettings, views: ClearView? = null) {
+        if (!onLatest() || settings.mode != AnalysisMode.TEXT_READING || watchJob?.isActive == true) return
         val now = SystemClock.elapsedRealtime()
-        if (!follower.due(now)) return
-        synchronized(messageLock) { if (reading?.opening != CloudReading.Opening.READING || !responseInFlight) return }
-        val view = pointsOf(bitmap)
-        if (!samePage.showsNewPart(view)) { follower.looked(now); return }
-        if (follower.offer(pageSample(bitmap), now) { encoder.encode(bitmap, 1_800, 85).bytes }) {
-            samePage.moved(view)
-            DiagnosticHub.record("LIVE_PAGE_FOLLOWED", activeTurn?.fields().orEmpty())
+        val generation = gate.generation()
+        val due = synchronized(messageLock) {
+            val cloud = reading
+            when {
+                activeTurn?.visualGeneration != generation -> false
+                responseInFlight -> cloud?.opening == CloudReading.Opening.READING && now - watchedAt >= WATCH_EVERY_MS
+                // After a while the user has what they wanted of it, and the battery is spared.
+                else -> lastAnswerHadText && now - watchedAt >= if (now - readingEndedAt < WATCH_CLOSELY_MS) WATCH_EVERY_MS else WATCH_SELDOM_MS
+            }
+        }
+        if (!due) return
+        val sample = pageSample(bitmap)
+        if (!pageWatch.worthALook(sample)) return
+        val copy = runCatching { bitmap.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull() ?: return
+        watchedAt = now
+        watchJob = watchdogScope.launch(Dispatchers.Default) {
+            var picture: Bitmap? = null
+            try {
+                val spots = locateText(copy)?.let { PrintLook.withoutSigns(copy, it) } ?: return@launch
+                if (spots.isEmpty()) return@launch
+                val look = printLook.at(copy, capturedAtMs, spots, views, CLEAR_WAIT_MS) { gate.generation() == generation }
+                if (look.picture !== copy) picture = look.picture
+                // What cannot be read yet has not been read: it is looked at again.
+                if ((look.certainty ?: 1f) < PrintLook.UNCLEAR || gate.generation() != generation) return@launch
+                val missed = pageWatch.missed(look.picture, look.spots)
+                if (missed != null) pageWatch.lookedThrough(sample)
+                DiagnosticHub.record("LIVE_PAGE_WATCHED", activeTurn?.fields().orEmpty() + mapOf("samePage" to (missed != null),
+                    "missed" to missed?.size, "spots" to look.spots.size, "certainty" to look.certainty, "ms" to SystemClock.elapsedRealtime() - now))
+                if (!missed.isNullOrEmpty() && gate.generation() == generation) pageWatch.keep(missed)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                DiagnosticHub.failure("LIVE_PAGE_WATCH", error)
+            } finally { copy.recycle(); picture?.recycle() }
         }
     }
 
@@ -1059,7 +1110,7 @@ class GeminiLiveTransport(
                 return@synchronized
             }
             watchdogJob?.cancel()
-            follower.clear()
+            pageWatch.drop()
             DiagnosticHub.record("LIVE_VISUAL_TURN_RETIRED", cloud.turn.fields() + mapOf(
                 "packets" to cloud.packets, "spoken" to transcript.toString().trim()))
             supersedeReading("visual_target_changed")
@@ -1074,7 +1125,7 @@ class GeminiLiveTransport(
         watchdogJob?.cancel()
         opticalJob?.cancel()
         activeTurn?.let { DiagnosticHub.record("LIVE_VISUAL_TURN_RETIRED", it.fields()) }
-        if (interruptSpeech) follower.clear() else finishReadbackAudio(generatedFully = false)
+        if (interruptSpeech) pageWatch.drop() else finishReadbackAudio(generatedFully = false)
         synchronized(stateLock) {
             activeTurn = null
             responseInFlight = false
@@ -1107,7 +1158,7 @@ class GeminiLiveTransport(
         }
         watchdogJob?.cancel()
         opticalJob?.cancel()
-        follower.clear()
+        pageWatch.forget()
         audioPlayer.interrupt("user_silenced")
         synchronized(stateLock) {
             activeEpoch = audioPlayer.currentEpoch()
@@ -1127,7 +1178,7 @@ class GeminiLiveTransport(
         watchdogJob?.cancel()
         watchdogJob = null
         uploadJob?.cancel()
-        follower.clear()
+        pageWatch.forget()
         blankViews.reset()
         askingAboutNothing = false
         voicelessAnswers = 0
@@ -1988,7 +2039,7 @@ class GeminiLiveTransport(
         val said = transcriptOf(cloud)
         if (said.isBlank() || !(cloud.foundText || CloudReading.foundText(said, cloud.reported))) return null
         val fraction = if (finished) 1.0 else playedFraction(cloud)
-        val tail = CloudReading.withoutEnd(CloudReading.heardTail(CloudReading.withoutLoop(said), fraction))
+        val tail = CloudReading.withoutEnd(CloudReading.withoutNotices(CloudReading.heardTail(CloudReading.withoutLoop(said), fraction)))
         if (tail.isBlank()) return null
         return CloudReading.Continuation(tail, finished && fraction >= 1.0 || CloudReading.heardAllThePrint(said, fraction))
     }
@@ -2333,6 +2384,8 @@ class GeminiLiveTransport(
         responseInFlight = false
         driftedAtElapsedMs = 0L
         driftChanges = 0
+        readingEndedAt = SystemClock.elapsedRealtime()
+        if (transcript.contains(CloudReading.CUT_BEGINS)) cutSaidAt = readingEndedAt
     }
 
     /** The reading's audio stops being fed; the cues already queued finish or are cut by the player. */
@@ -2580,6 +2633,11 @@ class GeminiLiveTransport(
         private const val SECOND_LOOK_MS = 1_100L
         private const val MOST_SECOND_LOOKS = 12
         private const val CLEARER_BY = .12f
+        /** How often a page is looked through for print that was missed: while it is read and just after, and later. */
+        private const val WATCH_EVERY_MS = 1_200L
+        private const val WATCH_SELDOM_MS = 3_000L
+        private const val WATCH_CLOSELY_MS = 20_000L
+        private const val CUT_AGAIN_MS = 15_000L
         private const val CLEAR_ENOUGH = .86f
         /** After this much of it was heard, an answer to a blurred picture is let finish, and the page read again after it. */
         private const val SOFT_ANSWER_MS = 4_000L

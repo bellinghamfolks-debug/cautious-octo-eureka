@@ -85,6 +85,10 @@ internal object CloudReading {
         .replace("When a page of several lines ends, say «انتهى النص». ", "Whatever its length, every reading ends with the " +
             "separate sentence «$CLOSING», said after a short pause once the last printed word has been spoken in full; never " +
             "stop before it. It is not said after «لا يوجد نص», «نفس النص» or «النص صغير». ")
+        .replace("If a label, page or screen runs off an edge of the image so that part of it is " +
+            "missing, read what is visible, then say in one short Arabic sentence which side is " +
+            "cut off and how to move: «الملصق مقطوع من اليسار، حرّك رأسك يسارًا قليلًا» or " +
+            "«الصفحة أكبر من الصورة، ابتعد قليلًا». Say this only when text is really cut off. ", "")
         .replace(" After you have finished speaking, call report_visible_text once with the exact lines " +
             "you read, character for character; it is used only to check numbers.", "") +
         " EXACTNESS. Your voice is the only way the user learns what is printed, so say only what you can see. " +
@@ -168,17 +172,42 @@ internal object CloudReading {
         else "Say the last printed line of the last image again, whole, then whatever is printed after it") +
         ", and then the separate sentence «$CLOSING» Say nothing else."
 
+    /** How the sentence begins that tells the user print lies outside the picture; of anything, so it names no thing. */
+    const val CUT_BEGINS = "الكتابة ناقصة"
+    private val CUT = Regex("""$CUT_BEGINS[^.\n]*[.\n]?\s*""")
+
+    /** The sentence for the sides on which the phone sees print run up to the edge. */
+    fun cutSentence(sides: Set<TextZoom.Side>): String = CUT_BEGINS + when (sides.singleOrNull()) {
+        TextZoom.Side.ABOVE -> " من الأعلى"
+        TextZoom.Side.BELOW -> " من الأسفل"
+        TextZoom.Side.LEFT -> " من اليسار"
+        TextZoom.Side.RIGHT -> " من اليمين"
+        null -> " من أكثر من جهة"
+    } + "، ابتعد قليلًا."
+
+    private fun sayIfCut(sides: Set<TextZoom.Side>) = if (sides.isEmpty()) "" else " Lines of this print seem to run off the edge of the " +
+        "view. If some of its print is really missing there, begin with the sentence «${cutSentence(sides)}» and then read as told; if it is all in view, do not say it."
+
+    /** What was heard without the sentences that are not printed. */
+    fun withoutNotices(heard: String): String = heard.replace(CUT, "").replace(Regex("""^\s*صارت أوضح[:،.]?\s*"""), "")
+
+    /** Goes with [count] pictures of print that no earlier picture of the page had shown. */
+    fun missedPrint(count: Int): String = (if (count == 1) "This image is a part of the page just read that the user has not heard yet. Read"
+        else "These $count images are parts of the page just read that the user has not heard yet, from the top of the page down. Read") +
+        " aloud all the text in ${if (count == 1) "it" else "them, one image after the other"}, each line once. Everything else on the page has been " +
+        "heard: say nothing from before and nothing from memory.$BESIDE_THE_PICTURE"
+
     /** Said beside the picture, where the newest model heeds it; in the long instruction it often did not. */
     private const val BESIDE_THE_PICTURE = " A name in spaced-out capitals is one word: join its letters and say the word, do not " +
         "spell it. Of a scale or row of choices with one marked, say only the marked one; on an energy label that is the letter " +
         "in the arrow standing alone. End a reading with «$CLOSING»"
 
     /**
-     * The text that goes with one image, or with [pages] images of one page the camera moved along;
-     * the last [enlarged] images are parts of the current view, sent larger.
+     * The text that goes with one image; the [enlarged] images after it are parts of the same view, sent larger.
      */
-    fun instruction(continuation: Continuation?, describe: Boolean, pages: Int = 1, enlarged: Int = 0,
-                    newest: Boolean = false, other: Boolean = false, clearer: Boolean = false): String {
+    fun instruction(continuation: Continuation?, describe: Boolean, enlarged: Int = 0,
+                    newest: Boolean = false, other: Boolean = false, clearer: Boolean = false,
+                    cut: Set<TextZoom.Side> = emptySet()): String {
         val closer = when (enlarged) {
             0 -> ""
             1 -> " The last image is the printed part of the current view, enlarged: read from it. The image before it is the " +
@@ -190,13 +219,6 @@ internal object CloudReading {
         val place = when {
             clearer -> "The user heard this text read from a blurred image, perhaps with mistakes. It is sharp now. Begin with the words " +
                 "«صارت أوضح:» and then read all the text in this image from the beginning."
-            continuation != null && pages > 1 ->
-                "The first $pages images show one page in the order the camera moved along it; the last is the view now. " +
-                    "The user has heard the page up to these words: " + quote(continuation.heardTail) +
-                    ". Find them, and read aloud everything printed after them, through all the images in page order, " +
-                    "each line once: lines that two images share are not repeated, and nothing already heard is. " +
-                    "If those words are in none of the images, read only the last image from its beginning. " +
-                    "If nothing follows them, say only «نفس النص». Never continue from memory."
             other -> "This is a new image of something else; the reading before it is over. Say nothing of it. Read the text in this image from the beginning."
             continuation == null -> "Read the text in this image from the beginning."
             continuation.finished ->
@@ -216,7 +238,7 @@ internal object CloudReading {
             " After the text, say «الوصف» and describe in two or three Arabic sentences what the " +
                 "object or document is, its colours and layout, and where the text sits on it."
         } else ""
-        return "$place$closer${if (newest) BESIDE_THE_PICTURE else ""}$scene"
+        return "$place$closer${if (newest) sayIfCut(cut) else ""}${if (newest) BESIDE_THE_PICTURE else ""}$scene"
     }
 
     /**

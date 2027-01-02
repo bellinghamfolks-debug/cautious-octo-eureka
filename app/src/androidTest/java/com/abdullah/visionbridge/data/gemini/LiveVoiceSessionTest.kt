@@ -435,25 +435,108 @@ class LiveVoiceSessionTest {
         } finally { s.live.stop(); frame.recycle() }
     }
 
-    @Test fun whatPassedTheCameraDuringAReadingIsReadNext() = runBlocking {
-        val audio = Output()
-        val s = session(audio)
+    /** A page with lines at known places, and views of it: from nearby only its middle is seen. */
+    private class Page(val whole: Bitmap) {
+        private val lines = listOf(90, 190, 480, 580, 680, 1010, 1110)
+        fun near(x: Int = 300, y: Int = 400): Bitmap = Bitmap.createBitmap(whole, x, y, 1000, 560)
+        fun nearLines(x: Int = 300, y: Int = 400) = lines.filter { it > y && it + 44 < y + 560 }.map { com.abdullah.visionbridge.data.paddleocr.TextBox(420 - x, it - y, 1180 - x, it + 44 - y, .9f) }
+        fun far(): Bitmap = Bitmap.createScaledBitmap(whole, 1000, 750, true)
+        fun farLines() = lines.map { com.abdullah.visionbridge.data.paddleocr.TextBox(420 * 5 / 8, it * 5 / 8, 1180 * 5 / 8, (it + 44) * 5 / 8, .9f) }
+    }
+    private fun bigPage(seed: Long) = Page(Bitmap.createBitmap(1600, 1200, Bitmap.Config.ARGB_8888).apply {
+        eraseColor(0xffe8e4d8.toInt()); val r = java.util.SplittableRandom(seed * 104_729); val c = android.graphics.Canvas(this); val p = android.graphics.Paint()
+        repeat(900) { val x = r.nextInt(1540) + 10f; val y = r.nextInt(1150) + 10f; p.color = android.graphics.Color.rgb(r.nextInt(90), r.nextInt(90), r.nextInt(90))
+            c.drawRect(x, y, x + 8 + r.nextInt(44), y + 7 + r.nextInt(30), p) }
+    })
+    private fun Wire.pictures() = Regex("inlineData").findAll(turns().last().toString()).count()
+    private suspend fun GeminiLiveTransport.watchUntilLooked(view: Bitmap, settings: AppSettings) { repeat(40) { watchPage(view, SystemClock.elapsedRealtime(), settings); delay(60) } }
+
+    @Test fun whatWasOutsideThePictureIsReadWhenTheUserStepsBackDuringTheReading() = runBlocking {
+        val audio = Output(); val page = bigPage(3); var spots = page.nearLines()
+        val s = session(audio, spots = { spots }, sure = { .95f })
         val settings = AppSettings(mode = AnalysisMode.TEXT_READING, describeAlongsideText = false)
-        fun page(color: Int) = Bitmap.createBitmap(320, 260, Bitmap.Config.ARGB_8888).apply { eraseColor(color) }
-        val top = page(0xff202020.toInt()); val middle = page(0xff808080.toInt()); val bottom = page(0xffe0e0e0.toInt())
+        val near = page.near(); val far = page.far()
         try {
             val wire = s.connect(settings)
-            s.submit(top, settings)
-            wire.message(words("ليتكون غاز الأوزون")); wire.message(sound(4_000))
-            delay(2_600)
-            s.live.followPage(middle, settings)
+            s.submit(near, settings)
+            wire.message(words("الكتابة ناقصة من أكثر من جهة، ابتعد قليلًا. LITERS 213")); wire.message(sound(7_000))
+            spots = page.farLines()
+            s.live.watchUntilLooked(far, settings)
+            assertEquals("nothing is asked while the voice reads", 1, wire.turns().size)
             wire.message(words(end)); wire.message(done)
-            s.submit(bottom, settings)
-            val turn = wire.turns().last().toString()
-            assertEquals("the part that passed, then the view now", 2, Regex("inlineData").findAll(turn).count())
-            assertTrue(wire.lastInstruction().contains("ليتكون غاز الأوزون"))
-            assertTrue(wire.lastInstruction().contains("read aloud everything printed after them"))
-        } finally { s.live.stop(); top.recycle(); middle.recycle(); bottom.recycle() }
+            s.submit(far, settings)
+            assertEquals(2, wire.turns().size)
+            assertEquals("the title above and the last lines below, and nothing else", 2, wire.pictures())
+            assertTrue(wire.lastInstruction(), wire.lastInstruction().contains("These 2 images are parts of the page just read"))
+            wire.message(words("بطاقة SASO 2892$end")); wire.message(sound(4_000)); wire.message(done)
+            assertEquals(2, audio.accepted)
+            // All of it has been read now.
+            s.live.watchUntilLooked(far, settings)
+            assertNull(s.live.reserveFrame(settings))
+        } finally { s.live.stop(); near.recycle(); far.recycle(); page.whole.recycle() }
+    }
+
+    @Test fun steppingBackAfterTheReadingIsNoticedToo() = runBlocking {
+        val audio = Output(); val page = bigPage(5); var spots = page.nearLines()
+        val s = session(audio, spots = { spots }, sure = { .95f })
+        val settings = AppSettings(mode = AnalysisMode.TEXT_READING, describeAlongsideText = false)
+        val near = page.near(); val moved = page.near(312, 408); val far = page.far()
+        try {
+            val wire = s.connect(settings)
+            s.submit(near, settings)
+            wire.message(words("LITERS 213$end")); wire.message(sound(4_000)); wire.message(done)
+            // A hand that trembles brings nothing new.
+            spots = page.nearLines(312, 408)
+            s.live.watchUntilLooked(moved, settings)
+            assertNull(s.live.reserveFrame(settings)); assertEquals(1, wire.turns().size)
+            spots = page.farLines()
+            s.live.watchUntilLooked(far, settings)
+            s.submit(far, settings)
+            assertEquals(2, wire.pictures())
+            assertTrue(wire.lastInstruction().contains("has not heard yet"))
+        } finally { s.live.stop(); near.recycle(); moved.recycle(); far.recycle(); page.whole.recycle() }
+    }
+
+    @Test fun aReadingCutByTheStepBackGoesOnAndThenReadsWhatWasAbove() = runBlocking {
+        val audio = Output(); val page = bigPage(11); var spots = page.nearLines()
+        val s = session(audio, spots = { spots }, sure = { .95f })
+        val settings = AppSettings(mode = AnalysisMode.TEXT_READING, describeAlongsideText = false)
+        val near = page.near(); val step = Bitmap.createBitmap(page.whole, 250, 60, 1100, 620)
+        try {
+            val wire = s.connect(settings)
+            s.submit(near, settings)
+            wire.message(words("LITERS 213")); wire.message(sound(1_500))
+            s.retire(interrupt = true)
+            // A little further back: the two lines above the first picture are in view now.
+            spots = listOf(90, 190, 480, 580).map { com.abdullah.visionbridge.data.paddleocr.TextBox(170, it - 60, 930, it - 16, .9f) }
+            s.submit(step, settings)
+            assertTrue(wire.lastInstruction(), wire.lastInstruction().contains("only up to these words"))
+            wire.message(interrupted); wire.message(done)
+            wire.message(words("LITERS 77$end")); wire.message(sound(4_000)); wire.message(done)
+            s.submit(step, settings)
+            assertEquals("the title", 1, wire.pictures())
+            assertTrue(wire.lastInstruction(), wire.lastInstruction().startsWith("This image is a part of the page"))
+        } finally { s.live.stop(); near.recycle(); step.recycle(); page.whole.recycle() }
+    }
+
+    @Test fun aMovementSoStrongThatItCountsAsAnotherViewStillReadsOnlyWhatWasMissed() = runBlocking {
+        val audio = Output(); val page = bigPage(7); var spots = page.nearLines()
+        val s = session(audio, spots = { spots }, sure = { .95f })
+        val settings = AppSettings(mode = AnalysisMode.TEXT_READING, describeAlongsideText = false)
+        val near = page.near(); val far = page.far(); val other = bigPage(8).far()
+        try {
+            val wire = s.connect(settings)
+            s.submit(near, settings)
+            wire.message(words("LITERS 213$end")); wire.message(sound(4_000)); wire.message(done)
+            s.retire(interrupt = true); spots = page.farLines()
+            s.submit(far, settings)
+            assertTrue(wire.lastInstruction(), wire.lastInstruction().contains("of the page just read"))
+            wire.message(words("SASO 2892$end")); wire.message(sound(4_000)); wire.message(done)
+            // And something else is something else.
+            s.retire(interrupt = true)
+            s.submit(other, settings)
+            assertTrue(wire.lastInstruction(), wire.lastInstruction().contains("from the beginning"))
+        } finally { s.live.stop(); near.recycle(); far.recycle(); other.recycle(); page.whole.recycle() }
     }
 
     private val twoLines = listOf(com.abdullah.visionbridge.data.paddleocr.TextBox(60, 80, 860, 130, .9f),
