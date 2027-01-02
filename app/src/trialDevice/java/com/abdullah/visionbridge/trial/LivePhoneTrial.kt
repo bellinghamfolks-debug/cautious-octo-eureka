@@ -189,7 +189,7 @@ class LivePhoneTrial {
                     }
                     val text = runtime.state.value.lastResult?.text.orEmpty().replace('\n', ' ')
                     if (text != last) { last = text; note("  +${SystemClock.elapsedRealtime() - start} text ${text.takeLast(40)}") }
-                    if (text.length > said.length) { said = text; if (number == 3) note("blurred scene after ${SystemClock.elapsedRealtime() - start} ms: ${text.take(160)}") }
+                    if (text.length > said.length || (text.startsWith("صارت") && !said.startsWith("صارت"))) { said = text; if (number == 3) note("blurred scene after ${SystemClock.elapsedRealtime() - start} ms: ${text.take(160)}") }
                     Thread.sleep(60)
                 }
                 val right = wanted.count { said.contains(it, ignoreCase = true) }

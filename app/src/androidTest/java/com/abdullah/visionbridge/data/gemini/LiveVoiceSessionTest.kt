@@ -526,6 +526,29 @@ class LiveVoiceSessionTest {
         } finally { s.live.stop(); page.recycle(); blurred.recycle() }
     }
 
+    @Test fun whatIsSaidOfABlurredPictureGivesWayToTheClearOne() = runBlocking {
+        val audio = Output(); val s = session(audio, spots = { twoLines }, sure = ::sharpness)
+        val settings = AppSettings(mode = AnalysisMode.TEXT_READING, describeAlongsideText = false)
+        val page = printed(9); val blurred = soft(page)
+        try {
+            val wire = s.connect(settings)
+            s.submit(blurred, settings)
+            wire.message(words("phone 0559")); wire.message(sound(600))
+            assertEquals(1, audio.accepted)
+            // Its first wrong digits are being said when the picture becomes clear.
+            s.submit(page, settings)
+            assertEquals(2, wire.turns().size)
+            assertTrue(wire.lastInstruction().contains("«صارت أوضح:»"))
+            wire.message(sound(600))
+            assertEquals("the old answer is over", 1, audio.accepted)
+            wire.message(interrupted); wire.message(done)
+            wire.message(words("صارت أوضح: phone 0553918264$end")); wire.message(sound(5_000)); wire.message(done)
+            assertEquals(2, audio.accepted)
+            delay(1_500)
+            assertNull("and not again", s.live.reserveFrame(settings))
+        } finally { s.live.stop(); page.recycle(); blurred.recycle() }
+    }
+
     @Test fun printThatIsLargeAndSmearedAsksForAStillHandAndNotToComeCloser() = runBlocking {
         val audio = Output(); val notice = CompletableDeferred<String>()
         val s = session(audio, spots = { twoLines }, sure = { .2f }) { notice.complete(it) }

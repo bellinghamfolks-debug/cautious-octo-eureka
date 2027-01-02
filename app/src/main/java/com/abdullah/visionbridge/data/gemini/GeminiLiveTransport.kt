@@ -208,6 +208,7 @@ class GeminiLiveTransport(
         val segments = mutableListOf<Segment>()
         var queuedFrames = 0L
         var packets = 0
+        var soundAt = 0L
         var framesRefused = 0
         var inputEnded = false
         var playedOut = false
@@ -242,8 +243,9 @@ class GeminiLiveTransport(
     }
 
     /**
-     * A page that was read from a picture the phone could not read itself. While the camera stays on it, it is
-     * looked at again, and when it has become clear it is read once more: on the field pictures a box that was
+     * A page that was read from a picture the phone could not read with certainty. While the camera stays on it,
+     * it is looked at again, and when it has become clear it is read once more, or at once in place of the
+     * answer to the blurred one while little of that was heard: on the field pictures a box that was
      * read with a line missing was perfectly sharp eight seconds later, and nobody looked.
      */
     private class Blurred(val certainty: Float, val generation: Long) { var looks = 0 }
@@ -390,12 +392,20 @@ class GeminiLiveTransport(
     fun reserveFrame(settings: AppSettings): Long? {
         if (!supports(settings) || draining != null) return null
         val lookingFirst = onLatest() && settings.mode == AnalysisMode.TEXT_READING
-        if (responseInFlight && !readingMaySupersede(settings) && !(lookingFirst && askingAboutNothing)) return null
+        val softAnswer = lookingFirst && responseInFlight && blurred?.let { it.generation == gate.generation() && it.looks < MOST_SECOND_LOOKS } == true &&
+            softAnswerMayGiveWay()
+        if (responseInFlight && !readingMaySupersede(settings) && !(lookingFirst && askingAboutNothing) && !softAnswer) return null
         if (settings.mode == AnalysisMode.SCENE_DESCRIPTION && audioPlayer.pendingMs() > 220L) return null
         val now = SystemClock.elapsedRealtime()
         synchronized(stateLock) {
             val currentGeneration = gate.generation()
             if (onLatest() && onItsWay?.let { it.generation == currentGeneration && now - it.since < ON_ITS_WAY_MS } == true) return null
+            if (softAnswer) {
+                if (now - lastReservedAtElapsedMs < SECOND_LOOK_MS) return null
+                blurred?.let { it.looks++ }
+                lastReservedAtElapsedMs = now
+                return latestTicket.incrementAndGet().also { lookingAgain = it }
+            }
             val sameGeneration = activeTurn?.visualGeneration == currentGeneration
             val lastSent = lastSentAtElapsedMs.takeIf { it > 0L }
 
@@ -432,7 +442,14 @@ class GeminiLiveTransport(
      * only after the camera kept drifting away from it; see [driftedAtElapsedMs].
      * A strong change has already retired the reading by then; a weak one lets it finish a label.
      */
-    private fun readingMaySupersede(settings: AppSettings): Boolean {
+    private fun readingMaySupersede(settings: AppSettings): Boolean = drifted(settings)
+
+    /** Nothing of the answer to a blurred picture has been heard, or only its first words. */
+    private fun softAnswerMayGiveWay(): Boolean = reading?.let {
+        it.opening != CloudReading.Opening.READING || it.soundAt == 0L || SystemClock.elapsedRealtime() - it.soundAt < SOFT_ANSWER_MS
+    } == true
+
+    private fun drifted(settings: AppSettings): Boolean {
         if (settings.mode != AnalysisMode.TEXT_READING || reading == null) return false
         val drifted = driftedAtElapsedMs.takeIf { it > 0L } ?: return false
         return driftChanges >= READING_DRIFT_CHANGES &&
@@ -509,7 +526,7 @@ class GeminiLiveTransport(
             // Print the phone reads with certainty goes at once. Only for the rest is a moment spent on a clearer picture.
             val look = if (spots.isNullOrEmpty()) null else printLook.at(bitmap, trace.capturedAtElapsedNanos / 1_000_000L, spots, views,
                 if (again == null) CLEAR_WAIT_MS else 0L) { gate.generation() == expectedGeneration && ticket == latestTicket.get() }
-            if (again != null && (look?.certainty ?: 0f) < maxOf(PrintLook.CLEAR, again.certainty + CLEARER_BY)) {
+            if (again != null && (look?.certainty ?: 0f) < maxOf(CLEAR_ENOUGH, again.certainty + CLEARER_BY)) {
                 if (look != null && look.picture !== bitmap) look.picture.recycle()
                 return@coroutineScope true
             }
@@ -597,7 +614,7 @@ class GeminiLiveTransport(
             synchronized(messageLock) {
                 val readingMode = settings.mode == AnalysisMode.TEXT_READING
                 val supersedesReading = responseInFlight && (readingMaySupersede(settings) ||
-                    (askingAboutNothing && spots?.isNotEmpty() == true && reading != null))
+                    (askingAboutNothing && spots?.isNotEmpty() == true && reading != null) || (again != null && softAnswerMayGiveWay()))
                 if (socket !== currentSocket || draining != null || (responseInFlight && !supersedesReading) ||
                     gate.generation() != expectedGeneration || ticket != latestTicket.get()) return@coroutineScope true
                 if (!gate.activate(capture) { runtime.clearVisualResult() }) {
@@ -684,7 +701,7 @@ class GeminiLiveTransport(
                 serverTurnOpen = true
                 saidAgain = null
                 askingAboutNothing = spots != null && spots.isEmpty()
-                blurred = look?.certainty?.takeIf { readingMode && again == null && it < PrintLook.UNCLEAR }?.let { Blurred(it, expectedGeneration) }
+                blurred = look?.certainty?.takeIf { readingMode && again == null && it < PrintLook.CLEAR }?.let { Blurred(it, expectedGeneration) }
                 if (readingMode && onLatest()) {
                     follower.begin(pageSample(bitmap), SystemClock.elapsedRealtime())
                     here?.let(samePage::begin)
@@ -1896,6 +1913,7 @@ class GeminiLiveTransport(
         if (audioPlayer.enqueueReading(epoch, bytes, rate, segment.playout)) {
             segment.frames += frames
             cloud.queuedFrames += frames
+            if (cloud.packets == 0) cloud.soundAt = SystemClock.elapsedRealtime()
             if (cloud.packets++ == 0) DiagnosticHub.record("LIVE_READING_FIRST_PCM_QUEUED",
                 turn.fields() + mapOf("cueId" to segment.playout.id, "source" to "GEMINI_PCM"))
         } else {
@@ -2546,7 +2564,10 @@ class GeminiLiveTransport(
         /** A page read from a blurred picture is looked at again this often, this many times, and read again when it is this much clearer. */
         private const val SECOND_LOOK_MS = 1_100L
         private const val MOST_SECOND_LOOKS = 12
-        private const val CLEARER_BY = .25f
+        private const val CLEARER_BY = .12f
+        private const val CLEAR_ENOUGH = .86f
+        /** After this much of it was heard, an answer to a blurred picture is let finish, and the page read again after it. */
+        private const val SOFT_ANSWER_MS = 4_000L
         private const val SURE_OF_NUMBERS = .92f
         private const val UNBEGUN_BOUNDARY_MS = 1_500L
         private const val SOONEST_ANSWER_MS = 450L
