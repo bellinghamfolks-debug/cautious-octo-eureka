@@ -197,7 +197,7 @@ class LivePhoneTrial {
                 note("scene $number firstSound=${if (ear.began > 0) ear.began - start else -1}ms wholeHeard=${ear.whole} right=$right/${wanted.size} clearUsed=$used said=$said")
             }
         } finally { live.stop(); scope.cancel(); clear.close(); reader.release("trial_over") }
-        assertTrue("heard $heard of 3", heard == 3)
+        assertTrue("heard $heard of 4", heard == 4)
     }
 
     @Test fun companionHearsAndAnswersOnThisPhone() {
