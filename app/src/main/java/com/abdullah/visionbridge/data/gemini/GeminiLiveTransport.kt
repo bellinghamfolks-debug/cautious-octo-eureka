@@ -303,6 +303,12 @@ class GeminiLiveTransport(
      */
     private val heldForBoundary = mutableListOf<JSONObject>()
     private var mayBeOurs = false
+    /**
+     * How many turns the server has still to close before it answers the newest. Each request that takes the
+     * place of an open one is owed a closing, and two in a second are owed two: with one waited for, on a real
+     * phone, the answer to a blurred picture was taken for the answer to the clear one, which was then dropped.
+     */
+    private var closingsOwed = 0
     private var boundaryAwaitedSince = 0L
     private var firstHeldAt = 0L
 
@@ -673,6 +679,7 @@ class GeminiLiveTransport(
                 staleMessages = 0
                 heldForBoundary.clear()
                 mayBeOurs = serverTurnOpen && !answerBegun && onLatest()
+                closingsOwed = if (serverTurnOpen) (if (staleOutputUntilElapsedMs > 0L) closingsOwed else 0) + 1 else 0
                 answerBegun = false
                 boundaryAwaitedSince = SystemClock.elapsedRealtime()
                 firstHeldAt = 0L
@@ -1657,7 +1664,15 @@ class GeminiLiveTransport(
                 // The old turn's turnComplete follows its interruption; it is not this turn's end.
                 if (wasInterrupted && !turnClosed) staleTurnCompletePending = true
                 DiagnosticHub.record("LIVE_SUPERSEDED_BOUNDARY", mapOf("seen" to boundary, "expired" to expired,
-                    "interrupted" to wasInterrupted, "turnComplete" to turnClosed))
+                    "interrupted" to wasInterrupted, "turnComplete" to turnClosed, "owed" to closingsOwed))
+                if (boundary && --closingsOwed > 0) {
+                    heldForBoundary.clear()
+                    firstHeldAt = 0L
+                    boundaryAwaitedSince = SystemClock.elapsedRealtime()
+                    staleOutputUntilElapsedMs = boundaryAwaitedSince + if (mayBeOurs) UNBEGUN_BOUNDARY_MS else STALE_OUTPUT_WINDOW_MS
+                    return "superseded_boundary"
+                }
+                closingsOwed = 0
                 if (boundary) {
                     // A whole short answer, held to its end: it was this request's after all, unless it began
                     // sooner than any answer to it could have.

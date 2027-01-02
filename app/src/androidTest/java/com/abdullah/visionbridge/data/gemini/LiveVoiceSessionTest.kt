@@ -549,6 +549,32 @@ class LiveVoiceSessionTest {
         } finally { s.live.stop(); page.recycle(); blurred.recycle() }
     }
 
+    @Test fun twoRequestsInASecondAreOwedTwoClosings() = runBlocking {
+        val audio = Output(); val s = session(audio, spots = { twoLines }, sure = ::sharpness)
+        val settings = AppSettings(mode = AnalysisMode.TEXT_READING, describeAlongsideText = false)
+        val before = printed(20); val page = printed(21); val blurred = soft(page)
+        try {
+            val wire = s.connect(settings)
+            s.submit(before, settings)
+            wire.message(words("an older page")); wire.message(sound(900))
+            assertEquals(1, audio.accepted)
+            s.retire(interrupt = true)
+            s.submit(blurred, settings)
+            s.submit(page, settings)
+            assertEquals(3, wire.turns().size)
+            // As it came on a Xiaomi 14: the older page closed, the blurred one begun and closed, then the clear one.
+            wire.message(interrupted); wire.message(done)
+            wire.message(words("غير واضح")); wire.message(sound(400))
+            wire.message(interrupted); wire.message(done)
+            assertEquals("nothing of the blurred one is heard", 1, audio.accepted)
+            wire.message(words("صارت أوضح: 0553918264 رخصة 731-4408$end")); wire.message(sound(5_000)); wire.message(done)
+            assertEquals(2, audio.accepted)
+            delay(1_500)
+            assertNull("it was answered, and is not asked again", s.live.reserveFrame(settings))
+            assertEquals(3, wire.turns().size)
+        } finally { s.live.stop(); before.recycle(); page.recycle(); blurred.recycle() }
+    }
+
     @Test fun printThatIsLargeAndSmearedAsksForAStillHandAndNotToComeCloser() = runBlocking {
         val audio = Output(); val notice = CompletableDeferred<String>()
         val s = session(audio, spots = { twoLines }, sure = { .2f }) { notice.complete(it) }

@@ -160,7 +160,7 @@ class LivePhoneTrial {
                 Triple(listOf("مكونات: ماء، زيت جوز الهند، حمض الستريك", "رخصة رقم 840-2719 هاتف 0138046275", "Batch RB-58036, best before 09/2028",
                     "barcode 6281047930562", "سجل تجاري 2050117364"), 19f, listOf("840-2719", "0138046275", "RB-58036", "09/2028", "6281047930562", "2050117364")),
                 // The same kind of label while the camera is looking for its focus.
-                Triple(listOf("هاتف 0553918264 رخصة 731-4408", "Lot QX-90217, use before 11/2030", "barcode 6290415573308", "السعر 148.75 ريال"), 22f,
+                Triple(listOf("هاتف 0553918264", "Licence 731-4408, Lot QX-90217, use before 11/2030", "barcode 6290415573308", "السعر 148.75 ريال"), 22f,
                     listOf("0553918264", "731-4408", "QX-90217", "11/2030", "6290415573308", "148.75")),
             )
             for ((number, scene) in scenes.withIndex()) {
