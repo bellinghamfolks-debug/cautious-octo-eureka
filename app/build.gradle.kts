@@ -40,7 +40,7 @@ android {
         applicationId = "com.abdullah.visionbridge"
         minSdk = 26
         targetSdk = 36
-        versionCode = 102
+        versionCode = 103
         versionName = "3.18.7"
 
         ndk {
@@ -68,7 +68,7 @@ android {
         create("validation") {
             initWith(getByName("debug"))
             applicationIdSuffix = ".stable"
-            versionNameSuffix = "-stable-signing-test33"
+            versionNameSuffix = "-stable-signing-test34"
             // Prefer the stable key. The debug keystore is generated per machine, and on a CI
             // runner that means a new key for every build: Android then refuses to install one
             // candidate over the previous one, and the only way forward is to uninstall and lose
@@ -97,10 +97,6 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
-        freeCompilerArgs += listOf("-Xjvm-default=all")
-    }
 
     buildFeatures {
         compose = true
@@ -144,6 +140,13 @@ android {
     }
 }
 
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+        freeCompilerArgs.add("-jvm-default=no-compatibility")
+    }
+}
+
 dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2024.12.01")
     implementation(composeBom)
@@ -165,10 +168,14 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:5.4.0")
     implementation("com.squareup.okhttp3:okhttp-sse:5.4.0")
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.28.0")
+    // Google's runtime for language models on the phone: describing, and reading what the small reader cannot.
+    implementation("com.google.ai.edge.litertlm:litertlm-android:0.21.0")
     testImplementation("junit:junit:4.13.2")
     // The field trial: the app's own transports on this machine, against the live service. Compiled
     // and run only with -PfieldTrial; see app/src/trial.
     if (providers.gradleProperty("fieldTrial").isPresent) testImplementation("org.robolectric:robolectric:4.16")
+    // And its reader: the same classes, with the engine built for this machine instead of a phone.
+    if (providers.gradleProperty("fieldTrial").isPresent) testImplementation("com.microsoft.onnxruntime:onnxruntime:1.28.0")
     // A real org.json on the JVM: Android's copy is a stub in local unit tests.
     testImplementation("org.json:json:20240303")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")

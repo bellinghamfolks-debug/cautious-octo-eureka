@@ -124,7 +124,7 @@ class MediaProjectionService : Service() {
     private var lastFrameAt = 0L
     private var lastPreviewAt = 0L
     @Volatile private var companionCapture = false
-    @Volatile private var companionSession: SightCompanion? = null
+    @Volatile private var companionSession: com.abdullah.visionbridge.companion.CompanionSession? = null
     private var companionSampleAt = -1000L
     private val frameClock = ProjectionFrameClock()
     @Volatile private var sharedContentVisible = true
@@ -183,7 +183,7 @@ class MediaProjectionService : Service() {
                 screenWentOff -> SCREEN_LOCK_STOPPED_MESSAGE
                 else -> PROJECTION_STOPPED_MESSAGE
             }
-            container.notices.say(message)
+            container.say(message)
             container.runtime.stopped(message)
             stopSelf()
         }
@@ -222,7 +222,6 @@ class MediaProjectionService : Service() {
                 captureHandler?.post { applyCaptureSettings(newSettings) }
             }
         }
-        container.notices.prepare()
         DiagnosticHub.record("CAPTURE_SERVICE_CREATED")
     }
 
@@ -236,7 +235,7 @@ class MediaProjectionService : Service() {
         val viewportPolicyChanged =
             newSettings.viewportMode != activeSettings.viewportMode ||
                 newSettings.mode != activeSettings.mode ||
-                newSettings.useLocalOcr != activeSettings.useLocalOcr
+                newSettings.onPhone != activeSettings.onPhone
         if (viewportPolicyChanged) {
             DiagnosticHub.record(
                 "VIEWPORT_POLICY_CHANGED",
@@ -252,11 +251,21 @@ class MediaProjectionService : Service() {
         if (!companionCapture && mediaProjection != null &&
             (viewportPolicyChanged || (activeSettings.speechEnabled && !newSettings.speechEnabled))) {
             container.coordinator.stopSpeech()
+            container.phoneLane.stop()
             container.liveTransport.stop("capture_configuration_changed")
             container.runtime.clearDeliveryStatus()
         }
         val modelsChanged = newSettings.previousModels != activeSettings.previousModels
+        val networkChoiceChanged = newSettings.onPhone != activeSettings.onPhone
         activeSettings = newSettings
+        container.onPhone = newSettings.onPhone
+        if (!newSettings.onPhone) container.notices.prepare()
+        // A conversation that is open goes on where the user now wants it.
+        if (networkChoiceChanged && companionCapture && companionSession != null) {
+            companionSession?.close()
+            companionSession = null
+            startCompanionSession()
+        }
         // Reading and describing open the next turn's session on the chosen model by themselves;
         // the companion holds one session open and has to be told.
         if (modelsChanged) companionSession?.modelsChanged()
@@ -311,6 +320,7 @@ class MediaProjectionService : Service() {
                 if (activeSettings.mode == AnalysisMode.TEXT_READING) {
                     container.coordinator.onVisualTargetChanged(true)
                     container.liveTransport.onVisualTargetChanged(true)
+                    if (activeSettings.onPhone) container.phoneLane.again(interrupt = true)
                     lastFrameAt = 0
                     container.runtime.notice("ستُعاد قراءة النص من الصورة التالية")
                 }
@@ -409,9 +419,10 @@ class MediaProjectionService : Service() {
                 container.runtime.started()
                 serviceScope.launch { container.liveTransport.preconnect(activeSettings) }
                 prewarmReadingVerification(activeSettings)
+                if (activeSettings.onPhone) serviceScope.launch { container.localOcrEngine.ensureLoaded(); container.phoneVision.prepare() }
             }
             ModeControl.attach(modeSwitcher, currentMode())
-            FloatingModeButton.show(this) { message -> container.notices.say(message) }
+            FloatingModeButton.show(this) { message -> container.say(message) }
             DiagnosticHub.record(
                 "PROJECTION_STARTED",
                 settingsMap(activeSettings) + mapOf(
@@ -436,7 +447,7 @@ class MediaProjectionService : Service() {
             val mode = if (companionCapture) "SIGHT_COMPANION" else activeSettings.mode.name
             DiagnosticHub.startSession(settingsMap(activeSettings) + ("captureMode" to mode))
             DiagnosticHub.record("CAPTURE_MODE_OPENED", mapOf("captureMode" to mode,
-                "speechEnabled" to activeSettings.speechEnabled, "useLocalOcr" to activeSettings.useLocalOcr))
+                "speechEnabled" to activeSettings.speechEnabled, "onPhone" to activeSettings.onPhone))
         }
         diagnosticSessionOpen = true
     }
@@ -474,6 +485,7 @@ class MediaProjectionService : Service() {
                         pendingFrame = null
                     }
                     container.coordinator.stopSpeech()
+                    container.phoneLane.stop()
                     container.liveTransport.stop("companion_handover")
                     if (diagnosticSessionOpen) {
                         diagnosticSessionOpen = false
@@ -488,7 +500,7 @@ class MediaProjectionService : Service() {
         } catch (_: SecurityException) {
             companionCapture = false
             container.runtime.notice(COMPANION_MICROPHONE_REFUSED)
-            container.notices.say(COMPANION_MICROPHONE_REFUSED)
+            container.say(COMPANION_MICROPHONE_REFUSED)
             false
         }
     }
@@ -539,6 +551,7 @@ class MediaProjectionService : Service() {
                         leaveCompanion(target)
                     } else {
                         container.coordinator.stopSpeech()
+                        container.phoneLane.stop()
                         container.liveTransport.stop("mode_switched")
                         container.runtime.setAnalysing(true)
                         serviceScope.launch { container.settingsRepository.setMode(target) }
@@ -547,7 +560,7 @@ class MediaProjectionService : Service() {
                 }
             }
             container.runtime.notice(mode.announcement)
-            container.notices.say(mode.announcement)
+            container.say(mode.announcement)
         }
 
         override fun hush() {
@@ -557,17 +570,25 @@ class MediaProjectionService : Service() {
             } else {
                 // Stops what is being said and does not read the same view again.
                 container.coordinator.stopSpeech()
-                container.liveTransport.silence()
+                if (activeSettings.onPhone) container.phoneLane.hush() else container.liveTransport.silence()
                 SpokenNotices.SILENCED
             }
             DiagnosticHub.record("MODE_BUTTON_HUSH", mapOf("companion" to companionCapture))
             container.runtime.notice(message)
-            container.notices.say(message)
+            container.say(message)
         }
     }
 
     private fun startCompanionSession() {
         container.runtime.started(true)
+        if (activeSettings.onPhone) {
+            companionSession = com.abdullah.visionbridge.data.phone.PhoneCompanion(container.smallReader, container.phoneVision, container.phoneVoice, clearView,
+                status = container.runtime::notice,
+                thinking = { com.abdullah.visionbridge.companion.CompanionEarcons.preview(com.abdullah.visionbridge.companion.CompanionEarcons.Tone.THINKING) },
+                ready = { com.abdullah.visionbridge.companion.CompanionEarcons.preview(com.abdullah.visionbridge.companion.CompanionEarcons.Tone.READY) })
+                .also { it.start() }
+            return
+        }
         // The companion is sent the print enlarged with the first question, so what finds it has to be ready.
         serviceScope.launch { container.localOcrEngine.ensureLoaded() }
         var lastAudibleNotice = -30_000L
@@ -581,7 +602,7 @@ class MediaProjectionService : Service() {
                     if (companionSession === session && container.runtime.state.value.status == message &&
                         now - lastAudibleNotice >= 30_000) {
                         lastAudibleNotice = now
-                        container.notices.say(message)
+                        container.say(message)
                     }
                 }
             }
@@ -594,7 +615,7 @@ class MediaProjectionService : Service() {
             previousModels = { activeSettings.previousModels },
             announce = { message ->
                 container.runtime.notice(message)
-                container.notices.say(message)
+                container.say(message)
             },
             chooseVoice = { chosen -> serviceScope.launch { container.settingsRepository.setLiveVoice(chosen) } },
             terminal = { reason ->
@@ -602,7 +623,7 @@ class MediaProjectionService : Service() {
                 if (companionSession === session) {
                     releaseProjection(true, "companion_unavailable")
                     container.runtime.stopped(reason)
-                    container.notices.say(reason)
+                    container.say(reason)
                     stopSelf()
                 }
             }
@@ -764,7 +785,7 @@ class MediaProjectionService : Service() {
 
         // Measure quality and focus on the same pixels that will reach either reader.
         val view = cropToViewport(bitmap, trace) ?: return
-        if (cloudLive && settings.mode == AnalysisMode.TEXT_READING) clearView.offer(view, captured)
+        if ((cloudLive || settings.onPhone) && settings.mode == AnalysisMode.TEXT_READING) clearView.offer(view, captured)
         val detectorStarted = SystemClock.elapsedRealtimeNanos()
         // Usability is cheap. QualityRetryPolicy handles stability/retries for both cloud and local
         // text, so an early detector acceptance cannot latch an unreadable stable target.
@@ -823,6 +844,12 @@ class MediaProjectionService : Service() {
         lastFrameAt = now
 
         val scene = settings.mode == AnalysisMode.SCENE_DESCRIPTION
+
+        if (settings.onPhone) {
+            // The lane looks after itself: what is a new page, what was missed of this one, when to look again.
+            try { container.phoneLane.frame(view, captured, settings, clearView) } finally { view.recycle() }
+            return
+        }
 
         if (cloudLive) {
             // Smart Target observes independently of the one-active/one-pending analysis lane.
@@ -1117,6 +1144,7 @@ class MediaProjectionService : Service() {
             glassesViewRetired = true
             container.coordinator.imageUnavailable()
             container.liveTransport.onVisualTargetChanged(true)
+            if (activeSettings.onPhone) container.phoneLane.again(interrupt = true)
         }
         if (
             unavailableForMs < UNAVAILABLE_FEED_NOTICE_AFTER_MS ||
@@ -1476,6 +1504,8 @@ class MediaProjectionService : Service() {
             container.liveTransport.stop(reason)
             container.coordinator.stopSpeech()
         } else container.tts.stop()
+        // The model is the largest thing this app ever holds; it goes with the session that needed it.
+        if (activeSettings.onPhone) { container.phoneLane.stop(); container.phoneVision.release() }
 
         if (hadProjection) DiagnosticHub.record("PROJECTION_RELEASED", mapOf("reason" to reason))
         if (diagnosticSessionOpen) {
@@ -1537,7 +1567,7 @@ class MediaProjectionService : Service() {
                 val today = System.currentTimeMillis() / 86_400_000L
                 if (prefs.getLong(ADVICE_SPOKEN_DAY, -1L) != today) {
                     prefs.edit().putLong(ADVICE_SPOKEN_DAY, today).apply()
-                    container.notices.say(SCREEN_KEEPER_ADVICE)
+                    container.say(SCREEN_KEEPER_ADVICE)
                 }
             }
         }
@@ -1658,7 +1688,7 @@ class MediaProjectionService : Service() {
         "frameModel" to settings.model,
         "forceCellular" to settings.forceCellular,
         "speechEnabled" to settings.speechEnabled,
-        "useLocalOcr" to settings.useLocalOcr,
+        "onPhone" to settings.onPhone,
         "describeAlongsideText" to settings.describeAlongsideText,
         "trustGateEnabled" to settings.trustGateEnabled,
         "captureProfile" to settings.captureProfile.name,
@@ -1767,7 +1797,7 @@ class MediaProjectionService : Service() {
                 "framesHeld" to container.diagnostics.evidenceStore.frameCount(),
             ),
         )
-        container.notices.say(action.announcement)
+        container.say(action.announcement)
         container.runtime.notice(action.announcement)
         // Applied to the in-memory copy at once so the notification's label follows the press
         // rather than the DataStore write, and so a second press a moment later reads the state the

@@ -86,9 +86,10 @@ class MainActivity : ComponentActivity() {
         if (savedInstanceState == null) resumeReadingIfAsked(intent)
         setContent {
             val state = viewModel.uiState.collectAsStateWithLifecycle().value
-            androidx.compose.runtime.LaunchedEffect(state.capture.companionActive, state.capture.isRunning) {
+            androidx.compose.runtime.LaunchedEffect(state.capture.companionActive, state.capture.isRunning, state.settings.onPhone) {
                 volumeControlStream = when {
-                    state.capture.companionActive -> android.media.AudioManager.STREAM_VOICE_CALL
+                    // The phone's own voice is media; only the conversation over the network is a call.
+                    state.capture.companionActive && !state.settings.onPhone -> android.media.AudioManager.STREAM_VOICE_CALL
                     state.capture.isRunning -> android.media.AudioManager.STREAM_MUSIC
                     else -> android.media.AudioManager.USE_DEFAULT_STREAM_TYPE
                 }
@@ -110,7 +111,10 @@ class MainActivity : ComponentActivity() {
                         onLiveVoiceChange = viewModel::setLiveVoice,
                         onPreviousModelsChange = viewModel::setPreviousModels,
                         onPreviewVoice = viewModel::previewVoice,
-                        onUseLocalOcrChange = viewModel::setUseLocalOcr,
+                        onPhoneChange = viewModel::setOnPhone,
+                        phoneModel = viewModel.phoneModel.state.collectAsStateWithLifecycle().value,
+                        onFetchPhoneModel = viewModel.phoneModel::fetch,
+                        onRemovePhoneModel = viewModel::removePhoneModel,
                         onDescribeAlongsideTextChange = viewModel::setDescribeAlongsideText,
                         onViewportModeChange = viewModel::setViewportMode,
                         onCaptureFailureEvidenceChange = viewModel::setCaptureFailureEvidence,

@@ -111,12 +111,12 @@ object DbPostProcessor {
     data class Detection(val boxes: List<TextBox>, val census: Census, val frame: PageFrame? = null)
 
     /**
-     * DB's own unclip ratio. The offset is area x ratio / perimeter of the region, which for a line
-     * is about three quarters of its height on each side. The previous growth, 0.4 of the shorter
-     * side, was half that, and the crops it produced cut the first and last letters of a word:
-     * "سعة المجم" for سعة المجمد and "reme" for Creme in the 06 Dec 2026 bundle.
+     * How far a region is grown before it is cut out: area x ratio / perimeter on each side. DB's own ratio is
+     * 1.5, and far less cuts the first and last letters of a word off. On closely set print 1.5 reached into the lines
+     * above and below, and the reader read two lines as one: on labels and signs with known print it
+     * read 75 words of a hundred with 1.5, 84 with this, 78 with 1.0.
      */
-    const val UNCLIP_RATIO_DB = 1.5f
+    const val UNCLIP_RATIO_DB = 1.12f
 
     /** Regions whose own axis is used for their crop must be at least this elongated. */
     private const val OWN_AXIS_ELONGATION = 3f

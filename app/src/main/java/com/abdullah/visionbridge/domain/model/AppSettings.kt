@@ -32,8 +32,8 @@ data class AppSettings(
      */
     val interruptSpeechOnVisualChange: Boolean = true,
     val sceneDescriptionStyle: SceneDescriptionStyle = SceneDescriptionStyle.COMPREHENSIVE,
-    /** Read text with the on-device PP-OCR engine instead of Gemini. Describing stays cloud-only. */
-    val useLocalOcr: Boolean = false,
+    /** Read, describe and answer on the phone alone; nothing is sent anywhere. The user's choice only. */
+    val onPhone: Boolean = false,
     /** Add one contextual sentence only after a grounded text reading. */
     val describeAlongsideText: Boolean = false,
     /** How much of the captured image the on-device reader uses. Speed against fine print. */

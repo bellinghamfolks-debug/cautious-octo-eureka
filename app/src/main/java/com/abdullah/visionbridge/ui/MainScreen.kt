@@ -157,10 +157,10 @@ fun MainScreen(
                             .semantics {
                                 contentDescription = when {
                                     state.hasApiKey -> "بدء مشاركة الشاشة وتشغيل VisionBridge"
-                                    state.settings.useLocalOcr ->
-                                        "بدء مشاركة الشاشة. قراءة النص ستعمل عبر PP-OCRv5 على الجهاز"
+                                    state.settings.onPhone ->
+                                        "بدء مشاركة الشاشة. يعمل كل شيء داخل الهاتف بدون إنترنت"
                                     else ->
-                                        "بدء مشاركة الشاشة. يلزم Gemini API Key أو تفعيل PP-OCRv5 من الإعدادات"
+                                        "بدء مشاركة الشاشة. يلزم Gemini API Key أو تفعيل العمل بدون إنترنت من الإعدادات"
                                 }
                             },
                     ) {
@@ -176,7 +176,7 @@ fun MainScreen(
                         .height(56.dp)
                         .semantics {
                             contentDescription =
-                                "فتح الإعدادات: Gemini API Key، نموذج Gemini، OCR على الجهاز، النطق، والتشخيص"
+                                "فتح الإعدادات: Gemini API Key، العمل بدون إنترنت، النطق، والتشخيص"
                         },
                 ) {
                     Icon(Icons.Default.Settings, contentDescription = null)
@@ -204,8 +204,8 @@ private fun StatusCard(state: MainUiState) {
                     append("حالة VisionBridge: ${state.capture.status}. ")
                     append(engineSummary(state))
                     append(". ")
-                    if (!state.hasApiKey && !state.settings.useLocalOcr) {
-                        append("لا يوجد Gemini API Key محفوظ، وPP-OCRv5 غير مفعّل. ")
+                    if (!state.hasApiKey && !state.settings.onPhone) {
+                        append("لا يوجد Gemini API Key محفوظ، والعمل بدون إنترنت غير مفعّل. ")
                     }
                     state.capture.live?.let { append("${it.summary}. ") }
                     state.capture.error?.let { append("الخطأ: $it. ") }
@@ -226,8 +226,8 @@ private fun StatusCard(state: MainUiState) {
                 Text(live.summary)
                 if (live.model.isNotBlank()) Text("النموذج: ${live.model}")
             }
-            if (!state.hasApiKey && !state.settings.useLocalOcr) {
-                Text("يلزم Gemini API Key أو تفعيل PP-OCRv5 من الإعدادات.")
+            if (!state.hasApiKey && !state.settings.onPhone) {
+                Text("يلزم Gemini API Key أو تفعيل العمل بدون إنترنت من الإعدادات.")
             }
             state.capture.error?.let { Text("خطأ: $it", color = MaterialTheme.colorScheme.error) }
             state.capture.lastResult?.let {
@@ -235,7 +235,7 @@ private fun StatusCard(state: MainUiState) {
                 Text(it.text)
                 if (it.sceneTail.isNotBlank()) Text("وصف موجز: " + it.sceneTail)
                 Text("المصدر: " + when (it.source) {
-                    AnalysisSource.LOCAL_OCR -> "PP-OCRv5 على الجهاز"
+                    AnalysisSource.LOCAL_OCR -> "داخل الهاتف"
                     AnalysisSource.GEMINI -> "Gemini المباشر"
                 })
             }
@@ -251,8 +251,8 @@ private fun StatusCard(state: MainUiState) {
  * status.
  */
 private fun engineSummary(state: MainUiState): String =
-    if (state.settings.useLocalOcr) {
-        "قراءة النص: PP-OCRv5 على الجهاز. وصف المشهد: Gemini عبر الإنترنت"
+    if (state.settings.onPhone) {
+        "يعمل كل شيء داخل الهاتف بدون إنترنت"
     } else {
         "القراءة والوصف بصوت Gemini المباشر"
     }

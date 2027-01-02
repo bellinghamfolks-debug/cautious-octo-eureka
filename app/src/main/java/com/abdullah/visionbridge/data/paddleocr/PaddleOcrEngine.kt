@@ -265,7 +265,7 @@ class PaddleOcrEngine(
      * picture. A moment is given for that other reading to let go: it is usually the check of the last
      * page's numbers, just cancelled because the view changed.
      */
-    suspend fun locateText(bitmap: Bitmap): List<TextBox>? = whenFree { active -> detect(active, bitmap, LIVE_FULL_EDGE).boxes }
+    suspend fun locateText(bitmap: Bitmap): List<TextBox>? = whenFree { active -> detect(active, bitmap, LOCATE_EDGE).boxes }
 
     /**
      * How surely the reader reads the print at [boxes], from 0 to 1: the middle one of a few lines, the small
@@ -837,33 +837,43 @@ class PaddleOcrEngine(
      * out of 91 crops across both field bundles, at the price of a full recognition for each.
      */
     private fun recognizeAll(active: Sessions, crops: List<Bitmap>, normalizePolarity: Boolean): List<LineReading?> {
-        val upright = uprightAll(active, crops)
-        try {
-            val tensors = upright.map { OcrImagePreprocessor.toRecognitionTensor(it, normalizePolarity) }
-            val arabic = recognizeBatch(active, tensors, active.arabic, active.arabicDictionary, OcrScript.ARABIC)
-            val needsLatin = tensors.indices.filter { index ->
-                val reading = arabic[index]
-                reading != null && reading.confidence >= ENGLISH_HEAD_FLOOR &&
-                    !BilingualLineSelector.isPureConfidentArabic(reading)
+        val asSeen = recognizeUpright(active, crops, normalizePolarity)
+        // The classifier is asked only about lines that did not read well, and is not believed: on the field
+        // pictures it turned clean lines over, which came out as letters strewn about. The reading decides.
+        val doubtful = crops.indices.filter { (asSeen[it]?.confidence ?: 0f) < UPRIGHT_ENOUGH }
+        if (doubtful.isEmpty()) return asSeen
+        val flagged = upsideDown(active, doubtful.map { crops[it] }).let { turned -> doubtful.filterIndexed { slot, _ -> turned[slot] } }
+        if (flagged.isEmpty()) return asSeen
+        val turned = flagged.map { OcrImagePreprocessor.rotate180(crops[it]) }
+        val other = try { recognizeUpright(active, turned, normalizePolarity) } finally { turned.forEach { it.recycle() } }
+        val better = flagged.indices.filter { (other[it]?.confidence ?: 0f) >= (asSeen[flagged[it]]?.confidence ?: 0f) + TURNED_BETTER_BY }
+        DiagnosticHub.record("PPOCR_UPSIDE_DOWN", mapOf("suspected" to flagged.size, "turned" to better.size))
+        return asSeen.toMutableList().also { all -> better.forEach { all[flagged[it]] = other[it] } }
+    }
+
+    private fun recognizeUpright(active: Sessions, upright: List<Bitmap>, normalizePolarity: Boolean): List<LineReading?> {
+        val tensors = upright.map { OcrImagePreprocessor.toRecognitionTensor(it, normalizePolarity) }
+        val arabic = recognizeBatch(active, tensors, active.arabic, active.arabicDictionary, OcrScript.ARABIC)
+        val needsLatin = tensors.indices.filter { index ->
+            val reading = arabic[index]
+            reading != null && reading.confidence >= ENGLISH_HEAD_FLOOR &&
+                !BilingualLineSelector.isPureConfidentArabic(reading)
+        }
+        val latin = arrayOfNulls<LineReading>(tensors.size)
+        if (needsLatin.isNotEmpty()) {
+            recognizeBatch(active, needsLatin.map { tensors[it] }, active.latin, active.latinDictionary, OcrScript.LATIN)
+                .forEachIndexed { slot, reading -> latin[needsLatin[slot]] = reading }
+        }
+        return tensors.indices.map { index ->
+            val arabicReading = arabic[index]
+            if (arabicReading != null && BilingualLineSelector.isPureConfidentArabic(arabicReading)) {
+                recordLineDecision(arabicReading, arabicReading, null, englishHeadSkipped = true)
+                arabicReading
+            } else {
+                val chosen = BilingualLineSelector.select(arabicReading, latin[index])
+                recordLineDecision(chosen, arabicReading, latin[index], englishHeadSkipped = index !in needsLatin)
+                chosen
             }
-            val latin = arrayOfNulls<LineReading>(tensors.size)
-            if (needsLatin.isNotEmpty()) {
-                recognizeBatch(active, needsLatin.map { tensors[it] }, active.latin, active.latinDictionary, OcrScript.LATIN)
-                    .forEachIndexed { slot, reading -> latin[needsLatin[slot]] = reading }
-            }
-            return tensors.indices.map { index ->
-                val arabicReading = arabic[index]
-                if (arabicReading != null && BilingualLineSelector.isPureConfidentArabic(arabicReading)) {
-                    recordLineDecision(arabicReading, arabicReading, null, englishHeadSkipped = true)
-                    arabicReading
-                } else {
-                    val chosen = BilingualLineSelector.select(arabicReading, latin[index])
-                    recordLineDecision(chosen, arabicReading, latin[index], englishHeadSkipped = index !in needsLatin)
-                    chosen
-                }
-            }
-        } finally {
-            upright.forEachIndexed { index, bitmap -> if (bitmap !== crops[index]) bitmap.recycle() }
         }
     }
 
@@ -897,21 +907,13 @@ class PaddleOcrEngine(
         )
     }
 
-    /**
-     * Turns upside-down lines the right way up before they reach a recognizer, one classifier run
-     * for the whole batch.
-     *
-     * A mirrored screen can arrive rotated, and a recognizer shown a 180-degree line does not fail —
-     * it returns whatever those shapes look like the right way up, which is the confidently-wrong
-     * output this pipeline exists to avoid. The classifier's threshold is deliberately high: leaving
-     * a line alone costs one bad line, while rotating a correctly-oriented one costs a good line.
-     */
-    private fun uprightAll(active: Sessions, crops: List<Bitmap>): List<Bitmap> {
+    /** Which [crops] the orientation classifier takes to be upside down: a suspicion, never a verdict. */
+    private fun upsideDown(active: Sessions, crops: List<Bitmap>): BooleanArray {
         val batch = OcrImagePreprocessor.stack(
             crops.map { OcrImagePreprocessor.toOrientationTensor(it, ORIENTATION_HEIGHT, ORIENTATION_WIDTH) },
             minWidth = ORIENTATION_WIDTH,
         )
-        val upsideDown = runTensor(
+        return runTensor(
             active.environment,
             active.orientation,
             batch.data,
@@ -920,7 +922,6 @@ class PaddleOcrEngine(
             // The classifier emits [N, 2]: probability of 0 degrees, then of 180.
             BooleanArray(batch.count) { index -> output.size >= 2 * (index + 1) && output[2 * index + 1] >= ORIENTATION_CONFIDENCE }
         }
-        return crops.mapIndexed { index, crop -> if (upsideDown[index]) OcrImagePreprocessor.rotate180(crop) else crop }
     }
 
     /** One recognition head over a padded batch; readings align with [tensors]. */
@@ -1215,7 +1216,10 @@ class PaddleOcrEngine(
         const val MAX_CROPS_PER_FRAME = 120
 
         /** Live detection sizes; see [liveScale]. */
-        const val LIVE_FULL_EDGE = 960
+        const val LIVE_FULL_EDGE = 1600
+
+        /** Finding where print is needs less than reading it: the cloud reads, and is only shown the place. */
+        const val LOCATE_EDGE = 960
         const val LIVE_SMALL_EDGE = 704
 
         /** A line this many pixels tall in the 704 map is comfortably detectable there. */
@@ -1225,6 +1229,12 @@ class PaddleOcrEngine(
         const val ORIENTATION_HEIGHT = 48
         const val ORIENTATION_WIDTH = 192
         const val ORIENTATION_CONFIDENCE = 0.9f
+
+        /** A line read this surely is the right way up. */
+        const val UPRIGHT_ENOUGH = .85f
+
+        /** How much surer the other way up has to be. */
+        const val TURNED_BETTER_BY = .08f
 
         /** Where RapidOCR's ONNX exports keep the recognizer's character list. */
         private const val DICTIONARY_METADATA_KEY = "character"

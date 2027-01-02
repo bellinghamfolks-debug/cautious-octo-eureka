@@ -34,7 +34,7 @@ import java.util.concurrent.atomic.AtomicLong
  * lost the very text that was next in line to be spoken. Blocks are now queued without a ceiling and
  * are only ever discarded together, when a genuinely different reading supersedes this one.
  *
- * Content de-duplication does not belong here either. It lives one level up in [ReadingLedger],
+ * Content de-duplication does not belong here either. It lives one level up in HeardPage in data/phone,
  * which decides whether a whole page deserves to be read, so a retry of a half-heard page can no
  * longer have most of its blocks silenced individually.
  */

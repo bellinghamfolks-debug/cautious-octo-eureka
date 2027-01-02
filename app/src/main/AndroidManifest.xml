@@ -31,6 +31,11 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.VisionBridge"
         android:usesCleartextTraffic="false">
+        <!-- The graphics processor, for the language model that runs on the phone; without it the processor cores do the work. -->
+        <uses-native-library android:name="libOpenCL.so" android:required="false" />
+        <uses-native-library android:name="libOpenCL-pixel.so" android:required="false" />
+        <uses-native-library android:name="libvndksupport.so" android:required="false" />
+
 
         <activity
             android:name=".ui.MainActivity"

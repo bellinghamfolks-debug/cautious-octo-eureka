@@ -1,9 +1,7 @@
 package com.abdullah.visionbridge.domain.model
 
 /**
- * Which engine produced a result. `LOCAL_OCR` is PP-OCRv5 on the device; `GEMINI` is the cloud.
- * There is no third value: the on-device engine reads text and never describes a scene, so a scene
- * description always comes from the cloud.
+ * Which engine produced a result. `LOCAL_OCR` is the phone itself; `GEMINI` is the cloud.
  */
 enum class AnalysisSource { LOCAL_OCR, GEMINI }
 

@@ -75,7 +75,7 @@ class ProjectionOwnershipTest {
         val onStop = functionBody("onStop")
         assertTrue(
             "onStop must speak a notice; a blind user cannot see runtime.stopped().",
-            onStop.contains("notices.say("),
+            onStop.contains("container.say("),
         )
     }
 

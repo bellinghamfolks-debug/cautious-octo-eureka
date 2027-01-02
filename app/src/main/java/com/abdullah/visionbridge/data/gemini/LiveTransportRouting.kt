@@ -1,6 +1,5 @@
 package com.abdullah.visionbridge.data.gemini
 
-import com.abdullah.visionbridge.domain.model.AnalysisMode
 import com.abdullah.visionbridge.domain.model.AppSettings
 
 /**
@@ -16,6 +15,9 @@ import com.abdullah.visionbridge.domain.model.AppSettings
  * answered in the model's own voice, reading by the `report_visible_text` call that the app speaks.
  * Falling back to [FrameTurnTransport] over SSE stays the last resort rather than the plan.
  *
+ * Nothing goes there while the user works without the network: then [com.abdullah.visionbridge.data.phone.PhoneLane]
+ * reads and describes, and no frame leaves the phone in either mode.
+ *
  * Forcing cellular is the one setting that takes a frame off Live outright: the per-request binding
  * covers Gemini's HTTP sockets, and this is a WebSocket the app holds open across requests.
  */
@@ -23,6 +25,5 @@ object LiveTransportRouting {
 
     /** True when this frame belongs on the Live socket rather than the frame-bound SSE lane. */
     fun carriedByLive(settings: AppSettings): Boolean =
-        !settings.forceCellular &&
-            (settings.mode == AnalysisMode.SCENE_DESCRIPTION || !settings.useLocalOcr)
+        !settings.forceCellular && !settings.onPhone
 }

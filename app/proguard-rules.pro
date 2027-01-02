@@ -5,6 +5,9 @@
 
 # Called from native code by name.
 -keep class ai.onnxruntime.** { *; }
+-keep class com.google.ai.edge.litertlm.** { *; }
+-keep class com.google.ai.edge.litert.** { *; }
+-dontwarn com.google.ai.edge.**
 
 # kotlinx.serialization generates serializers at compile time.
 -keepattributes *Annotation*, InnerClasses, Signature, SourceFile, LineNumberTable

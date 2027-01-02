@@ -79,7 +79,7 @@ class FrameBoundCoordinator(private val transport: FrameTurnTransport, private v
         if(eligible && opportunityCapturedAt==null)opportunityCapturedAt=trace.capturedAtElapsedNanos
         val turn=AnalysisTurn(trace.traceId,trace.traceId,trace.frameId,gate.generation(),settings.mode,
             trace.capturedAtEpochMs,trace.capturedAtElapsedNanos,
-            if(settings.useLocalOcr && settings.mode==AnalysisMode.TEXT_READING) "PP-OCRv5" else FrameTurnTransport.MODEL,
+            FrameTurnTransport.MODEL,
             FrameTurnTransport.PROMPT_VERSION,UUID.randomUUID().toString(),
             opportunityCapturedAtNanos=opportunityCapturedAt ?: trace.capturedAtElapsedNanos)
         val blackRatio=pixels.count { it<8 }.toDouble()/pixels.size
@@ -159,7 +159,7 @@ class FrameBoundCoordinator(private val transport: FrameTurnTransport, private v
                         "imageHash" to encoded.imageHash))
                     TextGroundingGate.Evidence(result.text,result.confidence,result.detectedBoxCount)
                 } else null
-                val preflight=if(requiredGrounding && (settings.useLocalOcr || acceptedOpticalText.isNotEmpty())) evidenceTask?.await() else null
+                val preflight=if(requiredGrounding && acceptedOpticalText.isNotEmpty()) evidenceTask?.await() else null
                 if(textMode && preflight!=null && preflight.confidence>=.80f && preflight.text.isNotBlank() &&
                     TextGroundingGate.canonical(preflight.text)==acceptedOpticalText) {
                     skip(c,"optically_verified_duplicate")
@@ -194,7 +194,7 @@ class FrameBoundCoordinator(private val transport: FrameTurnTransport, private v
                             val delta=currentText.removePrefix(acceptedReading).trim()
                             acceptedReading=currentText;readingComplete=o.readingComplete
                             if(readingComplete) { policy.result(true);acceptedOpticalText=evidence?.let { TextGroundingGate.canonical(it.text) }.orEmpty() }
-                            val r=AnalysisResult(currentText,if(settings.useLocalOcr)AnalysisSource.LOCAL_OCR else AnalysisSource.GEMINI,turn=o.turn)
+                            val r=AnalysisResult(currentText,AnalysisSource.GEMINI,turn=o.turn)
                             if(runtime.result(r)&&settings.speechEnabled&&delta.isNotEmpty())
                                 tts.speakTurn(r,settings.speechRate,"READ_TEXT",spokenText=delta)
                         }
@@ -212,41 +212,29 @@ class FrameBoundCoordinator(private val transport: FrameTurnTransport, private v
                         }
                     }
                 }
-                if(settings.useLocalOcr&&textMode) {
-                    val evidence=checkNotNull(evidenceTask).await()
-                    val turn=capture.copy(submittedAtNanos=SystemClock.elapsedRealtimeNanos(),imageHash=encoded.imageHash)
-                    if(!activateAndBind(turn))return@withContext
-                    bound=turn;DiagnosticHub.record("LOCAL_FRAME_BOUND",turn.fields()+mapOf(
-                        "captureProfile" to settings.captureProfile.name,
-                        "sceneDescriptionStyle" to settings.sceneDescriptionStyle.name,
-                        "outputWidth" to encoded.width,"outputHeight" to encoded.height,
-                        "encodedBytes" to encoded.bytes.size,"quality" to encoded.quality))
-                    accept(FrameTurnTransport.Output(turn,evidence.text,"",(evidence.confidence*100).toInt(),true,false))
-                } else {
-                    val key = requireNotNull(apiKey)
-                    failureStage = "cloud_transport_or_optical_verification"
-                    val output=consumeLatestTurnOutput(
-                        produce={ emit ->
-                            // emit cannot suspend. Waiting for PP-OCR must never stop SSE draining
-                            // or spend the network timeout on local inference.
-                            transport.analyze(capture,encoded,settings,key,onSubmitted={
-                                if(activateAndBind(it)) {
-                                    bound=it
-                                    if(GroundingPolicy.advisory(settings)) startAdvisory(it,encoded,c.trace)
-                                    true
-                                } else false
-                            },onPartial=emit).also {
-                                DiagnosticHub.record("TRANSPORT_RESPONSE_COMPLETED",it.turn.fields())
-                            }
-                        },
-                        consume={ accept(it) },
-                    )
-                    if(textMode&&readingComplete&&acceptedReading==output.text.trimEnd()&&output.tail.isNotBlank()&&output.tail.split(Regex("\\s+")).size<=28) {
-                        gate.commit(output.turn) {
-                            val r=AnalysisResult(output.text,AnalysisSource.GEMINI,sceneTail=output.tail,turn=output.turn)
-                            runtime.result(r)
-                            if(settings.speechEnabled)tts.speakTurn(r,settings.speechRate,"SCENE_TAIL",spokenText=output.tail)
+                val key = requireNotNull(apiKey)
+                failureStage = "cloud_transport_or_optical_verification"
+                val output=consumeLatestTurnOutput(
+                    produce={ emit ->
+                        // emit cannot suspend. Waiting for PP-OCR must never stop SSE draining
+                        // or spend the network timeout on local inference.
+                        transport.analyze(capture,encoded,settings,key,onSubmitted={
+                            if(activateAndBind(it)) {
+                                bound=it
+                                if(GroundingPolicy.advisory(settings)) startAdvisory(it,encoded,c.trace)
+                                true
+                            } else false
+                        },onPartial=emit).also {
+                            DiagnosticHub.record("TRANSPORT_RESPONSE_COMPLETED",it.turn.fields())
                         }
+                    },
+                    consume={ accept(it) },
+                )
+                if(textMode&&readingComplete&&acceptedReading==output.text.trimEnd()&&output.tail.isNotBlank()&&output.tail.split(Regex("\\s+")).size<=28) {
+                    gate.commit(output.turn) {
+                        val r=AnalysisResult(output.text,AnalysisSource.GEMINI,sceneTail=output.tail,turn=output.turn)
+                        runtime.result(r)
+                        if(settings.speechEnabled)tts.speakTurn(r,settings.speechRate,"SCENE_TAIL",spokenText=output.tail)
                     }
                 }
             }

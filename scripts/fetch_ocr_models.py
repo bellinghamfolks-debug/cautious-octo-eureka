@@ -45,9 +45,10 @@ class Model:
 MODELS = (
     Model(
         "ppocr-det.onnx",
-        "PP-OCRv5/det/ch_PP-OCRv5_det_mobile.onnx",
-        "4d97c44a20d30a81aad087d6a396b08f786c4635742afc391f6621f5c6ae78ae",
-        "PP-OCRv5 mobile text detection",
+        # PaddlePaddle's own publication; RapidOCR's release does not carry version 6.
+        "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx/resolve/28fe5895c24fd108c19eb3e8479f4ab385fbfc62/inference.onnx",
+        "d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e",
+        "PP-OCRv6 small text detection",
     ),
     Model(
         "ppocr-rec-ar.onnx",
@@ -91,7 +92,7 @@ def download(model: Model) -> None:
     partial = target.with_suffix(target.suffix + ".partial")
     failures = []
 
-    for template in MIRRORS:
+    for template in (model.remote_path,) if model.remote_path.startswith("https://") else MIRRORS:
         url = template.format(revision=REVISION, path=model.remote_path)
         try:
             with urllib.request.urlopen(url, timeout=120) as response:

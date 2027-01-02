@@ -62,8 +62,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun setUseLocalOcr(enabled: Boolean) = viewModelScope.launch {
-        container.settingsRepository.setUseLocalOcr(enabled)
+    val phoneModel get() = container.phoneModel
+    fun removePhoneModel() { container.phoneVision.release(); container.phoneModel.remove() }
+    fun setOnPhone(enabled: Boolean) = viewModelScope.launch {
+        container.settingsRepository.setOnPhone(enabled)
         // Cloud reading still needs the local optical validator. Mode changes must not unload it
         // while a frame-bound request is using its evidence.
         message.value = if (enabled) {

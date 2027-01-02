@@ -32,7 +32,7 @@ Run exactly:
 A change is not complete until `lintDebug`, `testDebugUnitTest`, and `assembleDebug` all pass.
 
 There are no build flags and no native compilation step. The project is Kotlin only: the on-device
-reader is PP-OCRv5 driven through the prebuilt ONNX Runtime Android AAR, so a full build is minutes,
+reader is PP-OCR driven through the prebuilt ONNX Runtime Android AAR, the language model runs through the prebuilt LiteRT-LM AAR, so a full build is minutes,
 not the hour a llama.cpp compile used to take.
 
 The four PP-OCR models are not committed. `scripts/fetch_ocr_models.py` fetches them into
@@ -174,18 +174,29 @@ assert on-device behaviour from unit tests alone.
 - `data/speech/BilingualTtsEngine.kt`: Arabic/English speech segmentation and the ordered, lossless
   reading queue. Blocks of one reading are never dropped for capacity; only a superseding reading
   discards them.
-- `data/speech/ReadingLedger.kt`: decides whether a recognized page is new, a continuation of one the
-  user has partly heard, or already read. Text reading has no per-block de-duplication.
-- `data/speech/DocumentSpeechPolicy.kt`: pure line-level page identity and continuation rules.
 - `ui/MainScreen.kt`: minimal TalkBack-first surface — status, mode, start/stop.
 - `ui/SettingsScreen.kt`: everything configured once — key, model, capture accuracy, speech,
   diagnostics.
-- Routing between cloud and on-device is `data/gemini/LiveTransportRouting.kt` plus the lane choice
-  in `MediaProjectionService`. Never add a silent local-to-cloud fallback; choosing the local engine
-  is a choice about where screen content goes.
-- `data/paddleocr/`: the optional on-device reader — PP-OCRv5 detection, orientation and the Arabic
-  and English recognition heads, run through ONNX Runtime. `PaddleOcrEngine` is driven directly by
-  `FrameBoundCoordinator`. It reads text only and refuses scene description by design; do not paper
-  over that with a stub description. See `docs/LOCAL_OCR_SETUP.md`.
+- `data/phone/` (build 103): everything without the network, behind one switch (`AppSettings.onPhone`) for reading, describing and the
+  companion. `LiveTransportRouting` sends nothing to the cloud while it is on. Never add a silent fallback either way: the
+  switch is a choice about where the picture goes. Measured in `docs/LOCAL_MODELS.md`; try changes with the trial below before believing them.
+  - `PhoneLane`: reads and describes. The small reader (PP-OCR) is asked first; every line certain (.93) and the language model is not
+    asked at all. Otherwise Gemma 4 E4B (`PhoneVision`, LiteRT-LM, GPU then CPU) reads the page and `PageWitness` lets through what
+    the small reader bears out. Do not take that witness away: on blurred print the model invents fluently, the same thing each time it
+    is asked. `HeardPage` says each line once. `PageWatch` is shared with the cloud lane.
+  - `Sentences.callsItSafe`: told never to, the model said "there are no obstacles" of a wall. Such sentences are dropped in code. Keep it.
+  - `PhoneCompanion`: a spoken question is written down first, then asked with the picture and the exact print. Asked from the sound
+    alone the answer followed the question's wording. Half duplex: it does not listen while it speaks.
+  - `TtsPhoneVoice`: the one queue for all speech without the network. `announce` (notices, the mode button) is heard to its end though the old
+    mode ends a moment later.
+  - `PhoneModel`: 3.5 GB, fetched once by Android's download service, revision and SHA-256 pinned. Never open an unchecked file. A graphics
+    driver that kills the app is given up after one attempt (`PhoneVision`, `trying_graphics`).
+- `data/paddleocr/`: the small reader — PP-OCRv6 detection (small), PP-OCRv5 recognition heads for Arabic and English (v6 knows no Arabic, and its
+  English was no better), and the orientation classifier, through ONNX Runtime. The classifier is a suspicion, never a verdict: it turned
+  clean lines upside down until build 103, and those were read as strewn letters. Reading detects at 1600, `locateText` at 960. Unclip is 1.12: at DB's 1.5 closely set
+  lines were read two at a time.
+- The trial without the network: `app/src/trial/.../LocalReadingBench.kt` (pictures with known print through the app's own reader) and `PhoneLaneTrial.kt` (a
+  day of a blind user with the app's own lane and the real model), both free and on a workstation. Desktop ONNX Runtime cuts a model's character
+  list short; the bench puts that right, the phone does not need it.
 - `data/paddleocr/RecognizedLine.kt`: the rule that picks between the two recognizers' readings of
   the same crop. The two confidences are not comparable — read the comment there before changing it.

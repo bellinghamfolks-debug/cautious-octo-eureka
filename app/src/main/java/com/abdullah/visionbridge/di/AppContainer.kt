@@ -59,6 +59,35 @@ class AppContainer(context: Context) {
     suspend fun exactLines(image: android.graphics.Bitmap): List<String> =
         TextGroundingGate.liveReading(readOptical(image)).lines().map(String::trim).filter(String::isNotEmpty)
 
+    /** Set by the capture service: whether the user works without the network now. */
+    @Volatile var onPhone = false
+
+    val phoneModel by lazy { com.abdullah.visionbridge.data.phone.PhoneModel(appContext) }
+    val phoneVision by lazy { com.abdullah.visionbridge.data.phone.PhoneVision(appContext, phoneModel) }
+    val phoneVoice by lazy { com.abdullah.visionbridge.data.phone.TtsPhoneVoice(tts) { noticeChoice.speed } }
+    val smallReader = object : com.abdullah.visionbridge.data.phone.SmallReader {
+        override suspend fun locate(picture: android.graphics.Bitmap) = locateText(picture)
+        override suspend fun legibility(picture: android.graphics.Bitmap, spots: List<com.abdullah.visionbridge.data.paddleocr.TextBox>) =
+            localOcrEngine.legibility(picture, spots)
+        override suspend fun read(picture: android.graphics.Bitmap): TextGroundingGate.Evidence {
+            localOcrEngine.ensureLoaded().getOrThrow()
+            val rows = mutableListOf<TextGroundingGate.OpticalLine>()
+            val result = localOcrEngine.read(picture, LocalReadingQuality.MAXIMUM, livePreview = true) { row, confidence, _ ->
+                if (confidence.isFinite() && row.isNotBlank()) rows += TextGroundingGate.OpticalLine(row, confidence, localOcrEngine.lastLineHeightPx)
+            }
+            return TextGroundingGate.Evidence(result.text, result.confidence, result.detectedBoxCount, rows, result.unreadableLines)
+        }
+    }
+    val phoneLane by lazy {
+        com.abdullah.visionbridge.data.phone.PhoneLane(
+            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default),
+            smallReader, phoneVision, phoneVoice,
+            show = { text, working -> if (text.isNotEmpty()) runtime.notice(text); runtime.processing(working) })
+    }
+
+    /** Says one of the app's own sentences: without the network in the phone's voice, in turn with everything else. */
+    fun say(notice: String) { if (onPhone) phoneVoice.announce(notice) else notices.say(notice) }
+
     /** Plays a short sample of a Gemini voice for the settings screen. */
     val voicePreview by lazy { com.abdullah.visionbridge.data.gemini.VoicePreview(apiKeyStore) }
 
@@ -80,7 +109,7 @@ class AppContainer(context: Context) {
         val next = com.abdullah.visionbridge.data.gemini.NoticeVoice.Choice(settings.liveVoice, settings.speechRate, settings.previousModels)
         val otherVoice = next.copy(speed = noticeChoice.speed) != noticeChoice
         noticeChoice = next
-        if (otherVoice) notices.prepare(afterMs = 4_000)
+        if (otherVoice && !settings.onPhone) notices.prepare(afterMs = 4_000)
     }
 
     val liveTransport by lazy {
@@ -94,5 +123,5 @@ class AppContainer(context: Context) {
     }
     val coordinator = FrameBoundCoordinator(FrameTurnTransport(CellularNetworkManager(appContext)),
         localOcrEngine,apiKeyStore,tts,runtime,PaddleOcrEngine(appContext,advisoryProfile=true),
-        announce = { notice -> notices.say(notice) })
+        announce = ::say)
 }

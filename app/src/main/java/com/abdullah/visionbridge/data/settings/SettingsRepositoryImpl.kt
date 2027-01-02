@@ -33,7 +33,7 @@ class SettingsRepositoryImpl(private val context: Context) : SettingsRepository 
             captureProfile = CaptureProfile.fromStored(values[Keys.CAPTURE_PROFILE]),
             interruptSpeechOnVisualChange = values[Keys.SMART_TARGET_INTERRUPTION_V1] ?: true,
             sceneDescriptionStyle = SceneDescriptionStyle.fromStored(values[Keys.SCENE_DESCRIPTION_STYLE]),
-            useLocalOcr = values[Keys.USE_LOCAL_OCR] ?: false,
+            onPhone = values[Keys.USE_LOCAL_OCR] ?: false,
             describeAlongsideText = values[Keys.DESCRIBE_ALONGSIDE_TEXT] ?: false,
             viewportMode = ViewportMode.fromStored(values[Keys.VIEWPORT_MODE]),
             captureFailureEvidence = values[Keys.CAPTURE_FAILURE_EVIDENCE] ?: false,
@@ -53,7 +53,7 @@ class SettingsRepositoryImpl(private val context: Context) : SettingsRepository 
         update(Keys.SMART_TARGET_INTERRUPTION_V1, enabled)
     override suspend fun setSceneDescriptionStyle(style: SceneDescriptionStyle) =
         update(Keys.SCENE_DESCRIPTION_STYLE, style.name)
-    override suspend fun setUseLocalOcr(enabled: Boolean) = update(Keys.USE_LOCAL_OCR, enabled)
+    override suspend fun setOnPhone(enabled: Boolean) = update(Keys.USE_LOCAL_OCR, enabled)
     override suspend fun setDescribeAlongsideText(enabled: Boolean) =
         update(Keys.DESCRIBE_ALONGSIDE_TEXT, enabled)
     override suspend fun setViewportMode(mode: ViewportMode) = update(Keys.VIEWPORT_MODE, mode.name)

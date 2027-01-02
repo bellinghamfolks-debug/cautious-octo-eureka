@@ -107,7 +107,8 @@ internal object TextZoom {
      */
     fun cutSides(boxes: List<TextBox>, width: Int, height: Int): Set<Side> {
         if (boxes.size < PAGE_LINES) return emptySet()
-        val line = boxes.map { minOf(it.width, it.height) }.sorted()[boxes.size / 2] * 8 / 5
+        // The boxes of long lines held at a tilt are as tall as several; the shorter ones tell the height of a line.
+        val line = boxes.map { minOf(it.width, it.height) }.sorted()[boxes.size / 4] * 8 / 5
         return buildSet {
             if (boxes.minOf { it.top } < line) add(Side.ABOVE)
             if (boxes.maxOf { it.bottom } > height - line) add(Side.BELOW)

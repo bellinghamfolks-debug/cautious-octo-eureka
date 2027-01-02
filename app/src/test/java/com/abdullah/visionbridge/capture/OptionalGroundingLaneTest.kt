@@ -10,7 +10,7 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class OptionalGroundingLaneTest {
     @Test fun disabledTrustStreamsHundredsOfCharactersAndReleasesCloudBeforeThirtySecondVerifier()=runTest {
-        val settings=AppSettings(mode=AnalysisMode.TEXT_READING,useLocalOcr=false,trustGateEnabled=false)
+        val settings=AppSettings(mode=AnalysisMode.TEXT_READING,onPhone=false,trustGateEnabled=false)
         assertFalse(GroundingPolicy.required(settings))
         assertTrue(GroundingPolicy.advisory(settings))
         val guard=OptionalGroundingLane(StandardTestDispatcher(testScheduler))
@@ -57,9 +57,9 @@ class OptionalGroundingLaneTest {
         assertTrue(events.contains("completed"))
     }
 
-    @Test fun strictAndLocalReadingStillRequireEvidence() {
-        assertTrue(GroundingPolicy.required(AppSettings(trustGateEnabled=true,useLocalOcr=false)))
-        assertTrue(GroundingPolicy.required(AppSettings(trustGateEnabled=false,useLocalOcr=true)))
+    @Test fun strictReadingStillRequiresEvidence() {
+        assertTrue(GroundingPolicy.required(AppSettings(trustGateEnabled=true,onPhone=false)))
+        assertFalse(GroundingPolicy.required(AppSettings(trustGateEnabled=false)))
         assertFalse(GroundingPolicy.advisory(AppSettings(mode=AnalysisMode.SCENE_DESCRIPTION)))
     }
 }

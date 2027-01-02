@@ -49,7 +49,7 @@ internal class SightCompanion(
     private val previousModels: () -> Boolean = { false },
     /** Says something the user must hear now: the newest model is not answering. */
     private val announce: (String) -> Unit = {},
-) {
+) : CompanionSession {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
     private val client = LiveConnector.client()
@@ -154,7 +154,7 @@ internal class SightCompanion(
     private var readableFrame: Bitmap? = null
     private var readableFrameAt = 0L
 
-    fun start() {
+    override fun start() {
         scope.launch {
             try {
                 synchronized(this@SightCompanion) {
@@ -323,7 +323,7 @@ internal class SightCompanion(
     }
 
     /** Called on the ImageReader thread, at most five times a second. The caller owns the bitmap. */
-    fun frame(bitmap: Bitmap, captured: Long) {
+    override fun frame(bitmap: Bitmap, captured: Long) {
         if (now() - captured !in 0..CompanionFrames.MAX_FRAME_AGE_MS) return
         val tracked = BitmapFrames.trackedFrame(bitmap, 64, 2)
         val luma = tracked.plane.luma
@@ -440,14 +440,14 @@ internal class SightCompanion(
         return encoded
     }
 
-    @Synchronized fun obscuredView() {
+    @Synchronized override fun obscuredView() {
         val at = now()
         val first = obscuredSince
         if (first == null) obscuredSince = at
         else if (at - first >= 1100L) noImage()
     }
 
-    @Synchronized fun noImage() {
+    @Synchronized override fun noImage() {
         if (closed || viewSeen == null) return
         viewSeen = null
         DiagnosticHub.record("COMPANION_VIEW_MISSING")
@@ -782,7 +782,7 @@ internal class SightCompanion(
     }
 
     /** The user changed the choice of models in settings: the conversation moves over at once. */
-    @Synchronized fun modelsChanged() {
+    @Synchronized override fun modelsChanged() {
         val next = if (previousModels()) CompanionProtocol.PREVIOUS else CompanionProtocol.MODEL
         if (closed || next == model) return
         DiagnosticHub.record("COMPANION_MODEL_CHANGED", mapOf("from" to model, "to" to next, "by" to "user_setting"))
@@ -880,7 +880,7 @@ internal class SightCompanion(
      * it again. For noisy places, and for a private conversation the companion should not hear.
      * Returns whether the microphone is now muted.
      */
-    @Synchronized fun toggleMicrophone(): Boolean {
+    @Synchronized override fun toggleMicrophone(): Boolean {
         microphoneMuted = !microphoneMuted
         if (microphoneMuted) {
             audio.interrupt()
@@ -1129,7 +1129,7 @@ internal class SightCompanion(
         if (!closed) { haptics.signal(CompanionHaptics.Signal.STOPPED); close(); terminal(message) }
     }
 
-    @Synchronized fun close() {
+    @Synchronized override fun close() {
         if (closed) return
         closed = true
         guidance.stop()

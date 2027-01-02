@@ -22,12 +22,12 @@ class LiveTransportRoutingTest {
     private fun settings(
         mode: AnalysisMode,
         forceCellular: Boolean = false,
-        useLocalOcr: Boolean = false,
+        onPhone: Boolean = false,
         captureProfile: CaptureProfile = CaptureProfile.STABLE,
     ) = AppSettings(
         mode = mode,
         forceCellular = forceCellular,
-        useLocalOcr = useLocalOcr,
+        onPhone = onPhone,
         captureProfile = captureProfile,
     )
 
@@ -53,20 +53,10 @@ class LiveTransportRoutingTest {
         }
     }
 
-    /** Choosing the on-device reader is a choice about where screen content goes. */
+    /** Working without the network is a choice about where the picture goes, in every mode. */
     @Test
-    fun `the on-device reader keeps reading off the network`() {
-        assertFalse(
-            LiveTransportRouting.carriedByLive(
-                settings(AnalysisMode.TEXT_READING, useLocalOcr = true),
-            ),
-        )
-        // Describing has no on-device engine, so that setting cannot divert it.
-        assertTrue(
-            LiveTransportRouting.carriedByLive(
-                settings(AnalysisMode.SCENE_DESCRIPTION, useLocalOcr = true),
-            ),
-        )
+    fun `nothing goes to the network while the user works on the phone`() {
+        for (mode in AnalysisMode.entries) assertFalse("$mode", LiveTransportRouting.carriedByLive(settings(mode, onPhone = true)))
     }
 
     /** Live holds one socket open; the per-request cellular binding does not cover it. */

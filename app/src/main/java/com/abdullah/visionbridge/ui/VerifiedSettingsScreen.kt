@@ -67,7 +67,10 @@ fun VerifiedSettingsScreen(
     onLiveVoiceChange: (String) -> Unit,
     onPreviousModelsChange: (Boolean) -> Unit,
     onPreviewVoice: (String) -> Unit,
-    onUseLocalOcrChange: (Boolean) -> Unit,
+    onPhoneChange: (Boolean) -> Unit,
+    phoneModel: com.abdullah.visionbridge.data.phone.PhoneModel.State,
+    onFetchPhoneModel: (overMobileData: Boolean) -> Unit,
+    onRemovePhoneModel: () -> Unit,
     onDescribeAlongsideTextChange: (Boolean) -> Unit,
     onViewportModeChange: (ViewportMode) -> Unit,
     onCaptureFailureEvidenceChange: (Boolean) -> Unit,
@@ -147,13 +150,15 @@ fun VerifiedSettingsScreen(
 
                 SectionTitle("المحرك الفعلي")
                 Text(
-                    if (state.settings.useLocalOcr && state.settings.mode == AnalysisMode.TEXT_READING) {
-                        "القراءة: على الجهاز بالكامل، والنطق بصوت أندرويد. لا يخرج شيء من الهاتف."
+                    if (state.settings.onPhone) {
+                        "القراءة والوصف والرفيق داخل الهاتف بالكامل، بصوت الهاتف. لا يخرج شيء منه."
                     } else {
-                        "القراءة: يستخرج الهاتف النص وينطقه Gemini بصوته. الوصف والرفيق: عبر Gemini Live."
+                        "القراءة والوصف والرفيق عبر Gemini المباشر بصوته، ويراجع الهاتف الأرقام."
                     },
                     modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                 )
+
+                OfflineSection(state.settings.onPhone, onPhoneChange, phoneModel, onFetchPhoneModel, onRemovePhoneModel)
 
                 SectionTitle("Gemini API Key")
                 Text(if (state.hasApiKey) "المفتاح محفوظ ومشفّر على الجهاز." else "لا يوجد مفتاح محفوظ.")
@@ -218,19 +223,7 @@ fun VerifiedSettingsScreen(
                 }
 
                 if (state.settings.mode == AnalysisMode.TEXT_READING) {
-                    SectionTitle("مصدر قراءة النص")
-                    AccessibleSwitchRow(
-                        title = "استخدام PP-OCRv5 على الجهاز",
-                        description = if (state.settings.useLocalOcr) {
-                            "الصور لا تُرسل إلى Gemini للقراءة. هذا اختيار صريح وليس مسارًا احتياطيًا."
-                        } else {
-                            "يستخرج التطبيق السطور الواضحة من الصورة على جهازك، ثم ينطقها بصوت Gemini المباشر."
-                        },
-                        checked = state.settings.useLocalOcr,
-                        onCheckedChange = onUseLocalOcrChange,
-                    )
-
-                    if (!state.settings.useLocalOcr) {
+                    if (!state.settings.onPhone) {
                         AccessibleSwitchRow(
                             title = "جملة وصفية بعد النص",
                             description = if (state.settings.describeAlongsideText) {

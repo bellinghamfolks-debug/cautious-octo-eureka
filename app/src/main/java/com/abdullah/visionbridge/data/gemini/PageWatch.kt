@@ -75,6 +75,17 @@ internal class PageWatch(private val encode: (Bitmap) -> LiveFrameEncoder.Encode
         }
     }
 
+    /** Whether [picture] shows the page, from however far; a view with little on it cannot be told. */
+    fun shows(picture: Bitmap): SamePage.Answer {
+        val sight = sight(picture, emptyList())
+        return synchronized(this) { when {
+            memory.isEmpty -> SamePage.Answer.TOO_PLAIN
+            memory.place(sight) != null -> SamePage.Answer.SAME
+            sight.from(0).size < PLAIN -> SamePage.Answer.TOO_PLAIN
+            else -> SamePage.Answer.OTHER
+        } }
+    }
+
     private fun sight(picture: Bitmap, spots: List<TextBox>): PageMemory.Sight {
         val plane = BitmapFrames.aspectPlane(picture, SamePage.WIDTH)
         val k = plane.width.toDouble() / picture.width
@@ -84,6 +95,7 @@ internal class PageWatch(private val encode: (Bitmap) -> LiveFrameEncoder.Encode
 
     companion object {
         const val MOST_PIECES = 4
+        private const val PLAIN = 60
 
         /**
          * What is cut out for the lines [run]: as wide as all the print, for the phone finds a word of a line and

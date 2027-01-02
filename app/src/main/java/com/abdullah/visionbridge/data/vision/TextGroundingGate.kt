@@ -22,7 +22,7 @@ object TextGroundingGate {
             val lexical = literalTokens(line.text)
             val letters = lexical.sumOf { token -> token.count(Char::isLetter) }
             val digits = lexical.sumOf { token -> token.count(Char::isDigit) }
-            if (!line.confidence.isFinite() || (letters == 0 && digits == 0) || line.text.contains("[؟]")) {
+            if (!line.confidence.isFinite() || (letters == 0 && digits == 0) || line.text.contains("[؟]") || strewn(lexical)) {
                 return@mapNotNull null
             }
             val minimum = when {
@@ -35,6 +35,19 @@ object TextGroundingGate {
             line.text.trim().takeIf { line.confidence >= minimum }
         }.joinToString("\n")
     }
+
+    /**
+     * Letters strewn about, which is what the reader makes of print it cannot see: single letters with gaps between
+     * them, or the same two or three over and over. It is sure enough of each to pass for a line.
+     */
+    internal fun strewn(tokens: List<String>): Boolean {
+        val words = tokens.filter { it.first().isLetter() }
+        val single = words.count { it.length == 1 && it != "و" && it != "a" && it != "i" }
+        if (single >= 2 && single >= words.size * .25) return true
+        val letters = words.sumOf(String::length)
+        return letters >= 8 && words.flatMap(String::asIterable).toSet().size <= maxOf(3.0, letters * .3)
+    }
+
     data class Decision(val accepted: Boolean, val retry: Boolean, val reason: String)
 
     fun modelOnly(text: String, confidence: Int, legible: Boolean, inferred: Boolean): Decision {
