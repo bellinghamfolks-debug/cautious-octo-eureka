@@ -48,4 +48,13 @@ one; words 62/158 and 133/158. Wrong long numbers said: 17 and 13. Invention is 
 - A number read alike in the two sharpest frames counts as sure: 75 of 192 numbers, none wrong; by certainty alone 34.
 - Advice by cause: come closer, hold still, or tilt it.
 
+- A page being read from a picture the phone was not sure of gives way, within its first four seconds, to the clear one.
+
+## On real phones
+
+Xiaomi 14 and Galaxy A36 in Firebase Test Lab, drawn labels with noise, the live service. Print in focus was read to the last
+digit in every run (11 of 11 facts). The reader's look takes 50 to 200 ms on the Xiaomi and 90 to 370 ms on the Galaxy, while
+the picture is encoded. The blurred scene found three faults that no simulation had shown: the wait was over before it began,
+a wrong answer was spoken to its end although the picture had cleared, and two quick requests were owed two closings.
+
 Not known: what the glasses' own zoom adds, the real frame and bit rate, and all of this on the user's own glasses.

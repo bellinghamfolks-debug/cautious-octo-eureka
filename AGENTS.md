@@ -107,6 +107,8 @@ assert on-device behaviour from unit tests alone.
     «هذا كل المكتوب، انتهى النص.» so that this is what is lost, and a reading without it is said again
     (`CloudReading.wasCut`, `askForTheEnd`). Do not shorten that sentence and do not trust the transcript: it runs ahead
     of the sound and is complete when the sound is not.
+  - Each request that takes the place of an open one is answered by a closing of the old turn, sometimes a second late. Two
+    requests in a second are owed two (`closingsOwed`); counting one played the wrong answer and dropped the right one.
   - It is given no tool for reading, no output limit (thinking counts against it) and no session handle.
   - A picture sent as live video is seen about 0.3 s later. A question right behind it is answered as if there
     were none, and for reading whole labels were invented: pictures for reading go inside the turn.
