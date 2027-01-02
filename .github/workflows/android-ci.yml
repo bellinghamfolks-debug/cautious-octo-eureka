@@ -297,6 +297,9 @@ jobs:
           }
           adb -s emulator-5554 shell input keyevent 82
           source .github/gradle-retry.sh
+          gradle_with_network_retry shrunk.log assembleValidation -Pvisionbridge.emulatorAbi=x86_64 || { cat shrunk.log; exit 1; }
+          adb -s emulator-5554 install -r app/build/outputs/apk/validation/app-validation.apk
+          python3 scripts/open_shrunk_app.py
           status=0
           gradle_with_network_retry device.log \
             connectedDebugAndroidTest -Pvisionbridge.emulatorAbi=x86_64 -Pvisionbridge.shrunk || status=$?
