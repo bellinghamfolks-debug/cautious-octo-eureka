@@ -260,6 +260,7 @@ class MediaProjectionService : Service() {
         activeSettings = newSettings
         container.onPhone = newSettings.onPhone
         if (!newSettings.onPhone) container.notices.prepare()
+        if (networkChoiceChanged && !newSettings.onPhone) container.phoneVision.release()
         // A conversation that is open goes on where the user now wants it.
         if (networkChoiceChanged && companionCapture && companionSession != null) {
             companionSession?.close()

@@ -98,7 +98,7 @@ internal class PhoneCompanion(
             model.ask(listOf(SeeingModel.Sound(wav(sound))), LISTEN, 120) { words.append(it); true }
             val asked = words.toString().trim()
             if (TextGroundingGate.literalTokens(asked).size < 2 || HUSH.any { PageWitness.alike(it, asked) > .8 }) {
-                DiagnosticHub.record("PHONE_COMPANION_NOT_A_QUESTION", mapOf("text" to asked))
+                DiagnosticHub.record("PHONE_COMPANION_NOT_A_QUESTION", mapOf("text" to kept(asked)))
                 return
             }
             val picture = synchronized(this) { latest?.copy(Bitmap.Config.ARGB_8888, false) }
@@ -118,12 +118,15 @@ internal class PhoneCompanion(
                 } finally { best?.picture?.takeIf { it !== picture }?.recycle() }
             } finally { picture.recycle() }
             if (said.isEmpty()) voice.say(NO_ANSWER) else { talk.addLast(asked to said.toString().trim()); while (talk.size > 3) talk.removeFirst() }
-            DiagnosticHub.record("PHONE_COMPANION_ANSWER", mapOf("question" to asked, "answer" to said.toString(), "durationMs" to clock() - started))
+            DiagnosticHub.record("PHONE_COMPANION_ANSWER", mapOf("question" to kept(asked), "answer" to kept(said.toString()), "durationMs" to clock() - started))
         } catch (gone: CancellationException) { throw gone } catch (error: Exception) {
             DiagnosticHub.failure("PHONE_COMPANION", error)
             voice.say(NO_ANSWER)
         }
     }
+
+    /** What was said between the two goes into a diagnostic bundle only in the field test the user switched on. */
+    private fun kept(text: String): Any = if (com.abdullah.visionbridge.data.diagnostics.DiagnosticProfile.comprehensive) text else text.length
 
     override fun toggleMicrophone(): Boolean {
         voice.hush(); work?.cancel()
