@@ -11,7 +11,6 @@ val fetchOcrModels by tasks.registering(Exec::class) {
     workingDir = rootDir
     commandLine("python3", "scripts/fetch_ocr_models.py")
     inputs.file(rootProject.file("scripts/fetch_ocr_models.py"))
-    inputs.file(rootProject.file("scripts/derive_npu_models.py"))
     outputs.dir(layout.projectDirectory.dir("src/main/assets/ppocr"))
 }
 
@@ -41,7 +40,7 @@ android {
         applicationId = "com.abdullah.visionbridge"
         minSdk = 26
         targetSdk = 36
-        versionCode = 100
+        versionCode = 101
         versionName = "3.18.7"
 
         ndk {
@@ -59,11 +58,17 @@ android {
     buildTypes {
         debug {
             signingConfigs.findByName("visionbridgeStable")?.let { signingConfig = it }
+            // The same shrinking as the candidate's, for the device tests to run against.
+            if (project.hasProperty("visionbridge.shrunk")) {
+                isMinifyEnabled = true
+                proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro", "proguard-tests.pro")
+                testProguardFiles("proguard-tests.pro")
+            }
         }
         create("validation") {
             initWith(getByName("debug"))
             applicationIdSuffix = ".stable"
-            versionNameSuffix = "-stable-signing-test31"
+            versionNameSuffix = "-stable-signing-test32"
             // Prefer the stable key. The debug keystore is generated per machine, and on a CI
             // runner that means a new key for every build: Android then refuses to install one
             // candidate over the previous one, and the only way forward is to uninstall and lose
@@ -72,6 +77,10 @@ android {
             signingConfig = signingConfigs.findByName("visionbridgeStable")
                 ?: signingConfigs.getByName("debug")
             matchingFallbacks += listOf("debug")
+            // Half of the download was code nobody calls, most of it icons: 89 MB became 52.
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
         release {
             isMinifyEnabled = true
@@ -107,7 +116,8 @@ android {
         jniLibs.useLegacyPackaging = false
     }
 
-    androidResources { noCompress += "onnx" }
+    // The libraries' own texts in the two languages of the app, not in eighty.
+    androidResources { localeFilters += listOf("ar", "en") }
 
     lint {
         abortOnError = true

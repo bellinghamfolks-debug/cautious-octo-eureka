@@ -124,21 +124,8 @@ class PaddleOcrEngine(
                     DiagnosticHub.record("PPOCR_RUNTIME_FALLBACK", mapOf("wanted" to measured.key, "reason" to (it::class.simpleName ?: "failed")))
                     OrtRuntimeChoice(fallback, fallback)
                 }
-                // NNAPI runs fixed shapes only, opened on demand (NpuModels); the regular sessions
-                // stay on the CPU beside it, for any shape the AI processor will not take.
-                val host = OrtRuntimeProfile(OrtRuntimeProfile.Accelerator.CPU, choice.detector.threads)
-                val detectorOnNpu = choice.detector.accelerator == OrtRuntimeProfile.Accelerator.NNAPI
-                val recognizerOnNpu = choice.recognizer.accelerator == OrtRuntimeProfile.Accelerator.NNAPI
-                val detectorOptions = sessionOptions(if (detectorOnNpu) host else choice.detector)
-                val recognizerOptions = sessionOptions(if (recognizerOnNpu) host else choice.recognizer)
-                npu?.close()
-                npu = if ((detectorOnNpu || recognizerOnNpu) && BundledOcrModels.npuPresent(context)) {
-                    val accelerator = if (detectorOnNpu) choice.detector else choice.recognizer
-                    NpuModels(environment, { dimensions -> sessionOptions(accelerator, dimensions) },
-                        detectorModel = if (detectorOnNpu) BundledOcrModels.read(context, BundledOcrModels.DETECTION_NPU) else null,
-                        arabicModel = if (recognizerOnNpu) BundledOcrModels.read(context, BundledOcrModels.ARABIC_RECOGNITION_NPU) else null,
-                        latinModel = if (recognizerOnNpu) BundledOcrModels.read(context, BundledOcrModels.ENGLISH_RECOGNITION_NPU) else null)
-                } else null
+                val detectorOptions = sessionOptions(choice.detector)
+                val recognizerOptions = sessionOptions(choice.recognizer)
                 xnnpackEnabled = choice.detector.xnnpack
                 activeChoice = choice
                 cleanReads = 0
@@ -256,8 +243,6 @@ class PaddleOcrEngine(
                 lastTextHeight = null
                 withContext(Dispatchers.IO) {
                     current.close()
-                    npu?.close()
-                    npu = null
                     // A clean release is not a crash: the GPU start counter starts over.
                     context.getSharedPreferences(RUNTIME_PREFERENCES, Context.MODE_PRIVATE).edit()
                         .putInt(RUNTIME_GPU_UNCLEAN_KEY, 0).apply()
@@ -647,7 +632,7 @@ class PaddleOcrEngine(
         val tensor = input.tensor
         return runTensor(
             active.environment,
-            npu?.detector(tensor.width, tensor.height) ?: active.detection,
+            active.detection,
             tensor.data,
             longArrayOf(1, 3, tensor.height.toLong(), tensor.width.toLong()),
         ) { output, shape ->
@@ -946,21 +931,14 @@ class PaddleOcrEngine(
         dictionary: List<String>,
         script: OcrScript,
     ): List<LineReading?> {
-        // On the AI processor: the fixed-width session that holds this batch, the spare lines zero.
-        val accelerated = if (tensors.size <= NpuModels.BATCH) {
-            npu?.recognizer(script, maxOf(OcrImagePreprocessor.RECOGNITION_MIN_WIDTH, tensors.maxOf { it.width }))
-        } else null
         // Widths rounded up to a multiple of 64, so a GPU sees a handful of input shapes rather than
         // one per line; the extra columns are padding the recognizer already reads as blank.
-        val batch = if (accelerated != null) OcrImagePreprocessor.stack(tensors, minWidth = accelerated.second)
-            else OcrImagePreprocessor.stack(tensors, quantum = WIDTH_QUANTUM)
-        val rows = if (accelerated != null) NpuModels.BATCH else batch.count
-        val data = if (rows > batch.count) batch.data.copyOf(rows * 3 * batch.height * batch.width) else batch.data
+        val batch = OcrImagePreprocessor.stack(tensors, quantum = WIDTH_QUANTUM)
         return runTensor(
             active.environment,
-            accelerated?.first ?: session,
-            data,
-            longArrayOf(rows.toLong(), 3, batch.height.toLong(), batch.width.toLong()),
+            session,
+            batch.data,
+            longArrayOf(batch.count.toLong(), 3, batch.height.toLong(), batch.width.toLong()),
         ) { output, shape ->
             // Recognition heads emit [N, steps, classes].
             val steps = shape[shape.size - 2].toInt()
@@ -1016,10 +994,6 @@ class PaddleOcrEngine(
     @Volatile
     private var activeChoice: OrtRuntimeChoice? = null
 
-    /** The AI-processor sessions, when the measurement chose the AI processor for a model. */
-    @Volatile
-    private var npu: NpuModels? = null
-
     /** Zero-based indices of the performance cores, when the kernel says which they are. */
     private val fastCoreIds: List<Int>? by lazy {
         OrtRuntimeProfile.fastCores(OrtRuntimeProfile.readMaxFrequencies(Runtime.getRuntime().availableProcessors()))
@@ -1038,9 +1012,8 @@ class PaddleOcrEngine(
      * same threads instead of one: those layers are a third of the detector's nodes. WebGPU is not
      * best-effort: a device that cannot start it throws here, and the caller decides.
      */
-    private fun sessionOptions(profile: OrtRuntimeProfile, dimensions: Map<String, Long> = emptyMap()): OrtSession.SessionOptions =
+    private fun sessionOptions(profile: OrtRuntimeProfile): OrtSession.SessionOptions =
         OrtSession.SessionOptions().apply {
-            dimensions.forEach { (name, value) -> setSymbolicDimensionValue(name, value) }
             addConfigEntry("session.intra_op.allow_spinning", "0")
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
             var xnnpack = false
@@ -1049,8 +1022,6 @@ class PaddleOcrEngine(
                     addXnnpack(mapOf("intra_op_num_threads" to profile.threads.toString()))
                 }.isSuccess
                 OrtRuntimeProfile.Accelerator.WEBGPU -> addWebGPU(emptyMap())
-                // Full precision: FP16 moved thousands of pixels of the detector's text mask.
-                OrtRuntimeProfile.Accelerator.NNAPI -> addNnapi(java.util.EnumSet.noneOf(ai.onnxruntime.providers.NNAPIFlags::class.java))
                 OrtRuntimeProfile.Accelerator.CPU -> Unit
             }
             val cores = fastCoreIds
@@ -1102,26 +1073,15 @@ class PaddleOcrEngine(
         }
         val fast = fastCoreIds
         val off = blocked()
-        val npuModels = BundledOcrModels.npuPresent(context)
         val candidates = OrtRuntimeProfile.candidates(cores, fast?.size, legacy.threads, pinnable = fast != null,
-            gpu = OrtRuntimeProfile.Accelerator.WEBGPU.id !in off,
-            npu = npuModels && OrtRuntimeProfile.Accelerator.NNAPI.id !in off)
-        val inputs = BenchmarkInputs.render(BENCHMARK_SIDE, BENCHMARK_LINES, NpuModels.WIDTHS[1])
+            gpu = OrtRuntimeProfile.Accelerator.WEBGPU.id !in off)
+        val inputs = BenchmarkInputs.render(BENCHMARK_SIDE, BENCHMARK_LINES, BENCHMARK_LINE_WIDTH)
         val detectorShape = longArrayOf(1, 3, inputs.side.toLong(), inputs.side.toLong())
         val recognizerShape = longArrayOf(inputs.lines.toLong(), 3, RECOGNITION_HEIGHT.toLong(), inputs.lineWidth.toLong())
-        fun model(name: String, candidate: OrtRuntimeProfile): ByteArray = BundledOcrModels.read(context,
-            if (candidate.accelerator != OrtRuntimeProfile.Accelerator.NNAPI) name else when (name) {
-                BundledOcrModels.DETECTION -> BundledOcrModels.DETECTION_NPU
-                BundledOcrModels.ARABIC_RECOGNITION -> BundledOcrModels.ARABIC_RECOGNITION_NPU
-                else -> BundledOcrModels.ENGLISH_RECOGNITION_NPU
-            })
-        val detectorDimensions = mapOf("DynamicDimension.0" to 1L, "DynamicDimension.1" to inputs.side.toLong(), "DynamicDimension.2" to inputs.side.toLong())
-        val recognizerDimensions = mapOf("DynamicDimension.0" to inputs.lines.toLong(), "line_height" to RECOGNITION_HEIGHT.toLong(),
-            "DynamicDimension.1" to inputs.lineWidth.toLong())
         /** Fastest of [BENCHMARK_RUNS] after a warm-up, and the output it produced. */
-        fun time(name: String, candidate: OrtRuntimeProfile, input: FloatArray, shape: LongArray, dimensions: Map<String, Long>): Pair<Double, FloatArray> =
-            sessionOptions(candidate, if (candidate.accelerator == OrtRuntimeProfile.Accelerator.NNAPI) dimensions else emptyMap()).use { options ->
-                environment.createSession(model(name, candidate), options).use { session ->
+        fun time(name: String, candidate: OrtRuntimeProfile, input: FloatArray, shape: LongArray): Pair<Double, FloatArray> =
+            sessionOptions(candidate).use { options ->
+                environment.createSession(BundledOcrModels.read(context, name), options).use { session ->
                     runTensor(environment, session, input, shape) { _, _ -> }
                     var output = FloatArray(0)
                     val best = (0 until BENCHMARK_RUNS).minOf {
@@ -1134,8 +1094,8 @@ class PaddleOcrEngine(
             }
         // The reference every candidate must agree with: ONNX Runtime's own CPU kernels.
         val reference = OrtRuntimeProfile(OrtRuntimeProfile.Accelerator.CPU, fast?.size?.coerceIn(2, 4) ?: 2)
-        val referenceDetector = time(BundledOcrModels.DETECTION, reference, inputs.page, detectorShape, detectorDimensions).second
-        val referenceRecognizer = time(BundledOcrModels.ARABIC_RECOGNITION, reference, inputs.lineBatch, recognizerShape, recognizerDimensions).second
+        val referenceDetector = time(BundledOcrModels.DETECTION, reference, inputs.page, detectorShape).second
+        val referenceRecognizer = time(BundledOcrModels.ARABIC_RECOGNITION, reference, inputs.lineBatch, recognizerShape).second
         val classes = referenceRecognizer.size / inputs.lines / (inputs.lineWidth / RECOGNITION_STRIDE).coerceAtLeast(1)
         val detectorTimings = linkedMapOf<OrtRuntimeProfile, Double>()
         val recognizerTimings = linkedMapOf<OrtRuntimeProfile, Double>()
@@ -1144,12 +1104,12 @@ class PaddleOcrEngine(
         for (candidate in candidates) {
             preferences.edit().putString(RUNTIME_RUNNING_KEY, candidate.key).commit()
             detectorTimings[candidate] = runCatching {
-                val (ms, output) = time(BundledOcrModels.DETECTION, candidate, inputs.page, detectorShape, detectorDimensions)
+                val (ms, output) = time(BundledOcrModels.DETECTION, candidate, inputs.page, detectorShape)
                 if (!BenchmarkInputs.sameMask(referenceDetector, output)) { failures[candidate.key] = "detector_differs"; Double.NaN } else ms
             }.onFailure { failures[candidate.key] = it::class.simpleName ?: "failed" }.getOrDefault(Double.NaN)
             recognizerTimings[candidate] = if (detectorTimings[candidate]?.isFinite() != true) Double.NaN
                 else runCatching {
-                    val (ms, output) = time(BundledOcrModels.ARABIC_RECOGNITION, candidate, inputs.lineBatch, recognizerShape, recognizerDimensions)
+                    val (ms, output) = time(BundledOcrModels.ARABIC_RECOGNITION, candidate, inputs.lineBatch, recognizerShape)
                     if (!BenchmarkInputs.sameCharacters(referenceRecognizer, output, classes)) { failures[candidate.key] = "recognizer_differs"; Double.NaN } else ms
                 }.onFailure { failures[candidate.key] = it::class.simpleName ?: "failed" }.getOrDefault(Double.NaN)
             preferences.edit().remove(RUNTIME_RUNNING_KEY).commit()
@@ -1170,7 +1130,6 @@ class PaddleOcrEngine(
             "recognizerTimingsMs" to describe(recognizerTimings),
             "failures" to failures.entries.joinToString(", ") { "${it.key}=${it.value}" },
             "blockedAccelerators" to off.joinToString(","),
-            "npuModelsPackaged" to npuModels,
             "chosen" to chosen.key,
             "legacy" to legacy.key,
             "speedupOverLegacy" to detectorTimings[legacy]?.let { legacyMs -> detectorTimings[chosen.detector]?.let { legacyMs / it } },
@@ -1231,7 +1190,8 @@ class PaddleOcrEngine(
             }
         }
         private const val LOCATE_WAIT_MS = 300L
-        private const val BENCHMARK_LINES = NpuModels.BATCH
+        private const val BENCHMARK_LINES = 6
+        private const val BENCHMARK_LINE_WIDTH = 640
         /** The recognizers emit one step per this many input columns. */
         private const val RECOGNITION_STRIDE = 8
         /** Raised when the candidates change, so every device measures again. */

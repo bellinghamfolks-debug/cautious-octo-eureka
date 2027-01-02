@@ -48,11 +48,10 @@ class FullPageAndRuntimeTest {
         assertEquals("5,6,7,8;5,6,7,8;5,6,7,8", OrtRuntimeProfile.affinities(4, listOf(4, 5, 6, 7)))
     }
 
-    @Test fun theAiProcessorIsACandidateOnlyWhenItsModelsArePackaged() {
-        assertTrue(OrtRuntimeProfile(Accelerator.NNAPI, 4) in OrtRuntimeProfile.candidates(8, 4, 6, npu = true))
-        assertTrue(OrtRuntimeProfile.candidates(8, 4, 6, npu = false).none { it.accelerator == Accelerator.NNAPI })
-        assertEquals(OrtRuntimeProfile(Accelerator.NNAPI, 4), OrtRuntimeProfile.parse("nnapi:4"))
-        assertTrue(Accelerator.NNAPI.offloaded && Accelerator.WEBGPU.offloaded && !Accelerator.CPU.offloaded)
+    @Test fun aSetUpStoredByAnEarlierBuildThatIsGoneIsMeasuredAgain() {
+        assertEquals(null, OrtRuntimeProfile.parse("nnapi:4"))
+        assertEquals(null, OrtRuntimeChoice.parse("nnapi:4|cpu:4"))
+        assertTrue(Accelerator.WEBGPU.offloaded && !Accelerator.CPU.offloaded)
     }
 
     @Test fun aCandidateThatReadsDifferentlyIsRejected() {

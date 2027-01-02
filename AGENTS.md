@@ -40,15 +40,13 @@ The four PP-OCR models are not committed. `scripts/fetch_ocr_models.py` fetches 
 so the first build of a fresh clone needs network access. Never commit the fetched assets, and never
 relax the checksum check — it is what stops a mirror serving a model that reads plausible nonsense.
 
-`scripts/derive_npu_models.py` (run by the fetch script) derives AI-processor (NNAPI) variants of
-the detector and both recognizers: HardSigmoid, HardSwish and the 2x2 ConvTranspose are rewritten
-into exactly equivalent operators NNAPI accepts, and each result is checked against its own pinned
-checksum, produced with onnx 1.23.2 (CI installs exactly that). Without onnx the variants are
-skipped and the app runs on CPU/GPU. The app fixes their shapes when it opens them: the detector at
-the frame's own size (padding a frame changes the detection), the recognizers at padded widths.
-Never enable NNAPI FP16 — it changed the detector's text mask on field frames. Any runtime set-up,
-accelerated or not, is used only after it reproduces the CPU reference on drawn text
-(`BenchmarkInputs`).
+The app is made for one phone and carries nothing it does not use (build 101: 53 MB, was 89). The AI-processor
+(NNAPI) variants of the models were a second copy of the same weights, 21 MB, and the phone had measured its
+processor as faster; they are gone, with their code. The candidate is shrunk by R8 without renaming anything and
+with the app's own classes kept whole (`app/proguard-rules.pro`); CI runs the device tests against an app shrunk
+the same way (`-Pvisionbridge.shrunk`), because a method R8 took out fails only when it is called. Do not store the
+models' weights at half precision: 31 field-like lines of 396 came out differently. Any runtime set-up is used only
+after it reproduces the CPU reference on drawn text (`BenchmarkInputs`).
 
 Pure logic is covered by `testDebugUnitTest`, which runs on a workstation. Anything that depends on
 ONNX Runtime actually executing — model loading, arm64, XNNPACK, memory, end-to-end accuracy — is
