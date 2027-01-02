@@ -182,21 +182,26 @@ assert on-device behaviour from unit tests alone.
   switch is a choice about where the picture goes. Measured in `docs/LOCAL_MODELS.md`; try changes with the trial below before believing them.
   - `PhoneLane`: reads and describes. The small reader (PP-OCR) is asked first; every line certain (.93) and the language model is not
     asked at all. Otherwise Gemma 4 E4B (`PhoneVision`, LiteRT-LM, GPU then CPU) reads the page and `PageWitness` lets through what
-    the small reader bears out. Do not take that witness away: on blurred print the model invents fluently, the same thing each time it
-    is asked. `HeardPage` says each line once. `PageWatch` is shared with the cloud lane.
-  - `Sentences.callsItSafe`: told never to, the model said "there are no obstacles" of a wall. Such sentences are dropped in code. Keep it.
+    the small reader bears out in the same part of the picture. Do not take that witness away: on blurred print the model invents fluently, and the same thing each time it
+    is asked, so a second look by it is no witness. A figure must be read the same by both, to the letter, or "رقم غير واضح" is said for it; never compare figures by likeness.
+    Lists go through `ListTelling`, row by row in the order of the paper. `HeardPage` says each line once. `PageWatch` is shared with the cloud lane.
+  - `Guard`: told never to, the model said "there are no obstacles" of a wall. Such sentences, and "you can walk now", are dropped in code, and figures that are not in the picture replaced. Keep it.
+  - `PrintTable`: figures keep their column or row. An answer that gives one of several figures to something not written with it is replaced by all of them.
   - `PhoneCompanion`: a spoken question is written down first, then asked with the picture and the exact print. Asked from the sound
-    alone the answer followed the question's wording. Half duplex: it does not listen while it speaks.
+    alone the answer followed the question's wording. The picture is the one in view when the question ended, not when it had been written down. Half duplex: it does not listen while it speaks.
   - `TtsPhoneVoice`: the one queue for all speech without the network. `announce` (notices, the mode button) is heard to its end though the old
     mode ends a moment later.
   - `PhoneModel`: 3.5 GB, fetched once by Android's download service, revision and SHA-256 pinned. Never open an unchecked file. A graphics
-    driver that kills the app is given up after one attempt (`PhoneVision`, `trying_graphics`).
+    driver that kills the app is given up after one attempt (`GraphicsTrust`), which lasts until the first picture is answered: loading proves nothing.
+  - Without the network only a voice that is on the phone may speak (`VoiceChoice`, `BilingualTtsEngine.offlineOnly`); rather none than one that sends the words away.
+  - `AnalysisReadiness.error` is the one rule for what a start needs. A second check beside it kept the local companion from starting without a Gemini key.
 - `data/paddleocr/`: the small reader — PP-OCRv6 detection (small), PP-OCRv5 recognition heads for Arabic and English (v6 knows no Arabic, and its
   English was no better), and the orientation classifier, through ONNX Runtime. The classifier is a suspicion, never a verdict: it turned
   clean lines upside down until build 103, and those were read as strewn letters. Reading detects at 1600, `locateText` at 960. Unclip is 1.12: at DB's 1.5 closely set
-  lines were read two at a time.
+  lines were read two at a time. `LostNumbers` puts back the figures the Arabic head silently drops; a line with a hole it cannot fill is never certain.
 - The trial without the network: `app/src/trial/.../LocalReadingBench.kt` (pictures with known print through the app's own reader) and `PhoneLaneTrial.kt` (a
-  day of a blind user with the app's own lane and the real model), both free and on a workstation. Desktop ONNX Runtime cuts a model's character
+  day of a blind user with the app's own lane and the real model), both free and on a workstation. `app/src/trialDevice/.../PhoneModelTrial.kt` is the run on a real phone, with drawn samples only;
+  never put a user's picture or voice into it. Desktop ONNX Runtime cuts a model's character
   list short; the bench puts that right, the phone does not need it.
 - `data/paddleocr/RecognizedLine.kt`: the rule that picks between the two recognizers' readings of
   the same crop. The two confidences are not comparable — read the comment there before changing it.

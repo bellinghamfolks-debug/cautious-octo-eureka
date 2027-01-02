@@ -40,6 +40,8 @@ object CtcDecoder {
         val confidence: Float,
         val beamSearched: Boolean = false,
         val changedByBeam: Boolean = false,
+        /** Where along the line each character of the plain decoding stands; see [LostNumbers]. */
+        val marks: List<LostNumbers.Mark> = emptyList(),
     )
 
     /**
@@ -70,6 +72,7 @@ object CtcDecoder {
             confidence = beam.confidence,
             beamSearched = true,
             changedByBeam = beam.text != greedy.text,
+            marks = greedy.marks,
         )
     }
 
@@ -81,6 +84,7 @@ object CtcDecoder {
         dictionary: List<String>,
     ): Result {
         val builder = StringBuilder()
+        val marks = ArrayList<LostNumbers.Mark>()
         var confidenceSum = 0.0
         var kept = 0
         var previousIndex = -1
@@ -101,6 +105,7 @@ object CtcDecoder {
                 val symbol = dictionary.getOrNull(bestIndex - 1)
                 if (symbol != null) {
                     builder.append(symbol)
+                    marks += LostNumbers.Mark(symbol, step, bestValue)
                     confidenceSum += bestValue
                     kept++
                 }
@@ -109,7 +114,7 @@ object CtcDecoder {
         }
 
         val confidence = if (kept == 0) 0f else (confidenceSum / kept).toFloat()
-        return Result(builder.toString(), confidence)
+        return Result(builder.toString(), confidence, marks = marks)
     }
 
     /**

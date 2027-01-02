@@ -212,6 +212,9 @@ class BilingualTtsEngine(context: Context, private val turnGate: com.abdullah.vi
         }
     }
 
+    /** Told when something was left unsaid because the phone has no voice of its own for that language. */
+    @Volatile var onNoOfflineVoice: ((language: String) -> Unit)? = null
+
     /** Installs the listener that learns what the user actually heard. */
     fun onBlockDelivered(listener: (readingId: Long, blockIndex: Int, outcome: SpeechOutcome) -> Unit) {
         blockDeliveryListener = listener
@@ -820,6 +823,11 @@ class BilingualTtsEngine(context: Context, private val turnGate: com.abdullah.vi
             // Setting the chosen Voice is sufficient; use language only when no preferred voice
             // exists for this locale.
             val selectedVoice = selectPreferredFemaleVoice(engine, segment.language.locale)
+            if (selectedVoice == null && offlineOnly) {
+                DiagnosticHub.record("TTS_NO_OFFLINE_VOICE", mapOf("language" to segment.language.name))
+                onNoOfflineVoice?.invoke(segment.language.locale.language)
+                continue
+            }
             if (
                 selectedVoice == null &&
                 availability >= TextToSpeech.LANG_AVAILABLE &&
@@ -834,7 +842,7 @@ class BilingualTtsEngine(context: Context, private val turnGate: com.abdullah.vi
                     mapOf(
                         "voiceName" to selectedVoice?.name,
                         "voiceLocale" to selectedVoice?.locale?.toLanguageTag(),
-                        "femaleHintScore" to selectedVoice?.let(::femaleVoiceScore),
+                        "femaleHintScore" to selectedVoice?.let { VoiceChoice.score(VoiceChoice.of(it)) },
                         "networkRequired" to selectedVoice?.isNetworkConnectionRequired,
                     ),
                 ),
@@ -971,29 +979,34 @@ class BilingualTtsEngine(context: Context, private val turnGate: com.abdullah.vi
         return SpeechOutcome.COMPLETED
     }
 
+    /** While the user works without the network: only voices that are on the phone, and no speech where there is none. */
+    @Volatile var offlineOnly = false
+        set(value) {
+            if (field == value) return
+            field = value
+            // A voice chosen under the other rule is not good enough.
+            preferredVoices.clear()
+            tts?.let { engine -> scope.launch { runCatching { warmPreferredVoiceCache(engine) } } }
+        }
+
+    /** Whether something can be said in [language] under the rule that holds now; null while the engine is not ready. */
+    fun canSpeak(language: String): Boolean? = tts?.let { engine ->
+        runCatching { !offlineOnly || choose(engine, language) != null }.getOrNull() }
+
+    private fun choose(engine: TextToSpeech, language: String): Voice? {
+        val voices = engine.voices.orEmpty()
+        val best = VoiceChoice.best(voices.map(VoiceChoice::of), language, offlineOnly) ?: return null
+        return voices.first { it.name == best.name }
+    }
+
     private fun warmPreferredVoiceCache(engine: TextToSpeech) {
         val started = SystemClock.elapsedRealtimeNanos()
-        val voices = engine.voices.orEmpty()
-        listOf(Locale("ar"), Locale.ENGLISH).forEach { locale ->
-            val chosen = voices
-                .asSequence()
-                .filter { it.locale.language.equals(locale.language, ignoreCase = true) }
-                .sortedWith(
-                    compareByDescending<Voice> { femaleVoiceScore(it) }
-                        .thenBy { it.isNetworkConnectionRequired }
-                        .thenByDescending { it.quality }
-                        .thenBy { it.latency }
-                        .thenBy { it.name },
-                )
-                .firstOrNull { femaleVoiceScore(it) > 0 }
-            if (chosen != null) {
-                preferredVoices[locale.language.lowercase(Locale.ROOT)] = chosen
-            }
-        }
+        listOf("ar", "en").forEach { language -> choose(engine, language)?.let { preferredVoices[language] = it } }
         DiagnosticHub.record(
             "TTS_VOICE_CACHE_WARMED",
             mapOf(
                 "languages" to preferredVoices.keys.sorted(),
+                "offlineOnly" to offlineOnly,
                 "durationMs" to
                     (SystemClock.elapsedRealtimeNanos() - started) / 1_000_000.0,
             ),
@@ -1001,51 +1014,16 @@ class BilingualTtsEngine(context: Context, private val turnGate: com.abdullah.vi
     }
 
     private fun selectPreferredFemaleVoice(engine: TextToSpeech, locale: Locale): Voice? {
-        val cacheKey = locale.language.lowercase(Locale.ROOT)
-        preferredVoices[cacheKey]?.let { cached ->
-            if (engine.voice?.name != cached.name) engine.voice = cached
-            return cached
+        val language = locale.language.lowercase(Locale.ROOT)
+        val chosen = preferredVoices[language] ?: choose(engine, language)?.also {
+            preferredVoices[language] = it
+            DiagnosticHub.record("TTS_FEMALE_VOICE_SELECTED", mapOf("voiceName" to it.name, "locale" to it.locale.toLanguageTag(),
+                "score" to VoiceChoice.score(VoiceChoice.of(it)), "networkRequired" to it.isNetworkConnectionRequired))
         }
-        val candidates = engine.voices.orEmpty()
-            .filter { it.locale.language.equals(locale.language, ignoreCase = true) }
-        val chosen = candidates
-            .sortedWith(
-                compareByDescending<Voice> { femaleVoiceScore(it) }
-                    .thenBy { it.isNetworkConnectionRequired }
-                    .thenByDescending { it.quality }
-                    .thenBy { it.latency }
-                    .thenBy { it.name },
-            )
-            .firstOrNull { femaleVoiceScore(it) > 0 }
-        if (chosen != null) {
-            preferredVoices[cacheKey] = chosen
-            if (engine.voice?.name != chosen.name) {
-                engine.voice = chosen
-                DiagnosticHub.record(
-                    "TTS_FEMALE_VOICE_SELECTED",
-                    mapOf(
-                        "voiceName" to chosen.name,
-                        "locale" to chosen.locale.toLanguageTag(),
-                        "score" to femaleVoiceScore(chosen),
-                        "networkRequired" to chosen.isNetworkConnectionRequired,
-                    ),
-                )
-            }
-            return chosen
-        }
-        return engine.voice
-    }
-
-    private fun femaleVoiceScore(voice: Voice): Int {
-        val name = voice.name.lowercase(Locale.ROOT)
-        val features = voice.features.orEmpty().joinToString(" " ).lowercase(Locale.ROOT)
-        var score = 0
-        if ("female" in name || "female" in features || "#female" in name) score += 100
-        if (name == "ar-language" || "ar-xa-x-arc" in name || "ar-xa-x-arz" in name) score += 80
-        if (name == "en-us-language" || "en-us-x-sfg" in name) score += 80
-        // Many engines expose numbered female variants through feature/name suffixes.
-        if (Regex("female[_-]?[1-9]").containsMatchIn(name + " " + features)) score += 40
-        return score
+        if (chosen != null && engine.voice?.name != chosen.name) engine.voice = chosen
+        if (!offlineOnly) return chosen ?: engine.voice
+        // The engine is asked what it has really taken: one that could not load a voice goes on with another.
+        return engine.voice?.takeIf { VoiceChoice.allowed(VoiceChoice.of(it), language, offlineOnly = true) }
     }
 
     private fun recoverEngineIfNeeded(reason: String, trace: DiagnosticTrace?) {

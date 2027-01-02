@@ -12,8 +12,11 @@ object TextGroundingGate {
         val unreadableLines: Int = 0,
     )
 
+    /** Where a line lies on the page: in the page's own frame, in which its rows are level. */
+    data class Place(val left: Int, val top: Int, val right: Int, val bottom: Int, val pictureX: Int = (left + right) / 2, val pictureY: Int = (top + bottom) / 2)
+
     /** [heightPx]: the line's height in the captured frame, 0 when unknown. */
-    data class OpticalLine(val text: String, val confidence: Float, val heightPx: Int = 0)
+    data class OpticalLine(val text: String, val confidence: Float, val heightPx: Int = 0, val place: Place? = null)
 
     /** The recognizer's legible lines can speak on the current frame, in either script. */
     fun liveReading(evidence: Evidence): String {
@@ -26,7 +29,9 @@ object TextGroundingGate {
                 return@mapNotNull null
             }
             val minimum = when {
-                digits > 0 -> .92f
+                // Figures among words: both readers were asked for them (LostNumbers). At .92 a fifth of the prices of a menu
+                // were kept back for the letters beside them; at .9 no figure of 66 was wrong.
+                digits > 0 -> if (letters >= 4) .9f else .92f
                 letters >= 6 && lexical.count { word -> word.any(Char::isLetter) } >= 2 -> .76f
                 letters >= 4 -> .85f
                 letters >= 2 -> .91f

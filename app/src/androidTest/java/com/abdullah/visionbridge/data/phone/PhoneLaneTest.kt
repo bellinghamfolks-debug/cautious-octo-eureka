@@ -114,8 +114,9 @@ class PhoneLaneTest {
         reader.sees("عنوان الصفحة هنا"); lane.watch(view, 1_500)
         lane.hush(); voice.said.clear(); lane.watch(view, 3_000)
         assertTrue(voice.said.toString(), voice.said.isEmpty())
-        reader.sees("ورقة أخرى تماما")
-        lane.watch(Bitmap.createBitmap(1280, 720, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.BLACK) }, 1_200); lane.watch(page(6), 3_000)
+        reader.sees()
+        lane.watch(Bitmap.createBitmap(1280, 720, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.BLACK) }, 1_200)
+        reader.sees("ورقة أخرى تماما"); lane.watch(page(6), 3_000)
         assertEquals(listOf("ورقة أخرى تماما"), voice.said.toList())
     }
 
@@ -143,21 +144,51 @@ class PhoneLaneTest {
         assertEquals(listOf(PhoneLane.MODEL_NEEDED), voice.said.toList()); assertEquals(0, model.asked)
     }
 
-    @Test fun aSpokenQuestionIsAnsweredFromThePictureAndItsPrint() {
-        var hear: ((ByteArray) -> Unit)? = null
-        val ear = object : Ear { override fun open(heard: (ByteArray) -> Unit): Boolean { hear = heard; return true }; override fun close() { hear = null } }
-        reader.sees("LITERS 213", "LITERS 77"); model.question = "كم سعة الثلاجة باللتر؟"; model.answer = "الأرقام الظاهرة 213 و77.5 لتر."
-        val companion = PhoneCompanion(reader, model, voice, null, {}, ear = ear)
-        companion.start(); while (hear == null) Thread.sleep(10)
-        companion.frame(page(9), SystemClock.elapsedRealtime())
-        fun sound(loud: Boolean) = ByteArray(1_280) { i -> if (i % 2 == 1 && loud) (if (i / 40 % 2 == 0) 12 else -12).toByte() else 0 }
+    private class Heard : Ear {
+        private var hear: ((ByteArray) -> Unit)? = null
+        override fun open(heard: (ByteArray) -> Unit): Boolean { hear = heard; return true }
+        override fun close() { hear = null }
+        val open get() = hear != null
+        private fun sound(loud: Boolean) = ByteArray(1_280) { i -> if (i % 2 == 1 && loud) (if (i / 40 % 2 == 0) 12 else -12).toByte() else 0 }
         fun hears(loud: Boolean, chunks: Int) = repeat(chunks) { hear?.invoke(sound(loud)); Thread.sleep(40) }
-        hears(false, 5); hears(true, 25); hears(false, 60)
-        assertEquals(listOf("الأرقام الظاهرة 213 و77.5 لتر."), voice.said.toList())
+    }
+
+    private fun companion(ear: Heard) = PhoneCompanion(reader, model, voice, null, {}, ear = ear).apply { start(); while (!ear.open) Thread.sleep(10); frame(page(9), SystemClock.elapsedRealtime()) }
+    private fun Heard.question() { hears(false, 5); hears(true, 25); hears(false, 75) }
+
+    @Test fun aSpokenQuestionIsAnsweredFromThePictureAndItsPrint() {
+        val ear = Heard()
+        reader.sees("LITERS 213", "LITERS 77"); model.question = "كم سعة الثلاجة باللتر؟"; model.answer = "الأرقام الظاهرة 213 و77 لتر."
+        val companion = companion(ear)
+        ear.question()
+        assertEquals(listOf("الأرقام الظاهرة 213 و77 لتر."), voice.said.toList())
         assertTrue("LITERS 213" in model.prompts.last() && "كم سعة الثلاجة" in model.prompts.last())
         // While it speaks it does not listen to itself, and with the microphone closed not at all.
-        voice.speaking = true; val asked = model.asked; hears(true, 25); hears(false, 40); assertEquals(asked, model.asked); voice.speaking = false
-        assertTrue(companion.toggleMicrophone()); hears(true, 25); hears(false, 40); assertEquals(asked, model.asked)
+        voice.speaking = true; val asked = model.asked; ear.question(); assertEquals(asked, model.asked); voice.speaking = false
+        assertTrue(companion.toggleMicrophone()); ear.question(); assertEquals(asked, model.asked)
+        companion.close()
+    }
+
+    @Test fun anAnswerGivesNoFigureThatIsNotThereAndNeverTellsTheUserToWalk() {
+        val ear = Heard(); reader.sees("LITERS 213"); model.question = "كم السعة؟"; model.answer = "السعة 218 لتر."
+        val companion = companion(ear); ear.question()
+        assertEquals(listOf("السعة ${PageWitness.UNCLEAR} لتر."), voice.said.toList())
+        voice.said.clear(); model.question = "أقدر أمشي؟"; model.answer = "نعم، تقدر تمشي الآن."
+        companion.frame(page(9), SystemClock.elapsedRealtime()); ear.question()
+        assertEquals(listOf(PhoneCompanion.NOT_MINE_TO_SAY), voice.said.toList())
+        companion.close()
+    }
+
+    @Test fun theQuestionIsAnsweredFromWhatWasInViewWhenItWasAsked() {
+        val ear = Heard(); reader.sees("أ"); model.question = "وش هذا؟"; model.answer = "علبة."; model.pace = 250
+        val companion = companion(ear)
+        ear.hears(false, 5); ear.hears(true, 25); ear.hears(false, 38)
+        // He looks away while the question is being written down.
+        val other = Bitmap.createBitmap(1280, 720, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.RED) }
+        repeat(10) { companion.frame(other, SystemClock.elapsedRealtime()); ear.hears(false, 2) }
+        Thread.sleep(3_000)
+        val shown = model.shown.filterIsInstance<SeeingModel.Picture>().last().bytes.let { android.graphics.BitmapFactory.decodeByteArray(it, 0, it.size) }
+        assertNotEquals("not the red one", Color.RED, shown.getPixel(640, 360)); assertTrue(Color.green(shown.getPixel(5, 5)) > 100)
         companion.close()
     }
 }

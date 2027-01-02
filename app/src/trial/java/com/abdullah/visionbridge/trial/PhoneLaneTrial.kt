@@ -101,4 +101,29 @@ class PhoneLaneTrial {
         context.filesDir.walk().plus(context.noBackupFilesDir.walk()).filter { it.name == "events.jsonl" }.forEach { file ->
             File(out.path + ".events").appendText(file.readLines().filter { "PHONE_" in it || "FAIL" in it || "PRINT_LOOK" in it }.joinToString("\n") + "\n") }
     }
+
+    /** Written questions through the app's own companion: VB_DAY is "picture|question;picture|question". */
+    @Test fun asks() = runBlocking {
+        val folder = System.getenv("VB_LOCAL")?.let(::File)
+        assumeTrue(folder != null)
+        Thread { var last = System.nanoTime(); while (true) { Thread.sleep(4); val t = System.nanoTime(); ShadowSystemClock.advanceBy(Duration.ofNanos(t - last)); last = t } }.apply { isDaemon = true; start() }
+        val context: Context = RuntimeEnvironment.getApplication()
+        val container = AppContainer(context)
+        container.localOcrEngine.ensureLoaded().getOrThrow()
+        LocalReadingBench.withWholeDictionaries(container.localOcrEngine, File(folder, "sets"))
+        Files.createSymbolicLink(File(context.getExternalFilesDir("phone-model"), PhoneModel.FILE).toPath(), File(folder, "vlm/e4b.litertlm").toPath())
+        context.getSharedPreferences("phone_model", Context.MODE_PRIVATE).edit().putString("checked", PhoneModel.SHA256).commit()
+        val vision = PhoneVision(context, PhoneModel(context), only = "cpu"); check(vision.prepare())
+        val out = File(System.getenv("VB_OUT")!!).apply { writeText("") }
+        for (part in System.getenv("VB_DAY")!!.split(";")) {
+            val (name, question) = part.split("|")
+            val view = BitmapFactory.decodeFile(listOf("tab", "all").flatMap { d -> listOf("png", "jpg").map { File(folder, "sets/$d/$name.$it") } }.first { it.exists() }.path)
+            val said = java.util.Collections.synchronizedList(ArrayList<String>())
+            val voice = object : PhoneVoice { override val speaking = false; override fun say(text: String) { said += text }; override fun dropRest() = Unit; override fun hush() = Unit }
+            val begun = System.nanoTime()
+            PhoneCompanionTrial.asked(container.smallReader, vision, voice, view, question)
+            out.appendText(JSONObject().put("t", (System.nanoTime() - begun) / 1_000_000).put("type", "says").put("text", "$name | $question => ${said.joinToString(" / ")}").toString() + "\n")
+            view.recycle()
+        }
+    }
 }

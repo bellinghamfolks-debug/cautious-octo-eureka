@@ -24,4 +24,23 @@ object PhoneCompanionTrial {
         repeat(seconds * 25) { ear.heard?.invoke(silence()); Thread.sleep(40) }
         companion.close()
     }
+
+    /** The same with the question already written down; returns when it has been answered. */
+    fun asked(reader: SmallReader, model: SeeingModel, voice: PhoneVoice, view: Bitmap, question: String) {
+        val written = object : SeeingModel by model {
+            override suspend fun ask(shown: List<SeeingModel.Shown>, prompt: String, mostTokens: Int, onText: suspend (String) -> Boolean): Boolean =
+                if (shown.any { it is SeeingModel.Sound }) { onText(question); true } else model.ask(shown, prompt, mostTokens, onText)
+        }
+        val ear = Recorded()
+        val companion = PhoneCompanion(reader, written, voice, null, {}, ear = ear)
+        companion.start()
+        while (ear.heard == null) Thread.sleep(20)
+        companion.frame(view, SystemClock.elapsedRealtime())
+        val loud = ByteArray(1_280) { i -> if (i % 2 == 1) (if (i / 40 % 2 == 0) 12 else -12).toByte() else 0 }
+        repeat(5) { ear.heard?.invoke(ByteArray(1_280)); Thread.sleep(40) }
+        repeat(20) { ear.heard?.invoke(loud); Thread.sleep(40) }
+        repeat(45) { ear.heard?.invoke(ByteArray(1_280)); Thread.sleep(40) }
+        while (companion.answering) Thread.sleep(50)
+        companion.close()
+    }
 }

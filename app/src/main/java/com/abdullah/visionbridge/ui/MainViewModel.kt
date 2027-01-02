@@ -63,6 +63,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     val phoneModel get() = container.phoneModel
+    suspend fun arabicVoiceOnPhone(): Boolean? = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { container.tts.canSpeak("ar") }
     fun removePhoneModel() { container.phoneVision.release(); container.phoneModel.remove() }
     fun setOnPhone(enabled: Boolean) = viewModelScope.launch {
         container.settingsRepository.setOnPhone(enabled)
@@ -221,9 +222,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val settings = container.settingsRepository.settings.first()
         val hasKey = container.apiKeyStore.hasKey()
         keyState.value = hasKey
-        val problem = if (companion && !hasKey) {
-            "أضف مفتاح Gemini من الإعدادات لتشغيل الرفيق المبصر."
-        } else com.abdullah.visionbridge.domain.model.AnalysisReadiness.error(settings, hasKey)
+        val problem = com.abdullah.visionbridge.domain.model.AnalysisReadiness.error(settings, hasKey, companion)
         if (problem != null) {
             message.value = problem
             container.runtime.error(problem)

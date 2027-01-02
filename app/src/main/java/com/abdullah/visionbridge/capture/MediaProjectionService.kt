@@ -260,7 +260,8 @@ class MediaProjectionService : Service() {
         activeSettings = newSettings
         container.onPhone = newSettings.onPhone
         if (!newSettings.onPhone) container.notices.prepare()
-        if (networkChoiceChanged && !newSettings.onPhone) container.phoneVision.release()
+        if (networkChoiceChanged && !newSettings.onPhone) { container.phoneVision.release(); container.phoneHeat.end() }
+        if (networkChoiceChanged && newSettings.onPhone && mediaProjection != null) container.phoneHeat.watch()
         // A conversation that is open goes on where the user now wants it.
         if (networkChoiceChanged && companionCapture && companionSession != null) {
             companionSession?.close()
@@ -422,6 +423,7 @@ class MediaProjectionService : Service() {
                 prewarmReadingVerification(activeSettings)
                 if (activeSettings.onPhone) serviceScope.launch { container.localOcrEngine.ensureLoaded(); container.phoneVision.prepare() }
             }
+            if (activeSettings.onPhone) container.phoneHeat.watch()
             ModeControl.attach(modeSwitcher, currentMode())
             FloatingModeButton.show(this) { message -> container.say(message) }
             DiagnosticHub.record(
@@ -585,6 +587,7 @@ class MediaProjectionService : Service() {
         if (activeSettings.onPhone) {
             companionSession = com.abdullah.visionbridge.data.phone.PhoneCompanion(container.smallReader, container.phoneVision, container.phoneVoice, clearView,
                 status = container.runtime::notice,
+                pauseMs = { if (getSharedPreferences("sight_companion_preferences", MODE_PRIVATE).getString("pace", null) == "extra_patient") 2_600 else 1_400 },
                 thinking = { com.abdullah.visionbridge.companion.CompanionEarcons.preview(com.abdullah.visionbridge.companion.CompanionEarcons.Tone.THINKING) },
                 ready = { com.abdullah.visionbridge.companion.CompanionEarcons.preview(com.abdullah.visionbridge.companion.CompanionEarcons.Tone.READY) })
                 .also { it.start() }
@@ -1506,7 +1509,7 @@ class MediaProjectionService : Service() {
             container.coordinator.stopSpeech()
         } else container.tts.stop()
         // The model is the largest thing this app ever holds; it goes with the session that needed it.
-        if (activeSettings.onPhone) { container.phoneLane.stop(); container.phoneVision.release() }
+        if (activeSettings.onPhone) { container.phoneLane.stop(); container.phoneVision.release(); container.phoneHeat.end() }
 
         if (hadProjection) DiagnosticHub.record("PROJECTION_RELEASED", mapOf("reason" to reason))
         if (diagnosticSessionOpen) {

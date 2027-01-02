@@ -431,12 +431,13 @@ class PaddleOcrEngine(
                     lastLineHeightPx = heights[heights.size / 2]
                     if (onRecognizedLine == null) return@readLive
                     if (recognized.size == unit.size && recognized.all { it.confidence >= .76f }) {
+                        lastLinePlace = placeOf(recognized)
                         onRecognizedLine(recognized.joinToString(" ") { it.text.trim() },
                             recognized.minOf { it.confidence }, boxes.size)
                     } else {
                         // Keep individually legible segments when a neighboring region is blurry.
                         // A gap is never filled by joining the snippets into a sentence.
-                        recognized.forEach { onRecognizedLine(it.text.trim(), it.confidence, boxes.size) }
+                        recognized.forEach { lastLinePlace = placeOf(listOf(it)); onRecognizedLine(it.text.trim(), it.confidence, boxes.size) }
                     }
                 }
                 if (capped) DiagnosticHub.record("PPOCR_FRAME_CROP_LIMIT_REACHED",
@@ -763,6 +764,19 @@ class PaddleOcrEngine(
     var lastLineHeightPx: Int = 0
         private set
 
+    /** Where that line lies. */
+    @Volatile
+    var lastLinePlace: com.abdullah.visionbridge.data.vision.TextGroundingGate.Place? = null
+        private set
+
+    private fun placeOf(readings: List<LineReading>): com.abdullah.visionbridge.data.vision.TextGroundingGate.Place? {
+        val boxes = readings.mapNotNull { it.box }
+        if (boxes.isEmpty()) return null
+        val seen = boxes.map { it.inPicture() }
+        return com.abdullah.visionbridge.data.vision.TextGroundingGate.Place(boxes.minOf { it.left }, boxes.minOf { it.top }, boxes.maxOf { it.right }, boxes.maxOf { it.bottom },
+            (seen.minOf { it.left } + seen.maxOf { it.right }) / 2, (seen.minOf { it.top } + seen.maxOf { it.bottom }) / 2)
+    }
+
     /** Reads one visual line: every box in it, in the direction the line turns out to run. */
     private suspend fun readLine(
         active: Sessions,
@@ -785,7 +799,7 @@ class PaddleOcrEngine(
         if (read.isEmpty()) return null
         val joined = read.joinToString(" ") { it.second.text }
         val direction = BilingualLineSelector.isRightToLeft(joined)
-        return TextLineOrdering.orderWithinLineBy(read, direction) { it.first }.map { it.second }
+        return TextLineOrdering.orderWithinLineBy(read, direction) { it.first }.map { it.second.copy(box = it.first) }
     }
 
     /** Cuts [box] out of [bitmap] at the recognizer's height, straight along the line when live. */
@@ -857,7 +871,7 @@ class PaddleOcrEngine(
         val needsLatin = tensors.indices.filter { index ->
             val reading = arabic[index]
             reading != null && reading.confidence >= ENGLISH_HEAD_FLOOR &&
-                !BilingualLineSelector.isPureConfidentArabic(reading)
+                (!BilingualLineSelector.isPureConfidentArabic(reading) || LostNumbers.gap(reading.marks, reading.steps))
         }
         val latin = arrayOfNulls<LineReading>(tensors.size)
         if (needsLatin.isNotEmpty()) {
@@ -865,7 +879,7 @@ class PaddleOcrEngine(
                 .forEachIndexed { slot, reading -> latin[needsLatin[slot]] = reading }
         }
         return tensors.indices.map { index ->
-            val arabicReading = arabic[index]
+            val arabicReading = arabic[index]?.let { withLostNumbers(it, latin[index]) }
             if (arabicReading != null && BilingualLineSelector.isPureConfidentArabic(arabicReading)) {
                 recordLineDecision(arabicReading, arabicReading, null, englishHeadSkipped = true)
                 arabicReading
@@ -875,6 +889,14 @@ class PaddleOcrEngine(
                 chosen
             }
         }
+    }
+
+    private fun withLostNumbers(arabic: LineReading, latin: LineReading?): LineReading {
+        if (latin == null || !BilingualLineSelector.isDecisiveArabic(arabic)) return arabic
+        val filled = LostNumbers.fill(arabic.marks, latin.marks)
+            // A line with a hole in it is not certain, whatever its letters say: "ال ... إلى" was O2 in between.
+            ?: return if (LostNumbers.hole(arabic.marks, arabic.steps)) arabic.copy(confidence = minOf(arabic.confidence, INCOMPLETE)) else arabic
+        return arabic.copy(text = BidiTextOrder.toLogicalOrder(filled))
     }
 
     /**
@@ -963,7 +985,8 @@ class PaddleOcrEngine(
                 // The decoder emits image-column order. Arabic reads the other way, so this is where a
                 // correct recognition stops being backwards.
                 val text = BidiTextOrder.toLogicalOrder(decoded.text)
-                if (text.isBlank()) null else LineReading(text, decoded.confidence, script)
+                if (text.isBlank()) null else LineReading(text, decoded.confidence, script, decoded.marks,
+                    (steps.toLong() * tensors[index].width / batch.width).toInt())
             }
         }
     }
@@ -1229,6 +1252,9 @@ class PaddleOcrEngine(
         const val ORIENTATION_HEIGHT = 48
         const val ORIENTATION_WIDTH = 192
         const val ORIENTATION_CONFIDENCE = 0.9f
+
+        /** The most a line with something unread in it is worth; below what counts as certain. */
+        const val INCOMPLETE = .9f
 
         /** A line read this surely is the right way up. */
         const val UPRIGHT_ENOUGH = .85f

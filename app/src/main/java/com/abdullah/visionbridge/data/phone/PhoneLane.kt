@@ -60,6 +60,7 @@ class PhoneLane internal constructor(
     private val model: SeeingModel,
     private val voice: PhoneVoice,
     private val show: (text: String, working: Boolean) -> Unit,
+    private val heat: () -> Heat = { Heat.COOL },
     private val clock: () -> Long = SystemClock::elapsedRealtime,
     private val encode: (Bitmap) -> ByteArray = ::jpeg,
 ) {
@@ -76,7 +77,6 @@ class PhoneLane internal constructor(
     private var advised = false
     private var toldCut = false
     private var elsewhere = 0
-    private var earlier = emptyList<String>()
     private var emptySince = -1L
     private var saidEmpty = false
     private var still: FloatArray? = null
@@ -93,7 +93,7 @@ class PhoneLane internal constructor(
     fun frame(view: Bitmap, seenAt: Long, settings: AppSettings, views: ClearView?) {
         if (settings.mode != mode) { stop(); mode = settings.mode }
         val now = clock()
-        val due = if (settings.mode == AnalysisMode.TEXT_READING) now - lookedAt >= (if (looks == 0) 0 else if (complete) WATCH_MS else AGAIN_MS)
+        val due = if (settings.mode == AnalysisMode.TEXT_READING) now - lookedAt >= (if (looks == 0) 0 else if (elsewhere > 0) SURE_MS else if (complete) WATCH_MS else AGAIN_MS)
             else now - lookedAt >= DESCRIBE_LOOK_MS
         if (quiet) return leftWhileQuiet(view, now)
         if (!due) return
@@ -140,13 +140,26 @@ class PhoneLane internal constructor(
         val about = pages
         scope.launch {
             try {
-                if (watch.shows(copy) != SamePage.Answer.OTHER) { elsewhere = 0; return@launch }
+                if (!another(copy, BitmapFrames.aspectPlane(copy, 64).luma)) { elsewhere = 0; return@launch }
                 val spots = PrintLook.withoutSigns(copy, reader.locate(copy).orEmpty())
                 if (TextZoom.printed(spots) < copy.width.toLong() * copy.height / 250 || about != pages || ++elsewhere < 2) return@launch
                 DiagnosticHub.record("PHONE_PAGE_REPLACED")
                 again(settings.interruptSpeechOnVisualChange)
             } finally { copy.recycle(); checking.set(false) }
         }
+    }
+
+    private var firstView: FloatArray? = null
+    /**
+     * Whether [view] shows another page. Two papers on the same plain table look alike to the eye that compares
+     * points, and the second was never read; where that eye cannot tell, the print itself does.
+     */
+    private suspend fun another(view: Bitmap, sample: FloatArray): Boolean {
+        val eye = watch.shows(view)
+        val moved = firstView?.takeIf { it.size == sample.size }?.let { moved(it, sample) }
+        val known = if (eye == SamePage.Answer.TOO_PLAIN && (moved ?: 0.0) >= STILL) heard.knows(TextGroundingGate.liveReading(reader.read(view)).lines()) else null
+        DiagnosticHub.record("PHONE_PAGE_COMPARED", mapOf("points" to eye.name, "moved" to moved, "printKnown" to known))
+        return eye == SamePage.Answer.OTHER || known == false
     }
 
     private var quietView: FloatArray? = null
@@ -177,7 +190,7 @@ class PhoneLane internal constructor(
     private fun forget() {
         pages++
         heard.forget(); watch.forget()
-        looks = 0; complete = false; advised = false; toldCut = false; elsewhere = 0; earlier = emptyList(); emptySince = -1; saidEmpty = false; still = null; numbersTold = false
+        looks = 0; complete = false; advised = false; toldCut = false; elsewhere = 0; emptySince = -1; saidEmpty = false; still = null
     }
 
     // Reading
@@ -202,23 +215,26 @@ class PhoneLane internal constructor(
                 }
                 if (complete) { still = sample; return }
             } else {
-                if (watch.shows(frame) == SamePage.Answer.OTHER && ++elsewhere >= 2) {
+                if (another(frame, sample)) {
+                    // Looked at once more before the old page is given up; until then nothing of it is read or ticked off.
+                    if (++elsewhere < 2) return
                     DiagnosticHub.record("PHONE_PAGE_NEW")
                     if (settings.interruptSpeechOnVisualChange) voice.hush()
                     forget()
-                } else if (complete) { still = sample; return }
+                } else { elsewhere = 0; if (complete) { still = sample; return } }
             }
         }
         val best = look.at(frame, seenAt, spots, views, if (looks == 0) WAIT_MS else 0)
         try {
-            if (looks == 0) watch.begin(best.picture, best.spots)
-            if (!model.available || model.ready || looks == 0) looks++
+            if (looks == 0) { watch.begin(best.picture, best.spots); firstView = sample }
+            if (!model.available || model.ready || looks == 0 || heat() >= Heat.HOT) looks++
             val left = readPrint(best.picture, best.spots, settings, missed = false)
-            complete = left == 0 || looks >= MOST_LOOKS && (model.ready || !model.available)
+            complete = left == 0 || looks >= MOST_LOOKS && (model.ready || !model.available || heat() >= Heat.HOT)
             if (complete) still = sample
-            if (heard.isEmpty && !advised && looks >= 2) {
+            if (!advised && (heard.isEmpty && looks >= 2 || complete && left > 0)) {
                 advised = true
-                say(PrintLook.advice(best.picture, best.spots, best.certainty), settings)
+                // Who cannot see the paper cannot know that a line of it was left out.
+                say(if (heard.isEmpty) PrintLook.advice(best.picture, best.spots, best.certainty) else SOME_UNREAD, settings)
             }
         } finally { if (best.picture !== frame) best.picture.recycle() }
     }
@@ -235,17 +251,25 @@ class PhoneLane internal constructor(
         val started = clock()
         val clean = withoutSigns(picture)
         try {
-            val small = reader.read(clean)
+            val read = reader.read(clean)
+            val small = read.copy(recognizedLines = PrintTable.rows(read.recognizedLines))
+            // Names with their figures, put together by where they stand on the paper.
+            val rows = (small.recognizedLines - read.recognizedLines.toSet()).map { it.text }
             val seen = small.recognizedLines.map { it.text }
             val sure = TextGroundingGate.liveReading(small).lines().filter(String::isNotBlank)
             val cut = if (missed) emptySet() else TextZoom.cutSides(spots, picture.width, picture.height)
             var first = 0L
-            // Lines that are ready together are said together: word by word, a name in three lines is not one.
-            fun speak(lines: List<String>) {
-                val fresh = lines.filter(heard::fresh)
-                if (fresh.isEmpty()) return
+            fun begun() {
                 if (first == 0L) first = clock() - started
                 if (!toldCut && cut.isNotEmpty()) { toldCut = true; say(CloudReading.cutSentence(cut), settings) }
+            }
+            fun speakOne(line: String) { if (heard.fresh(line)) { begun(); say(line, settings) } }
+            // Lines that are ready together are said together: word by word, a name in three lines is not one.
+            fun speak(lines: List<String>) {
+                heard.pass()
+                val fresh = lines.filter(heard::fresh)
+                if (fresh.isEmpty()) return
+                begun()
                 val phrase = StringBuilder()
                 for (line in fresh) {
                     if (phrase.length + line.length > PHRASE) { say(phrase.toString(), settings); phrase.clear() }
@@ -256,47 +280,50 @@ class PhoneLane internal constructor(
             }
             var kept = 0; var trust = 0.0; val said = ArrayList<String>()
             // The first pages of a session are read while the model is still being loaded: by the small reader, and then again.
-            val strong = model.ready
-            if (model.available && !strong) scope.launch { model.prepare() }
+            val cool = heat() < Heat.HOT
+            val strong = model.ready && cool
+            if (model.available && !model.ready && cool) scope.launch { model.prepare() }
             // What the small reader is certain of is not kept waiting for the large one; certain of every line, it is not asked.
-            val certain = small.unreadableLines == 0 && seen.isNotEmpty() && small.recognizedLines.all { it.confidence >= CERTAIN }
-            if (certain) speak(sure) else speak(small.recognizedLines.takeWhile { it.confidence >= CERTAIN && it.text in sure }.map { it.text })
+            fun certain(line: TextGroundingGate.OpticalLine) = line.confidence >= (if (line.text.any(Char::isDigit)) CERTAIN_FIGURE else CERTAIN)
+            val certain = small.unreadableLines == 0 && seen.isNotEmpty() && small.recognizedLines.all(::certain)
+            // Certain of everything, or with nobody else to ask, it is told as it was read: what it was not sure of is left out.
+            val list = if (rows.isEmpty() || certain || !strong) null else
+                ListTelling(small.recognizedLines.map { ListTelling.Row(it.text, certain(it) && it.text in sure, it.text in sure) }, ::speak)
+            if (list != null) list.begin()
+            else if (certain || !strong) speak(sure)
+            else speak(small.recognizedLines.takeWhile { certain(it) && it.text in sure }.map { it.text })
             if (strong && !certain && spots.isNotEmpty()) {
-                val read = ArrayList<String>()
                 for (part in parts(spots, picture.width, picture.height)) {
                     val cutOut = enlarged(clean, part)
                     val bytes = try { encode(cutOut) } finally { cutOut.recycle() }
-                    val hearing = PageWitness.Hearing(seen, earlier)
+                    // Only what the small reader saw in this part is a witness to what is read in it.
+                    val hearing = PageWitness.Hearing(small.recognizedLines.filter { line -> line.place.let { it == null || it.pictureX in part.left..part.right && it.pictureY in part.top..part.bottom } }.map { it.text })
                     var line = StringBuilder()
-                    fun take(text: String) { read += text; hearing.line(text).let { said += it; speak(it) } }
+                    heard.pass()
+                    fun take(text: String) {
+                        val line = hearing.line(text) ?: return
+                        said += line
+                        if (list != null) list.heard(line, text) else speakOne(line)
+                    }
                     val answered = model.ask(listOf(SeeingModel.Picture(bytes)), READ, MOST_TOKENS) { piece ->
                         for (c in piece) if (c == '\n') { take(line.toString()); line = StringBuilder() } else line.append(c)
                         !hearing.looping
                     }
+                    // The last line of an answer that broke off is half a line.
                     if (answered && !hearing.looping) take(line.toString())
-                    hearing.end().let { said += it; speak(it) }
-                    kept += hearing.kept.size
+                    kept += hearing.kept
                     trust = hearing.trust
                 }
-                earlier = read
             }
             // What the small reader is sure of and the model passed over.
-            if (!certain) { val told = said.map(PageWitness::flat); speak(sure.filter { PageWitness.support(PageWitness.flat(it), told) < .5 }) }
-            val owed = if (certain) 0 else if (strong) kept else if (model.available) maxOf(1, seen.size) else seen.size - sure.size + small.unreadableLines
-            if (!missed) unconfirmed(said, seen)?.let { say(it, settings) }
+            if (list != null) { list.end(); kept += list.left }
+            // What the small reader is sure of and the model passed over.
+            else if (!certain) { val told = said.map(PageWitness::flat); speak(sure.filter { PageWitness.support(PageWitness.flat(it), told) < .5 }) }
+            val owed = if (certain) 0 else if (strong) kept else if (model.available && cool) maxOf(1, seen.size) else seen.size - sure.size + small.unreadableLines
             DiagnosticHub.record("PHONE_PAGE_READ", mapOf("model" to strong, "missedPart" to missed, "look" to looks, "smallLines" to seen.size,
                 "smallSure" to sure.size, "said" to said.size, "owed" to owed, "trust" to trust, "certain" to certain, "firstMs" to first, "durationMs" to clock() - started))
             return owed
         } finally { clean.recycle() }
-    }
-
-    private var numbersTold = false
-    /** A long number the small reader did not see the same way is called uncertain, once a page. */
-    private fun unconfirmed(said: List<String>, seen: List<String>): String? {
-        if (numbersTold) return null
-        fun numbers(lines: List<String>) = lines.flatMap { TextGroundingGate.literalTokens(it) }.map { t -> t.filter(Char::isDigit) }.filter { it.length >= 5 }
-        val witnessed = numbers(seen).toSet()
-        return if (numbers(said).any { it !in witnessed }) SpokenNotices.SMALL_NUMBERS.also { numbersTold = true } else null
     }
 
     // Describing
@@ -306,6 +333,10 @@ class PhoneLane internal constructor(
             if (!advised) { advised = true; say(MODEL_NEEDED, settings) }
             return
         }
+        if (heat() >= Heat.HOT) {
+            if (!advised) { advised = true; say(TOO_WARM, settings) }
+            return
+        }
         if (!model.ready) { if (!advised) { advised = true; say(PREPARING, settings) }; model.prepare() }
         val sample = BitmapFrames.aspectPlane(frame, 64).luma
         val before = describedView
@@ -313,7 +344,7 @@ class PhoneLane internal constructor(
             val moved = moved(before, sample)
             // Said of a place the user has left, the rest of a description misleads.
             if (voice.speaking) { if (moved > SOMETHING_ELSE) voice.dropRest(); return }
-            if (moved < SCENE_STILL) return
+            if (moved < SCENE_STILL || heat() == Heat.WARM && clock() - describedAt < WARM_PAUSE_MS) return
             // The same place from a step aside is not a new one.
             if (clock() - describedAt < SAME_PLACE_MS && SamePage().apply { begin(describedPoints) }.compare(points(frame)) == SamePage.Answer.SAME) return
         }
@@ -321,13 +352,18 @@ class PhoneLane internal constructor(
         val print = small?.let(TextGroundingGate::liveReading).orEmpty().lines().filter(String::isNotBlank).take(12)
         saidOfView = false; describedView = sample; describedPoints = points(frame); describedAt = clock()
         val sentences = ArrayList<String>()
-        val spoken = Sentences { text ->
+        val figures = small?.recognizedLines.orEmpty().flatMap { PageWitness.figures(it.text) }.toSet()
+        val most = if (settings.sceneDescriptionStyle == SceneDescriptionStyle.BRIEF || heat() == Heat.WARM) 2 else 5
+        val spoken = Sentences { whole ->
+            val text = Guard.spoken(whole, figures) ?: return@Sentences
+            if (sentences.size >= most) return@Sentences
             sentences += text
             if (described.none { PageWitness.alike(it, text) >= SAME_SENTENCE }) { say(text, settings); saidOfView = true }
         }
         model.ask(listOf(SeeingModel.Picture(encode(shrunk(frame)))), describeWith(settings.sceneDescriptionStyle, print), DESCRIBE_TOKENS) { piece ->
             spoken.add(piece)
-            true
+            // Enough was said; the rest would only keep the phone warm.
+            sentences.size < most
         }
         spoken.end()
         if (sentences.isNotEmpty()) described = sentences
@@ -360,14 +396,14 @@ class PhoneLane internal constructor(
         /** Read through or not, how often a page is looked at again. */
         private const val WATCH_MS = 1_200L
         private const val AGAIN_MS = 1_500L
+        private const val SURE_MS = 350L
         private const val DESCRIBE_LOOK_MS = 700L
         private const val WAIT_MS = 600L
         private const val PHRASE = 90
-        /**
-         * On pictures with known print not one word was lost by leaving the model out when every line was read this
-         * surely, and of 500 words in such lines 40 were misspelt or not there, most of them in one blurred page.
-         */
+        /** On pictures with known print not one word was lost by leaving the model out when every line was read this surely. */
         private const val CERTAIN = .93f
+        /** Of figures read at .93 eight of a hundred were wrong in blurred video, at .96 one. */
+        private const val CERTAIN_FIGURE = .96f
         private const val MOST_LOOKS = 4
         private const val EMPTY_MS = 2_500L
         private const val LEFT_MS = 2_500L
@@ -385,6 +421,9 @@ class PhoneLane internal constructor(
         /** The height a line of print needs, as the model sees it. */
         private const val READABLE = 26.0
 
+        private const val WARM_PAUSE_MS = 15_000L
+        const val TOO_WARM = "الهاتف ساخن. أوقفت الوصف حتى يبرد، والقراءة تعمل."
+        const val SOME_UNREAD = "بعض الأسطر غير واضحة ولم أقرأها."
         const val PREPARING = "أجهّز النموذج المحلي، لحظات."
         const val MODEL_NEEDED = "الوصف بدون إنترنت يحتاج تنزيل النموذج مرة واحدة من الإعدادات."
 

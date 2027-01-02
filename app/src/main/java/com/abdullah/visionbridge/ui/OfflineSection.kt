@@ -20,7 +20,8 @@ import com.abdullah.visionbridge.data.phone.PhoneModel
 
 /** One switch for all three modes, and the model that has to be fetched once for it. */
 @Composable
-fun OfflineSection(onPhone: Boolean, onChange: (Boolean) -> Unit, model: PhoneModel.State, onFetch: (overMobileData: Boolean) -> Unit, onRemove: () -> Unit) {
+fun OfflineSection(onPhone: Boolean, onChange: (Boolean) -> Unit, model: PhoneModel.State, onFetch: (overMobileData: Boolean) -> Unit, onRemove: () -> Unit,
+    arabicVoice: Boolean? = null, onOpenVoices: () -> Unit = {}) {
     SectionTitle("العمل بدون إنترنت")
     AccessibleSwitchRow(
         title = "كل شيء داخل الهاتف",
@@ -29,6 +30,10 @@ fun OfflineSection(onPhone: Boolean, onChange: (Boolean) -> Unit, model: PhoneMo
         checked = onPhone,
         onCheckedChange = onChange,
     )
+    if (onPhone && arabicVoice == false) {
+        Text("لا يوجد في الهاتف صوت عربي يعمل بدون إنترنت، فلن تسمع شيئًا. ثبّته من إعدادات النطق.", modifier = Modifier.semantics { liveRegion = LiveRegionMode.Assertive })
+    }
+    OutlinedButton(onClick = onOpenVoices, modifier = Modifier.fillMaxWidth().height(56.dp)) { Text("فتح إعدادات صوت الهاتف") }
     val line = when (model) {
         PhoneModel.State.Absent -> "النموذج المحلي غير موجود. بدونه يعمل القارئ الصغير للقراءة فقط، ولا يعمل الوصف ولا الرفيق. حجمه ثلاثة جيجابايت ونصف، ويُنزّل مرة واحدة."
         is PhoneModel.State.Coming -> if (model.waiting) "التنزيل ينتظر الشبكة. وصل ${model.percent} بالمئة." else "جارٍ التنزيل. ${model.percent} بالمئة. يمكنك إغلاق التطبيق، وسيستمر."

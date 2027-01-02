@@ -1,7 +1,13 @@
 package com.abdullah.visionbridge.data.paddleocr
 
 /** One recognition attempt on one cropped line. */
-data class LineReading(val text: String, val confidence: Float, val script: OcrScript)
+data class LineReading(
+    val text: String, val confidence: Float, val script: OcrScript,
+    /** Where its characters stand along the line, of [steps]; see [LostNumbers]. */
+    val marks: List<LostNumbers.Mark> = emptyList(), val steps: Int = 0,
+    /** What it was read from. */
+    val box: TextBox? = null,
+)
 
 enum class OcrScript { ARABIC, LATIN }
 

@@ -22,6 +22,13 @@ data class TextBox(
     val centerY: Float get() = (top + bottom) / 2f
     val centerX: Float get() = (left + right) / 2f
 
+    /** Where it lies in the picture itself, upright: [left] and the rest are in the page's own, perhaps tilted, frame. */
+    fun inPicture(): TextBox {
+        val b = baseline ?: return this
+        val x3 = b.x1 + b.x2 - b.x0; val y3 = b.y1 + b.y2 - b.y0
+        return TextBox(minOf(b.x0, b.x1, b.x2, x3).toInt(), minOf(b.y0, b.y1, b.y2, y3).toInt(), maxOf(b.x0, b.x1, b.x2, x3).toInt(), maxOf(b.y0, b.y1, b.y2, y3).toInt(), confidence)
+    }
+
     fun expanded(pixels: Int, maxWidth: Int, maxHeight: Int, vertical: Int = pixels): TextBox = TextBox(
         left = max(0, left - pixels),
         top = max(0, top - vertical),

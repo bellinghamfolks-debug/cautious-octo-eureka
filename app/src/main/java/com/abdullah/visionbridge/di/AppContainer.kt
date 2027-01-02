@@ -61,6 +61,22 @@ class AppContainer(context: Context) {
 
     /** Set by the capture service: whether the user works without the network now. */
     @Volatile var onPhone = false
+        set(value) {
+            field = value
+            tts.offlineOnly = value
+            if (value && tts.onNoOfflineVoice == null) tts.onNoOfflineVoice = { _ -> noOfflineVoice() }
+        }
+
+    private var toldNoVoice = -60_000L
+    /** Nothing can be said, so it is shown, for TalkBack to read, and felt. */
+    private fun noOfflineVoice() {
+        runtime.notice(NO_OFFLINE_VOICE)
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - toldNoVoice < 20_000) return
+        toldNoVoice = now
+        @Suppress("DEPRECATION") val shaker = appContext.getSystemService(android.os.Vibrator::class.java)
+        runCatching { shaker?.vibrate(android.os.VibrationEffect.createWaveform(longArrayOf(0, 180, 120, 180, 120, 400), -1)) }
+    }
 
     val phoneModel by lazy { com.abdullah.visionbridge.data.phone.PhoneModel(appContext) }
     val phoneVision by lazy { com.abdullah.visionbridge.data.phone.PhoneVision(appContext, phoneModel) }
@@ -73,15 +89,18 @@ class AppContainer(context: Context) {
             localOcrEngine.ensureLoaded().getOrThrow()
             val rows = mutableListOf<TextGroundingGate.OpticalLine>()
             val result = localOcrEngine.read(picture, LocalReadingQuality.MAXIMUM, livePreview = true) { row, confidence, _ ->
-                if (confidence.isFinite() && row.isNotBlank()) rows += TextGroundingGate.OpticalLine(row, confidence, localOcrEngine.lastLineHeightPx)
+                if (confidence.isFinite() && row.isNotBlank()) rows += TextGroundingGate.OpticalLine(row, confidence, localOcrEngine.lastLineHeightPx, localOcrEngine.lastLinePlace)
             }
             return TextGroundingGate.Evidence(result.text, result.confidence, result.detectedBoxCount, rows, result.unreadableLines)
         }
     }
+    internal val phoneHeat by lazy { com.abdullah.visionbridge.data.phone.PhoneHeat(appContext) { heat ->
+        if (heat == com.abdullah.visionbridge.data.phone.Heat.TOO_HOT) phoneVision.release()
+    } }
     val phoneLane by lazy {
         com.abdullah.visionbridge.data.phone.PhoneLane(
             kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default),
-            smallReader, phoneVision, phoneVoice,
+            smallReader, phoneVision, phoneVoice, heat = { phoneHeat.now },
             show = { text, working -> if (text.isNotEmpty()) runtime.notice(text); runtime.processing(working) })
     }
 
@@ -106,6 +125,7 @@ class AppContainer(context: Context) {
 
     /** Follows the voice, speed and model chosen in settings; a new voice fetches its own sentences. */
     suspend fun followNoticeVoice() = settingsRepository.settings.collect { settings ->
+        onPhone = settings.onPhone
         val next = com.abdullah.visionbridge.data.gemini.NoticeVoice.Choice(settings.liveVoice, settings.speechRate, settings.previousModels)
         val otherVoice = next.copy(speed = noticeChoice.speed) != noticeChoice
         noticeChoice = next
@@ -124,4 +144,6 @@ class AppContainer(context: Context) {
     val coordinator = FrameBoundCoordinator(FrameTurnTransport(CellularNetworkManager(appContext)),
         localOcrEngine,apiKeyStore,tts,runtime,PaddleOcrEngine(appContext,advisoryProfile=true),
         announce = ::say)
+
+    companion object { const val NO_OFFLINE_VOICE = "لا يوجد في الهاتف صوت يعمل بدون إنترنت. ثبّت الصوت العربي من الإعدادات." }
 }

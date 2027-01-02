@@ -40,7 +40,7 @@ class LocalReadingBench {
             val picture = BitmapFactory.decodeFile(file.path)
             val lines = JSONArray(); val started = System.nanoTime()
             val result = engine.read(picture, LocalReadingQuality.MAXIMUM, livePreview = true) { text, sure, _ ->
-                lines.put(JSONObject().put("text", text).put("sure", sure.toDouble()).put("height", engine.lastLineHeightPx)) }
+                lines.put(JSONObject().put("text", text).put("sure", sure.toDouble()).put("height", engine.lastLineHeightPx).put("place", engine.lastLinePlace?.let { JSONArray(listOf(it.left, it.top, it.right, it.bottom)) })) }
             out.appendText(JSONObject().put("picture", file.nameWithoutExtension).put("ms", (System.nanoTime() - started) / 1_000_000).put("text", result.text)
                 .put("sure", result.confidence.toDouble()).put("boxes", result.detectedBoxCount).put("unreadable", result.unreadableLines)
                 .put("zoom", JSONArray(engine.locateText(picture).orEmpty().let { b -> com.abdullah.visionbridge.data.gemini.TrialLook.at(b, picture.width, picture.height) }))

@@ -115,6 +115,12 @@ class MainActivity : ComponentActivity() {
                         phoneModel = viewModel.phoneModel.state.collectAsStateWithLifecycle().value,
                         onFetchPhoneModel = viewModel.phoneModel::fetch,
                         onRemovePhoneModel = viewModel::removePhoneModel,
+                        arabicVoiceOnPhone = androidx.compose.runtime.produceState<Boolean?>(null, state.settings.onPhone) {
+                            while (true) { value = viewModel.arabicVoiceOnPhone(); kotlinx.coroutines.delay(2_000) }
+                        }.value,
+                        onOpenVoiceSettings = {
+                            runCatching { startActivity(android.content.Intent("com.android.settings.TTS_SETTINGS").addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)) }
+                        },
                         onDescribeAlongsideTextChange = viewModel::setDescribeAlongsideText,
                         onViewportModeChange = viewModel::setViewportMode,
                         onCaptureFailureEvidenceChange = viewModel::setCaptureFailureEvidence,

@@ -136,6 +136,7 @@ android {
 
     if (providers.gradleProperty("fieldTrial").isPresent) {
         sourceSets.getByName("test").java.srcDirs("src/trial/java", "src/trialBoth/java")
+        sourceSets.getByName("androidTest").assets.srcDir("src/trialDevice/assets")
         sourceSets.getByName("androidTest").java.srcDirs("src/trialDevice/java", "src/trialBoth/java")
     }
 }

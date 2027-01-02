@@ -71,6 +71,8 @@ fun VerifiedSettingsScreen(
     phoneModel: com.abdullah.visionbridge.data.phone.PhoneModel.State,
     onFetchPhoneModel: (overMobileData: Boolean) -> Unit,
     onRemovePhoneModel: () -> Unit,
+    arabicVoiceOnPhone: Boolean? = null,
+    onOpenVoiceSettings: () -> Unit = {},
     onDescribeAlongsideTextChange: (Boolean) -> Unit,
     onViewportModeChange: (ViewportMode) -> Unit,
     onCaptureFailureEvidenceChange: (Boolean) -> Unit,
@@ -158,7 +160,7 @@ fun VerifiedSettingsScreen(
                     modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                 )
 
-                OfflineSection(state.settings.onPhone, onPhoneChange, phoneModel, onFetchPhoneModel, onRemovePhoneModel)
+                OfflineSection(state.settings.onPhone, onPhoneChange, phoneModel, onFetchPhoneModel, onRemovePhoneModel, arabicVoiceOnPhone, onOpenVoiceSettings)
 
                 SectionTitle("Gemini API Key")
                 Text(if (state.hasApiKey) "المفتاح محفوظ ومشفّر على الجهاز." else "لا يوجد مفتاح محفوظ.")
