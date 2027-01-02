@@ -1,0 +1,32 @@
+name: Publish VisionBridge 3.18.7 build 102 candidate
+on:
+  push:
+    branches: [codex/visionbridge-sight-companion]
+    paths: [.github/workflows/publish-visionbridge-3.18.7-build102.yml]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify and publish the signed APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api repos/${{ github.repository }}/actions/artifacts/18464991984/zip > candidate.zip
+          echo '2862d7c6d5cfcea8883f084ef04556f7e8471af2cbd303dea7d56c557c26fec5  candidate.zip' | sha256sum --check -
+          unzip -q candidate.zip -d candidate
+          cat candidate/candidate-info.txt
+          grep -Fx 'commit=08e9684' candidate/candidate-info.txt >/dev/null || grep -F 'commit=08e9684' candidate/candidate-info.txt
+          grep -Fx 'signingCertificateSha256=5d3b5d7f4843534bfd537b9d4c0e3234e7a67cfb79ef1c8b4ae40c0c50369dfb' candidate/candidate-info.txt
+          grep -Fx 'stableSigningKey=yes' candidate/candidate-info.txt
+          mv candidate/VisionBridge-3.18.7-stable-signing-test33-arm64.apk VisionBridge-3.18.7-build102.apk
+          sha256sum VisionBridge-3.18.7-build102.apk
+          commit=$(sed -n 's/^commit=//p' candidate/candidate-info.txt)
+          gh release create v3.18.7-build102 VisionBridge-3.18.7-build102.apk --repo ${{ github.repository }} \
+            --target "$commit" --prerelease --latest=false \
+            --title 'VisionBridge 3.18.7 Build 102 — nothing on the page is left out (test candidate)' \
+            --notes 'Signed ARM64 test candidate (stable key, installs over earlier builds). Print of a page that no picture had shown is read when the user steps back or moves along it, from whatever side, during the reading and after it, and nothing already heard is repeated. When lines of a page run off the picture the reading says so first, and on which side. Lint, unit tests, assemble and all 59 emulator tests passed against an app shrunk the same way. The missed print of a recorded field label was read by the live service. Not tried on a real phone or with the glasses. Very fine or blurred print can still be misread: not to be relied on alone for medicine or crossing a street.'
